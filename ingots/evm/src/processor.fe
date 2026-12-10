@@ -4,9 +4,11 @@ use ingot::address::{create_address, rlp_integer_len, update_rlp_integer}
 use ingot::constants::MAX_U256
 use ingot::gas::{ACCOUNT_WRITE, AUTH_BASE, NEW_ACCOUNT, STORAGE_SET, StateGas, TX_MAX_TOTAL_GAS, account_access}
 use ingot::fork::Rules
+use ingot::frame::{FRAME_TX_TYPE, FrameReceipt, FrameTx, is_protocol_verifier}
+use ingot::frame_processor::{FrameInclusionError, apply_frame, check_frame_inclusion}
 use ingot::logs::LogBuffer
 use ingot::source::StateSource
-use ingot::state::{StorageKey, address_word, delegation}
+use ingot::state::{StorageKey, address_word, execution_delegate}
 use ingot::transaction::{SYSTEM_ADDRESS, Transaction}
 use ingot::trace::{CallEnd, CallStart, Tracer}
 use ingot::types::{BlockEnv, CallEnv, Config, ExecutionResult, InputData, Program, empty_bytes}
@@ -18,6 +20,7 @@ use ingot::status::{
     ERR_ADDRESS_COLLISION,
     ERR_OUT_OF_GAS,
     ERR_HOST_ALLOCATION,
+    ERR_PROTOCOL_VERIFIER_CALL,
     ERR_REVERT,
     INVALID_BALANCE,
     INVALID_BLOB_COUNT,
@@ -50,10 +53,11 @@ pub const TX_ACCESS_LIST: u8 = 1
 pub const TX_FEE_MARKET: u8 = 2
 pub const TX_BLOB: u8 = 3
 pub const TX_SET_CODE: u8 = 4
+pub const TX_FRAME: u8 = FRAME_TX_TYPE
 
 pub const GAS_PER_BLOB: u64 = 131072
 // EIP-7594. Every blob schedule since Prague fits six blobs in a block.
-const MAX_BLOBS_PER_TX: u64 = 6
+pub(ingot) const MAX_BLOBS_PER_TX: u64 = 6
 // EIP-4788: a system call's gas, which is no part of its block's.
 const SYSTEM_CALL_GAS: u64 = 30_000_000
 // EIP-8037: the storage slots a system call's state gas reservoir pays for.
@@ -61,6 +65,8 @@ const SYSTEM_CALL_SLOTS: u64 = 16
 // EIP-7702 intrinsic gas per authorization, of which an existing authority
 // refunds half until Amsterdam.
 const AUTHORIZATION_GAS: u128 = 25000
+// EIP-7702, Parameters: domain byte for an authorization signature.
+const EIP7702_AUTH_MAGIC: u256 = 0x05
 const EXISTING_AUTHORITY_REFUND: i128 = 12500
 // From Amsterdam (EIP-2780 and EIP-8037), an authorization's intrinsic gas:
 // its 101 bytes of floor tokens, an ecrecover, a cold access and two warm ones.
@@ -113,15 +119,38 @@ pub struct TxRequest {
     access_keys: MemVec<StorageKey>,
     blob_hashes: MemVec<u256>,
     authorizations: MemVec<Authorization>,
+    frame: Option<FrameTx>,
 }
 
 impl TxRequest {
     pub fn new(_ env: TxEnv, data: own InputData) -> Self {
         Self {
             env, data, access_accounts: MemVec::new(), access_keys: MemVec::new(), blob_hashes: MemVec::new(),
-            authorizations: MemVec::new(),
+            authorizations: MemVec::new(), frame: Option::None,
         }
     }
+    /// Wraps an EIP-8141 type 0x06 frame transaction as a `TxRequest`.
+    pub fn frame(_ frame: own FrameTx) -> Self {
+        let env = TxEnv {
+            kind: TX_FRAME,
+            chain_id: Option::Some(frame.chain_id as u256),
+            sender: address_word(frame.sender),
+            to: 0,
+            creates: false,
+            nonce: frame.nonce as u256,
+            gas_limit: 0,
+            gas_price: frame.max_fee,
+            max_priority_fee_per_gas: frame.max_priority_fee_per_gas,
+            max_fee_per_blob_gas: 0,
+            value: 0,
+        }
+        Self {
+            env, data: empty_bytes(), access_accounts: MemVec::new(), access_keys: MemVec::new(),
+            blob_hashes: MemVec::new(), authorizations: MemVec::new(), frame: Option::Some(frame),
+        }
+    }
+    pub fn frame_tx(self) -> ref Option<FrameTx> { ref self.frame }
+    pub fn is_frame(self) -> bool { self.env.kind == TX_FRAME }
     pub fn add_authorization(mut self, _ authorization: Authorization) -> bool {
         self.authorizations.try_push(authorization).is_ok()
     }
@@ -132,7 +161,12 @@ impl TxRequest {
     }
     pub fn add_blob_hash(mut self, _ hash: u256) -> bool { self.blob_hashes.try_push(hash).is_ok() }
     pub fn data(self) -> ref InputData { ref self.data }
-    fn blob_count(self) -> u64 { self.blob_hashes.len().downcast_unchecked() }
+    fn blob_count(self) -> u64 {
+        match self.frame {
+            Option::Some(ref frame) => frame.blob_versioned_hashes.len().downcast_unchecked(),
+            Option::None => self.blob_hashes.len().downcast_unchecked(),
+        }
+    }
     /// The blob gas the transaction uses (EIP-4844).
     pub fn blob_gas(self) -> u64 { self.blob_count() * GAS_PER_BLOB }
     fn authorization_count(self) -> usize { self.authorizations.len() }
@@ -159,6 +193,10 @@ pub struct Receipt {
     pub created: Option<u256>,
     pub output: MemBuffer,
     pub logs: LogBuffer,
+    /// EIP-8141: payer address for type 0x06 frame transactions; `None` for ordinary transactions.
+    pub payer: Option<u256>,
+    /// EIP-8141: per-frame receipts for type 0x06 frame transactions; empty for ordinary transactions.
+    pub frame_receipts: MemVec<FrameReceipt>,
 }
 
 // `a * b`, or none past 256 bits. With `b` split at bit 64, `a` times the
@@ -270,6 +308,17 @@ pub(ingot) struct Checked { pub invalid: i32, pub status: i32, pub intrinsic: In
 
 pub(ingot) fn checked<F: Rules, S: StateSource>(_ tx: mut Transaction<S>, _ request: TxRequest, _ block: BlockEnv,
                                                 _ config: Config, _ available: Capacity) -> Checked {
+    if request.env.kind == TX_FRAME {
+        return match check_frame_inclusion<F>(mut tx, request.frame_tx(), block, config, available) {
+            Result::Ok(_) => Checked { invalid: VALID, status: OK, intrinsic: IntrinsicGas { regular: 0, floor: 0 } },
+            Result::Err(FrameInclusionError::Invalid(invalid)) => Checked {
+                invalid, status: OK, intrinsic: IntrinsicGas { regular: 0, floor: 0 },
+            },
+            Result::Err(FrameInclusionError::Host(status)) => Checked {
+                invalid: VALID, status, intrinsic: IntrinsicGas { regular: 0, floor: 0 },
+            },
+        }
+    }
     let intrinsic = intrinsic_gas<F>(request)
     let invalid = verdict<F>(request, block, config, available, intrinsic)
     if invalid != VALID { return Checked { invalid, status: OK, intrinsic } }
@@ -394,7 +443,7 @@ fn empty_receipt(invalid: i32, status: i32) -> Receipt {
     Receipt {
         invalid, status, gas_used: 0, cumulative_gas_used: 0, gas_refunded: 0, execution_gas_used: 0, state_gas_used: 0,
         created: Option::None, output: MemBuffer::empty(),
-        logs: LogBuffer::new(),
+        logs: LogBuffer::new(), payer: Option::None, frame_receipts: MemVec::new(),
     }
 }
 
@@ -426,7 +475,11 @@ fn authorization_hash(_ authorization: Authorization) -> u256 {
     // header is one byte or two.
     let payload = (rlp_integer_len(authorization.chain_id) + 21 + rlp_integer_len(authorization.nonce)) as u256
     var hash = Keccak256::new()
-    if payload < 56 { hash.update_word(0x05c0 + payload, len: 2) } else { hash.update_word(0x05f800 + payload, len: 3) }
+    if payload < 56 {
+        hash.update_word((EIP7702_AUTH_MAGIC << 8) + 0xc0 + payload, len: 2)
+    } else {
+        hash.update_word((EIP7702_AUTH_MAGIC << 16) + 0xf800 + payload, len: 3)
+    }
     update_rlp_integer(mut hash, authorization.chain_id)
     hash.update_word((0x94 << 160) | address_word(authorization.address), len: 21)
     update_rlp_integer(mut hash, authorization.nonce)
@@ -519,9 +572,9 @@ fn prepare_message<F: Rules, S: StateSource>(_ tx: mut Transaction<S>, _ request
         let creates_account = if env.creates { tx.deployable(target) } else { env.value != 0 }
         if creates_account && tx.is_empty(target) && !state_gas.charge(mut gas, NEW_ACCOUNT) {
             status = ERR_OUT_OF_GAS
-        } else if !env.creates {
+        } else if !env.creates && !(F::FRAME_TX && is_protocol_verifier(target)) {
             status = tx.load_code(target)
-            if status == OK && let Option::Some(delegate) = tx.delegate(target) {
+            if status == OK && let Option::Some(delegate) = tx.execution_delegate<F>(target) {
                 status = if spend(mut gas, account_access<F>(warm: tx.account_is_warm(delegate))) {
                     tx.warm_account(address: delegate)
                 } else {
@@ -580,15 +633,23 @@ fn execute_message<F: Rules, S: StateSource, T: Tracer>(_ tx: mut Transaction<S>
         tx.revert(checkpoint)
         return status_result(loaded)
     }
+    // EIP-8141: a direct message call to a protocol verifier halts exceptionally,
+    // ignoring any delegation indicator stored at that address.
+    if F::FRAME_TX && is_protocol_verifier(target) {
+        tx.revert(checkpoint)
+        var result = status_result(ERR_PROTOCOL_VERIFIER_CALL)
+        without_code<F>(state_gas, mut result)
+        return result
+    }
     // A delegated account runs its delegate's code, never a precompile (EIP-7702).
-    if is_precompile(target) && tx.delegate(target).is_none() {
-        var result = run_precompile(address: target, input: request.data(), gas: call.gas_limit)
+    if is_precompile(target) && tx.execution_delegate<F>(target).is_none() {
+        var result = run_precompile<F>(address: target, input: request.data(), gas: call.gas_limit, mut tx)
         if result.status == OK { tx.commit(checkpoint) } else { tx.revert(checkpoint) }
         without_code<F>(state_gas, mut result)
         return result
     }
     let code = tx.code(target)
-    let delegate = delegation(code)
+    let delegate = execution_delegate<F>(code)
     var runs_code = code.len() != 0
     if let Option::Some(address) = delegate {
         let warmed = tx.warm_account(address)
@@ -596,8 +657,10 @@ fn execute_message<F: Rules, S: StateSource, T: Tracer>(_ tx: mut Transaction<S>
             tx.revert(checkpoint)
             return status_result(warmed)
         }
-        // A precompile delegate runs nothing.
-        runs_code = !is_precompile(address) && tx.has_code(address)
+        // A precompile or protocol verifier delegate runs nothing.
+        runs_code = !is_precompile(address)
+            && !(F::FRAME_TX && is_protocol_verifier(address))
+            && tx.has_code(address)
     }
     // Without code the message stops at once with its gas, as a call from code does.
     if !runs_code {
@@ -629,6 +692,9 @@ fn execute_message<F: Rules, S: StateSource, T: Tracer>(_ tx: mut Transaction<S>
 pub(ingot) fn apply<F: Rules, S: StateSource, T: Tracer>(_ tx: mut Transaction<S>, _ request: TxRequest, _ block: BlockEnv,
                                                          _ config: Config, _ available: Capacity, _ tracer: mut T,
                                                          commit: bool) -> Receipt {
+    if request.env.kind == TX_FRAME {
+        return apply_frame<F>(mut tx, request, block, config, available, mut tracer, commit)
+    }
     let env = request.env
     let checked = checked<F>(mut tx, request, block, config, available)
     // A transaction whose checks a host failure stopped is valid, with that status.
@@ -728,7 +794,7 @@ pub(ingot) fn apply<F: Rules, S: StateSource, T: Tracer>(_ tx: mut Transaction<S
         gas_refunded: if gas_spent > gas_used { gas_spent - gas_used } else { 0 },
         execution_gas_used, state_gas_used,
         created: if env.creates && result.status == OK { Option::Some(target) } else { Option::None },
-        output: result.output, logs,
+        output: result.output, logs, payer: Option::None, frame_receipts: MemVec::new(),
     }
 }
 
@@ -767,6 +833,9 @@ pub(ingot) fn system_call<F: Rules, S: StateSource>(_ tx: mut Transaction<S>, ta
     var tracer = ()
     var result = if prepared == OK { execute_message<F>(mut tx, request, call, block, state_gas, mut tracer) }
         else { status_result(prepared) }
+    if F::SETCODEFROM && is_evm_outcome(result.status) && !tx.record_created_for_next_call() {
+        result = status_result(ERR_HOST_ALLOCATION)
+    }
     if is_evm_outcome(result.status) && !tx.record_changes<F>() { result = status_result(ERR_HOST_ALLOCATION) }
     let commit = is_evm_outcome(result.status)
     if commit { tx.settle<F>() }
@@ -789,6 +858,23 @@ pub(ingot) fn withdraw<F: Rules, S: StateSource>(_ tx: mut Transaction<S>, _ wit
     for withdrawal in withdrawals {
         if status == OK { status = tx.load_account(withdrawal.address) }
         if status == OK { status = tx.credit(address: withdrawal.address, amount: withdrawal.amount as u256 * 1_000_000_000) }
+    }
+    if status == OK && !tx.record_changes<F>() { status = ERR_HOST_ALLOCATION }
+    if status == OK { tx.settle<F>() }
+    tx.end(commit: status == OK)
+    status
+}
+
+/// EIP-8253: unconditionally sets the nonce of each listed account to 1 at the
+/// start of the fork transition block (BAL index 0, before EIP-4788 and EIP-2935
+/// system calls), preserving balance, code and storage (`Blocks/SystemCall.lean:326-343`).
+pub(ingot) fn bump_zero_nonce_accounts<F: Rules, S: StateSource>(_ tx: mut Transaction<S>, _ accounts: MemVec<u256>, _ config: Config) -> i32 {
+    if !F::ZERO_NONCE_STORAGE_UPGRADE || accounts.len() == 0 { return OK }
+    tx.begin_cold(config)
+    var status = OK
+    for i in 0..accounts.len() {
+        if status == OK { status = tx.load_account(accounts[i]) }
+        if status == OK { status = tx.set_nonce(address: accounts[i], value: 1) }
     }
     if status == OK && !tx.record_changes<F>() { status = ERR_HOST_ALLOCATION }
     if status == OK { tx.settle<F>() }

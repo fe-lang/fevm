@@ -1,14 +1,20 @@
 use fevm::{Buffers, Config, Program, Transaction, WorldState, OK, default_block_env, default_call_env, empty_bytes}
 use fevm::status::ERR_HOST_ALLOCATION
-use fevm::vm::Vm
+use fevm::vm::{Vm, child_frame_size}
+use std::env::Args
+use std::io::Stdout
 
 // Relinked with the controlled allocator watching allocations of a boxed
-// child frame's size (FRAME_BOX_SIZE in cli.py). 0xaa calls 0xbb, which stores a
+// child frame's size. 0xaa calls 0xbb, which stores a
 // marker and calls 0xcc, which stores another. Frame storage grows with call
 // depth, so success allocates exactly two boxes.
 // Failing any of them stops the whole execution as a host failure and rolls
 // back every child write.
-pub fn main() -> i32 {
+pub fn main() -> i32 uses (args: Args, out: mut Stdout) {
+    if args.count() == 2 && args.get(1) == "--frame-size" {
+        println!(child_frame_size())
+        return 0
+    }
     var world = WorldState::empty()
     let relay = [0x60 as u8, 1, 0x5f, 0x55, 0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xcc, 0x5a, 0xf1]
     core::assert(world.set_code(address: 0xbb, code: relay) == OK)

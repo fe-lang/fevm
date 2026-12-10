@@ -1,8 +1,9 @@
-use ingot::fork::{Amsterdam, Fork, Osaka}
 use core::{MemVec, Result}
 use ingot::access::AccessRecorder
 use ingot::changes::BlockChanges
-use ingot::processor::{Capacity, Receipt, TxRequest, Withdrawal, apply, checked, system_call, withdraw}
+use ingot::fork::{Amsterdam, BogotaEip8298, BogotaProvisional, Fork, HegotaDevnet0, Osaka}
+use ingot::frame::ProofVerifiers
+use ingot::processor::{Capacity, Receipt, TxRequest, Withdrawal, apply, bump_zero_nonce_accounts, checked, system_call, withdraw}
 use ingot::source::StateSource
 use ingot::state::WorldState
 use ingot::status::OK
@@ -48,6 +49,11 @@ impl<S: StateSource> Evm<S> {
     pub fn config(self) -> Config { self.config }
     pub fn set_config(mut self, _ config: Config) { self.config = config }
 
+    /// Sets the leanSPHINCS check of PROOF frames to `verifiers`, for tests. A new `Evm` rejects every
+    /// leanSPHINCS proof (`ProofVerifiers::reject_all`); see `ProofVerifiers` for what the stand-in does not
+    /// check.
+    pub fn set_proof_verifiers(mut self, _ verifiers: own ProofVerifiers) { self.tx.set_proof_verifiers(verifiers) }
+
     pub fn world(self) -> ref WorldState { self.tx.world() }
 
     /// The source the world reads what it does not hold from.
@@ -68,6 +74,9 @@ impl<S: StateSource> Evm<S> {
         let checked = match self.config.fork {
             Fork::Osaka => checked<Osaka>(mut self.tx, request, block, self.config, available),
             Fork::Amsterdam => checked<Amsterdam>(mut self.tx, request, block, self.config, available),
+            Fork::HegotaDevnet0 => checked<HegotaDevnet0>(mut self.tx, request, block, self.config, available),
+            Fork::BogotaEip8298 => checked<BogotaEip8298>(mut self.tx, request, block, self.config, available),
+            Fork::BogotaProvisional => checked<BogotaProvisional>(mut self.tx, request, block, self.config, available),
         }
         if checked.status != OK { Result::Err(checked.status) } else { Result::Ok(checked.invalid) }
     }
@@ -91,12 +100,16 @@ impl<S: StateSource> Evm<S> {
     /// `available` gas left.
     pub(ingot) fn apply<T: Tracer>(mut self, _ request: TxRequest, _ block: BlockEnv, available: Capacity,
                                    _ tracer: mut T, commit: bool) -> Receipt {
+        self.tx.clear_created_earlier()
         // A simulation is no part of a block's access list.
         let recording = self.tx.access().recording()
         if !commit { self.tx.access().set_recording(false) }
         let receipt = match self.config.fork {
             Fork::Osaka => apply<Osaka>(mut self.tx, request, block, self.config, available, mut tracer, commit),
             Fork::Amsterdam => apply<Amsterdam>(mut self.tx, request, block, self.config, available, mut tracer, commit),
+            Fork::HegotaDevnet0 => apply<HegotaDevnet0>(mut self.tx, request, block, self.config, available, mut tracer, commit),
+            Fork::BogotaEip8298 => apply<BogotaEip8298>(mut self.tx, request, block, self.config, available, mut tracer, commit),
+            Fork::BogotaProvisional => apply<BogotaProvisional>(mut self.tx, request, block, self.config, available, mut tracer, commit),
         }
         self.tx.access().set_recording(recording)
         receipt
@@ -117,10 +130,15 @@ impl<S: StateSource> Evm<S> {
         core::mem::replace(mut self.tx.changes(), BlockChanges::new())
     }
 
+    pub(ingot) fn clear_created_earlier(mut self) { self.tx.clear_created_earlier() }
+
     pub(ingot) fn system_call(mut self, target: u256, _ data: own InputData, _ block: BlockEnv) -> ExecutionResult {
         match self.config.fork {
             Fork::Osaka => system_call<Osaka>(mut self.tx, target, data, block, self.config),
             Fork::Amsterdam => system_call<Amsterdam>(mut self.tx, target, data, block, self.config),
+            Fork::HegotaDevnet0 => system_call<HegotaDevnet0>(mut self.tx, target, data, block, self.config),
+            Fork::BogotaEip8298 => system_call<BogotaEip8298>(mut self.tx, target, data, block, self.config),
+            Fork::BogotaProvisional => system_call<BogotaProvisional>(mut self.tx, target, data, block, self.config),
         }
     }
 
@@ -128,6 +146,19 @@ impl<S: StateSource> Evm<S> {
         match self.config.fork {
             Fork::Osaka => withdraw<Osaka>(mut self.tx, withdrawals, self.config),
             Fork::Amsterdam => withdraw<Amsterdam>(mut self.tx, withdrawals, self.config),
+            Fork::HegotaDevnet0 => withdraw<HegotaDevnet0>(mut self.tx, withdrawals, self.config),
+            Fork::BogotaEip8298 => withdraw<BogotaEip8298>(mut self.tx, withdrawals, self.config),
+            Fork::BogotaProvisional => withdraw<BogotaProvisional>(mut self.tx, withdrawals, self.config),
+        }
+    }
+
+    pub(ingot) fn bump_zero_nonce_accounts(mut self, _ accounts: MemVec<u256>) -> i32 {
+        match self.config.fork {
+            Fork::Osaka => bump_zero_nonce_accounts<Osaka>(mut self.tx, accounts, self.config),
+            Fork::Amsterdam => bump_zero_nonce_accounts<Amsterdam>(mut self.tx, accounts, self.config),
+            Fork::HegotaDevnet0 => bump_zero_nonce_accounts<HegotaDevnet0>(mut self.tx, accounts, self.config),
+            Fork::BogotaEip8298 => bump_zero_nonce_accounts<BogotaEip8298>(mut self.tx, accounts, self.config),
+            Fork::BogotaProvisional => bump_zero_nonce_accounts<BogotaProvisional>(mut self.tx, accounts, self.config),
         }
     }
 }

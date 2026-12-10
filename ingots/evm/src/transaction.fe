@@ -1,17 +1,22 @@
 use core::{MemSpan, MemVec, Option, Result}
+use keccak::keccak256_word
 use ingot::access::AccessRecorder
 use ingot::changes::BlockChanges
 use ingot::fork::Rules
+use ingot::frame::{AccountDiff, FrameContext, MAX_FRAMES, MAX_NONCE_KEYS, MAX_NONCE_SEQ, NONCE_MANAGER, ProofVerifiers, SlotDiff, TransactionDiff, nonce_slot}
 use ingot::logs::LogBuffer
 use ingot::source::StateSource
 use ingot::status::{ERR_HOST_ALLOCATION, ERR_STATE_UNAVAILABLE, ERR_STATIC_WRITE, OK}
-use ingot::journal::{Change, ChangeKind, Mark}
-use ingot::state::{Field, Sender, StorageKey, WorldState, WriteError, Written, address_word, designator}
+use ingot::journal::{Change, ChangeKind, Mark, PendingCodeEntry}
+use ingot::state::{
+    DELEGATION_LEN, ECDSA_DISABLED_BIT, EMPTY_CODE_HASH, Field, Sender, StorageKey, WorldState, WriteError, Written, address_word, designator,
+    execution_delegate,
+}
 use ingot::types::{Config, Program}
-use ingot::gas::{StorageCharge, storage_charge}
+use ingot::gas::{NEW_ACCOUNT, STORAGE_SET, StorageCharge, storage_charge}
 use ingot::vm::Buffers
 use fevm_precompiles::is_precompile
-use swisstable::Lookup
+use swisstable::{Lookup, SwissTable}
 
 // The caller of system calls (EIP-4788). From EIP-7708 an ether transfer's
 // log comes from it, with the topic
@@ -30,6 +35,14 @@ const TRANSFER_TOPIC: u256 = 0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a1162
 // `transient_empty`: transient storage was empty at the checkpoint, so
 // reverting to it empties the table instead of undoing each write.
 pub struct Checkpoint { position: usize, depth: usize, was_static: bool, refund: i128, logs: u64, transient_empty: bool }
+
+// The nonce writes that approving payment will make, and their state gas.
+pub(ingot) struct FramePayment {
+    pub(ingot) state_gas: u64,
+    nonce_seq: u64,
+    keys: [u256; MAX_NONCE_KEYS],
+    key_count: usize,
+}
 
 pub struct TransactionResult {
     pub state: WorldState,
@@ -65,6 +78,17 @@ pub struct Transaction<S: StateSource = ()> {
     access: AccessRecorder,
     // What the block changed, with what it held before, while a block runs.
     changes: BlockChanges,
+    // EIP-8141: frame transaction context and journaled approval/refill state.
+    frame_ctx: Option<FrameContext>,
+    sender_approved: bool,
+    payer: Option<u256>,
+    frame_refunds: [u64; MAX_FRAMES],
+    // EIP-7906: lazily built net transaction diff cache for TXTRACE in ASSERT frames.
+    tx_diff: Option<TransactionDiff>,
+    tx_diff_journal_len: usize,
+    // The leanSPHINCS check of PROOF frames (see `ProofVerifiers`). It belongs to the host, so `begin`
+    // keeps it; it rejects every proof until a test sets another.
+    proof_verifiers: ProofVerifiers,
 }
 
 impl Transaction<()> {
@@ -107,6 +131,13 @@ impl<S: StateSource> Transaction<S> {
             buffers,
             access: AccessRecorder::new(),
             changes: BlockChanges::new(),
+            frame_ctx: Option::None,
+            sender_approved: false,
+            payer: Option::None,
+            frame_refunds: [0; MAX_FRAMES],
+            tx_diff: Option::None,
+            tx_diff_journal_len: 0,
+            proof_verifiers: ProofVerifiers::reject_all(),
         }
     }
 
@@ -121,6 +152,12 @@ impl<S: StateSource> Transaction<S> {
         self.is_static = false
         self.config = config
         self.blob_hashes.clear()
+        self.frame_ctx = Option::None
+        self.sender_approved = false
+        self.payer = Option::None
+        self.frame_refunds = [0; MAX_FRAMES]
+        self.tx_diff = Option::None
+        self.tx_diff_journal_len = 0
     }
 
     /// Starts the next run as `begin` does, with no account warm from the
@@ -159,6 +196,12 @@ impl<S: StateSource> Transaction<S> {
     pub(ingot) fn changes(mut self) -> mut BlockChanges { mut self.changes }
 
     pub fn buffers(mut self) -> mut Buffers { mut self.buffers }
+
+    /// The leanSPHINCS check that PROOF frames use.
+    pub fn proof_verifiers(self) -> ref ProofVerifiers { ref self.proof_verifiers }
+
+    /// Replaces the leanSPHINCS check that PROOF frames use; the default rejects every proof.
+    pub fn set_proof_verifiers(mut self, _ verifiers: own ProofVerifiers) { self.proof_verifiers = verifiers }
 
     pub fn logs(self) -> ref LogBuffer { ref self.logs }
     pub fn take_logs(mut self) -> LogBuffer { core::mem::replace(mut self.logs, LogBuffer::new()) }
@@ -383,6 +426,8 @@ impl<S: StateSource> Transaction<S> {
         core::assert(self.depth == checkpoint.depth)
         self.depth -= 1
         self.is_static = checkpoint.was_static
+        self.tx_diff = Option::None
+        self.tx_diff_journal_len = 0
     }
 
     pub fn revert(mut self, _ checkpoint: own Checkpoint) {
@@ -393,6 +438,8 @@ impl<S: StateSource> Transaction<S> {
         self.refund = checkpoint.refund
         self.depth -= 1
         self.is_static = checkpoint.was_static
+        self.tx_diff = Option::None
+        self.tx_diff_journal_len = 0
     }
 
     // Undoes the journal's changes past `position`, latest first, but for
@@ -437,6 +484,34 @@ impl<S: StateSource> Transaction<S> {
                     Option::None => self.state.set_code(address, code: empty),
                 }
                 core::assert(restored == OK)
+            },
+            ChangeKind::CodeAdopted { prev_offset, prev_len, prev_adopted, .. } => {
+                core::assert(self.state.set_code(
+                    address, code: self.buffers.journal.code_slice(offset: prev_offset, len: prev_len),
+                ) == OK)
+                if !prev_adopted { let _ = self.buffers.adopted_code.remove(address) }
+            },
+            ChangeKind::PendingCode { had_previous, prev_offset, prev_len, prev_hash } => {
+                if had_previous {
+                    core::assert(self.buffers.pending_code.try_insert(
+                        address, PendingCodeEntry { offset: prev_offset, len: prev_len, hash: prev_hash },
+                    ))
+                } else {
+                    let _ = self.buffers.pending_code.remove(address)
+                }
+            },
+            ChangeKind::FrameApprovedExecution => self.sender_approved = false,
+            ChangeKind::FrameApprovedPayer => self.payer = Option::None,
+            ChangeKind::SlotOwner { slot, had_previous, previous } => {
+                let key = StorageKey { address, slot }
+                if had_previous {
+                    core::assert(self.buffers.slot_owners.try_insert(key, previous))
+                } else {
+                    let _ = self.buffers.slot_owners.remove(key)
+                }
+            },
+            ChangeKind::FrameRefund { frame, previous } => {
+                if frame < MAX_FRAMES { self.frame_refunds[frame] = previous }
             },
         }
         if change.created() { self.state.remove_empty_account(address) }
@@ -564,6 +639,10 @@ impl<S: StateSource> Transaction<S> {
         self.assert_loaded(address)
         self.state.code_hash(address)
     }
+    pub fn raw_code_hash(mut self, _ address: u256) -> u256 {
+        self.assert_loaded(address)
+        self.state.raw_code_hash(address)
+    }
     pub fn code(self, _ address: u256) -> ref MemSpan {
         self.assert_code_known(address)
         self.state.code(address)
@@ -571,6 +650,11 @@ impl<S: StateSource> Transaction<S> {
     pub fn delegate(self, _ address: u256) -> Option<u256> {
         self.assert_code_known(address)
         self.state.delegate(address)
+    }
+    /// The account that the code of `address` delegates to when it runs, under `F` (see `execution_delegate`).
+    pub fn execution_delegate<F: Rules>(self, _ address: u256) -> Option<u256> {
+        self.assert_code_known(address)
+        execution_delegate<F>(self.state.code(address))
     }
     pub fn program(self, _ address: u256) -> Program {
         self.assert_code_known(address)
@@ -699,7 +783,7 @@ impl<S: StateSource> Transaction<S> {
         self.started = true
         let address = address_word(address)
         self.assert_code_known(address)
-        let previous = self.state.delegate(address)
+        let previous = self.state.indicator_word(address)
         core::assert(self.state.code_size(address) == 0 || previous.is_some())
         // Clearing no code changes nothing, and makes no account, with nothing to undo.
         if delegate == 0 && previous.is_none() { return OK }
@@ -753,6 +837,525 @@ impl<S: StateSource> Transaction<S> {
         self.journal(address, ChangeKind::Transient { slot, previous })
     }
 
+    /// Notes a BAL read of `address` without warming it (e.g. SETCODEFROM delegate/current).
+    pub fn record_read(mut self, _ address: u256) -> i32 {
+        if self.access.recording() { self.note_read(address_word(address)) } else { OK }
+    }
+
+    /// EIP-8250: notes a BAL read of `(address, slot)` without EIP-2929 warming.
+    pub fn record_storage_read(mut self, address: u256, slot: u256) -> i32 {
+        if !self.access.recording() { return OK }
+        let addr = address_word(address)
+        let status = self.note_read(addr)
+        if status != OK { return status }
+        self.access.slot(addr, slot)
+        OK
+    }
+
+    /// EIP-8141: attaches a frame transaction context for the current frame.
+    pub fn set_frame_context(mut self, _ ctx: own FrameContext) {
+        self.frame_ctx = Option::Some(ctx)
+    }
+
+    pub fn take_frame_context(mut self) -> Option<FrameContext> {
+        self.frame_ctx.take()
+    }
+
+    pub fn frame_context(self) -> ref Option<FrameContext> { ref self.frame_ctx }
+
+    pub fn frame_context_mut(mut self) -> mut Option<FrameContext> { mut self.frame_ctx }
+
+    pub fn in_frame_tx(self) -> bool { self.frame_ctx.is_some() }
+
+    pub fn is_pure(self) -> bool {
+        match self.frame_ctx {
+            Option::Some(ref ctx) => ctx.is_pure(),
+            Option::None => false,
+        }
+    }
+
+    pub fn in_assert_frame(self) -> bool {
+        match self.frame_ctx {
+            Option::Some(ref ctx) => ctx.in_assert_frame(),
+            Option::None => false,
+        }
+    }
+
+    // EIP-7906: constructs the sorted net diff from surviving journal entries and current world state.
+    fn build_tx_diff(mut self) -> Option<TransactionDiff> {
+        var pre_balances = SwissTable<u256, u256>::empty()
+        var pre_nonces = SwissTable<u256, u256>::empty()
+        var pre_codes = SwissTable<u256, u256>::empty()
+        var pre_slots = SwissTable<StorageKey, u256>::empty()
+        var position: usize = 0
+        while position < self.buffers.journal.len() {
+            let change = self.buffers.journal.changes()[position]
+            position += 1
+            let address = change.address
+            match change.kind {
+                ChangeKind::Account { field, previous, .. } => match field {
+                    Field::Balance => if !pre_balances.contains(address)
+                        && !pre_balances.try_insert(address, previous)
+                    {
+                        return Option::None
+                    },
+                    Field::Nonce => if !pre_nonces.contains(address)
+                        && !pre_nonces.try_insert(address, previous)
+                    {
+                        return Option::None
+                    },
+                },
+                ChangeKind::Sender { nonce, balance, .. } => {
+                    if !pre_nonces.contains(address) && !pre_nonces.try_insert(address, nonce) {
+                        return Option::None
+                    }
+                    if !pre_balances.contains(address) && !pre_balances.try_insert(address, balance) {
+                        return Option::None
+                    }
+                },
+                ChangeKind::Contract { balance, .. } => {
+                    if !pre_nonces.contains(address) && !pre_nonces.try_insert(address, 0) {
+                        return Option::None
+                    }
+                    if !pre_balances.contains(address) && !pre_balances.try_insert(address, balance) {
+                        return Option::None
+                    }
+                },
+                ChangeKind::Storage { slot, previous, .. } => {
+                    let key = StorageKey { address, slot }
+                    if !pre_slots.contains(key) && !pre_slots.try_insert(key, previous) {
+                        return Option::None
+                    }
+                },
+                ChangeKind::Code { .. } => {
+                    if !pre_codes.contains(address) && !pre_codes.try_insert(address, EMPTY_CODE_HASH) {
+                        return Option::None
+                    }
+                },
+                ChangeKind::Delegation { previous, .. } => {
+                    if !pre_codes.contains(address) {
+                        let pre_hash = match previous {
+                            Option::Some(delegate) => keccak256_word(designator(delegate)),
+                            Option::None => EMPTY_CODE_HASH,
+                        }
+                        if !pre_codes.try_insert(address, pre_hash) { return Option::None }
+                    }
+                },
+                ChangeKind::CodeAdopted { prev_hash, .. } => {
+                    if !pre_codes.contains(address) && !pre_codes.try_insert(address, prev_hash) {
+                        return Option::None
+                    }
+                },
+                _ => {},
+            }
+        }
+        var balances: MemVec<AccountDiff> = MemVec::new()
+        for slot in 0..pre_balances.capacity() {
+            let entry = pre_balances.entry(slot)
+            if entry.occupied {
+                let after = self.state.balance(entry.key)
+                if entry.value != after {
+                    if balances.try_push(AccountDiff { address: entry.key, before: entry.value, after }).is_err() {
+                        return Option::None
+                    }
+                }
+            }
+        }
+        var slots: MemVec<SlotDiff> = MemVec::new()
+        for slot in 0..pre_slots.capacity() {
+            let entry = pre_slots.entry(slot)
+            if entry.occupied {
+                let after = self.state.storage_load(entry.key.address, entry.key.slot)
+                if entry.value != after {
+                    if slots.try_push(SlotDiff {
+                        address: entry.key.address, slot: entry.key.slot, before: entry.value, after,
+                    }).is_err() {
+                        return Option::None
+                    }
+                }
+            }
+        }
+        var codes: MemVec<AccountDiff> = MemVec::new()
+        for slot in 0..pre_codes.capacity() {
+            let entry = pre_codes.entry(slot)
+            if entry.occupied {
+                let after = self.state.raw_code_hash(entry.key)
+                if entry.value != after {
+                    if codes.try_push(AccountDiff { address: entry.key, before: entry.value, after }).is_err() {
+                        return Option::None
+                    }
+                }
+            }
+        }
+        var nonces: MemVec<AccountDiff> = MemVec::new()
+        for slot in 0..pre_nonces.capacity() {
+            let entry = pre_nonces.entry(slot)
+            if entry.occupied {
+                let after = self.state.nonce(entry.key)
+                if entry.value != after {
+                    if nonces.try_push(AccountDiff { address: entry.key, before: entry.value, after }).is_err() {
+                        return Option::None
+                    }
+                }
+            }
+        }
+        balances.sort()
+        slots.sort()
+        codes.sort()
+        nonces.sort()
+        Option::Some(TransactionDiff { balances, slots, codes, nonces })
+    }
+
+    /// EIP-7906 TXTRACE lookup over the cached net diff (matching TransactionDiff.lean).
+    pub fn tx_trace(mut self, param: u256, index: u256) -> Result<i32, Option<u256>> {
+        if !self.in_assert_frame() { return Result::Ok(Option::None) }
+        if self.tx_diff.is_none() || self.tx_diff_journal_len != self.buffers.journal.len() {
+            let Option::Some(diff) = self.build_tx_diff() else {
+                return Result::Err(ERR_HOST_ALLOCATION)
+            }
+            self.tx_diff = Option::Some(diff)
+            self.tx_diff_journal_len = self.buffers.journal.len()
+        }
+        match self.tx_diff {
+            Option::Some(ref diff) => match self.frame_ctx {
+                Option::Some(ref ctx) => Result::Ok(diff.trace(
+                    events: ctx.events, max_cost: ctx.max_cost, payer: self.payer, param, index,
+                )),
+                Option::None => Result::Ok(Option::None),
+            },
+            Option::None => Result::Ok(Option::None),
+        }
+    }
+
+    pub fn sender_approved(self) -> bool { self.sender_approved }
+    pub fn payer(self) -> Option<u256> { self.payer }
+    pub fn frame_refunds(self) -> [u64; MAX_FRAMES] { self.frame_refunds }
+
+    pub fn reset_frame_refunds(mut self) { self.frame_refunds = [0; MAX_FRAMES] }
+
+    /// Clears EIP-1153 transient storage (between frames of a frame transaction).
+    pub fn clear_transient(mut self) { self.buffers.transient.clear() }
+
+    pub fn set_sender_approved(mut self) -> i32 {
+        self.started = true
+        if self.sender_approved { return OK }
+        self.sender_approved = true
+        self.journal(0, ChangeKind::FrameApprovedExecution)
+    }
+
+    // Prepare approval before setting either approval flag. The caller charges
+    // the frame's gas and applies the prepared writes at its own checkpoint.
+    pub(ingot) fn frame_payment<F: Rules>(mut self, sender: u256, state_budget: u64) -> Result<i32, Option<FramePayment>> {
+        var keys: [u256; MAX_NONCE_KEYS] = [0; MAX_NONCE_KEYS]
+        var key_count: usize = 0
+        var nonce_seq: u64 = 0
+        if F::KEYED_NONCES {
+            if let Option::Some(ref ctx) = self.frame_context() {
+                nonce_seq = ctx.tx.nonce
+                let count = ctx.tx.nonce_keys.len()
+                key_count = if count <= MAX_NONCE_KEYS { count } else { MAX_NONCE_KEYS }
+                for i in 0..key_count { keys[i] = ctx.tx.nonce_keys[i] }
+            }
+        }
+        let state_gas = if key_count == 0 {
+            let loaded = self.load_account(sender)
+            if loaded != OK { return Result::Err(loaded) }
+            if self.nonce(sender) >= MAX_NONCE_SEQ as u256 { return Result::Ok(Option::None) }
+            if self.is_empty(sender) { NEW_ACCOUNT } else { 0 }
+        } else {
+            let loaded = self.load_account(NONCE_MANAGER)
+            if loaded != OK { return Result::Err(loaded) }
+            var first_uses: u64 = 0
+            for i in 0..key_count {
+                let slot = nonce_slot(sender, key: keys[i])
+                let slot_loaded = self.load_slot(address: NONCE_MANAGER, slot)
+                if slot_loaded != OK { return Result::Err(slot_loaded) }
+                if self.storage_load(address: NONCE_MANAGER, slot) == 0 {
+                    first_uses += 1
+                }
+            }
+            STORAGE_SET * first_uses
+        }
+        if state_gas > state_budget { return Result::Ok(Option::None) }
+        Result::Ok(Option::Some(FramePayment { state_gas, nonce_seq, keys, key_count }))
+    }
+
+    pub(ingot) fn approve_payment_for_frame(mut self, _ approval: FramePayment, sender: u256, payer: u256, max_cost: u256) -> i32 {
+        if approval.key_count == 0 { return self.approve_payment(sender, payer, max_cost) }
+        self.approve_payment_keyed(sender, payer, max_cost,
+                                   nonce_seq: approval.nonce_seq, keys: approval.keys, key_count: approval.key_count)
+    }
+
+    /// EIP-8141 APPROVE payment effect: increments `sender` nonce, debits `max_cost`
+    /// from `payer`, and records `payer` as the transaction payer. Allowed in a
+    /// static VERIFY frame, and journaled so reverts undo all three effects.
+    pub fn approve_payment(mut self, sender: u256, payer: u256, max_cost: u256) -> i32 {
+        self.started = true
+        let sender = address_word(sender)
+        let payer = address_word(payer)
+        self.assert_loaded(sender)
+        self.assert_loaded(payer)
+        var status = self.record_read(sender)
+        if status == OK { status = self.record_read(payer) }
+        if status == OK {
+            status = self.journal_write(Field::Nonce, sender, self.state.add(Field::Nonce, sender, amount: 1))
+        }
+        if status == OK {
+            status = self.journal_write(Field::Balance, payer, self.state.subtract(Field::Balance, payer, amount: max_cost))
+        }
+        if status == OK {
+            self.payer = Option::Some(payer)
+            status = self.journal(payer, ChangeKind::FrameApprovedPayer)
+        }
+        status
+    }
+
+    /// EIP-8250 APPROVE payment effect for keyed nonces: updates each selected
+    /// `(NONCE_MANAGER, nonce_slot(sender, key))` slot through the journal without
+    /// EIP-2929 warming, debits `max_cost` from `payer`, and records `payer`.
+    /// Fails with a host error if `NONCE_MANAGER` does not exist (matching
+    /// `KeyedNonces.lean:78-88`).
+    pub fn approve_payment_keyed(mut self, sender: u256, payer: u256, max_cost: u256,
+                                 nonce_seq: u64, keys: [u256; MAX_NONCE_KEYS], key_count: usize) -> i32 {
+        self.started = true
+        let sender = address_word(sender)
+        let payer = address_word(payer)
+        let manager = address_word(NONCE_MANAGER)
+        self.assert_loaded(manager)
+        self.assert_loaded(payer)
+        if !self.state.exists(manager) { return ERR_HOST_ALLOCATION }
+        let consumed: u256 = if nonce_seq == MAX_NONCE_SEQ {
+            MAX_NONCE_SEQ as u256
+        } else {
+            (nonce_seq as u256) + 1
+        }
+        var status = self.record_read(payer)
+        var i: usize = 0
+        while status == OK && i < key_count {
+            let slot = nonce_slot(sender, key: keys[i])
+            status = self.record_storage_read(address: manager, slot)
+            if status == OK {
+                let sk = StorageKey { address: manager, slot }
+                let previous = self.storage_load(address: manager, slot)
+                if !self.buffers.originals.contains(sk) && !self.buffers.originals.try_insert(sk, previous) {
+                    status = ERR_HOST_ALLOCATION
+                } else if previous != consumed {
+                    if !self.state.storage_store(manager, slot, consumed) {
+                        status = ERR_HOST_ALLOCATION
+                    } else {
+                        status = self.journal(manager, ChangeKind::Storage { slot, previous, existed: true })
+                    }
+                }
+            }
+            i += 1
+        }
+        if status == OK {
+            status = self.journal_write(Field::Balance, payer, self.state.subtract(Field::Balance, payer, amount: max_cost))
+        }
+        if status == OK {
+            self.payer = Option::Some(payer)
+            status = self.journal(payer, ChangeKind::FrameApprovedPayer)
+        }
+        status
+    }
+
+    /// EIP-8141: records `frame` as the owner of the outstanding SSTORE state-gas charge on `(address, slot)`.
+    pub fn set_slot_owner(mut self, address: u256, slot: u256, frame: usize) -> i32 {
+        self.started = true
+        let address = address_word(address)
+        let key = StorageKey { address, slot }
+        let existing = self.buffers.slot_owners.get(key)
+        if !self.buffers.slot_owners.try_insert(key, frame) { return ERR_HOST_ALLOCATION }
+        self.journal(address, ChangeKind::SlotOwner { slot, had_previous: existing.found, previous: existing.value })
+    }
+
+    /// EIP-8141: removes the outstanding owner of `(address, slot)` and returns it, or `current_frame` if none.
+    pub fn take_slot_owner(mut self, address: u256, slot: u256, current_frame: usize) -> Result<i32, usize> {
+        self.started = true
+        let address = address_word(address)
+        let key = StorageKey { address, slot }
+        let existing = self.buffers.slot_owners.get(key)
+        if !existing.found { return Result::Ok(current_frame) }
+        let owner = existing.value
+        let _ = self.buffers.slot_owners.remove(key)
+        let status = self.journal(address, ChangeKind::SlotOwner { slot, had_previous: true, previous: owner })
+        if status != OK { return Result::Err(status) }
+        Result::Ok(owner)
+    }
+
+    /// EIP-8141: credits `amount` state-gas refill against earlier `frame`'s receipt.
+    pub fn add_frame_refund(mut self, frame: usize, amount: u64) -> i32 {
+        self.started = true
+        if frame >= MAX_FRAMES || amount == 0 { return OK }
+        let previous = self.frame_refunds[frame]
+        self.frame_refunds[frame] = previous + amount
+        self.journal(0, ChangeKind::FrameRefund { frame, previous })
+    }
+
+    /// EIP-8298: accounts created by earlier system calls at the same BAL index.
+    pub fn mark_created_earlier(mut self, _ address: u256) -> bool {
+        self.buffers.created_earlier.try_insert(address_word(address), true)
+    }
+
+    pub fn was_created_earlier(self, _ address: u256) -> bool {
+        self.buffers.created_earlier.contains(address_word(address))
+    }
+
+    pub fn clear_created_earlier(mut self) {
+        self.buffers.created_earlier.clear()
+    }
+
+    /// Copies accounts created in the current run into `created_earlier` (for same-index system calls).
+    pub fn record_created_for_next_call(mut self) -> bool {
+        for slot in 0..self.buffers.marks.capacity() {
+            let entry = self.buffers.marks.entry(slot)
+            if entry.occupied && (entry.value & Mark::Created.bit()) != 0 {
+                if !self.buffers.created_earlier.try_insert(entry.key, true) { return false }
+            }
+        }
+        true
+    }
+
+    /// EIP-8298: pending code hash for `address`, if SETCODEFROM recorded one.
+    pub fn pending_code_hash(self, _ address: u256) -> Option<u256> {
+        let lookup = self.buffers.pending_code.get(address_word(address))
+        if lookup.found { Option::Some(lookup.value.hash) } else { Option::None }
+    }
+
+    pub fn has_pending_code(self, _ address: u256) -> bool {
+        self.buffers.pending_code.contains(address_word(address))
+    }
+
+    /// EIP-8298: records `source`'s code bytes and `code_hash` as the pending code of `address`.
+    pub fn set_pending_code(mut self, address: u256, code_hash: u256, source: u256) -> i32 {
+        self.started = true
+        let addr = address_word(address)
+        let src = address_word(source)
+        self.assert_code_known(src)
+        let code = self.state.code(src)
+        let offset = self.buffers.pending_code_bytes.len()
+        if code.len() != 0 {
+            if !self.buffers.pending_code_bytes.try_reserve(code.len()) { return ERR_HOST_ALLOCATION }
+            self.buffers.pending_code_bytes.extend_from(code)
+        }
+        let existing = self.buffers.pending_code.get(addr)
+        let entry = PendingCodeEntry { offset, len: code.len(), hash: code_hash }
+        if !self.buffers.pending_code.try_insert(addr, entry) { return ERR_HOST_ALLOCATION }
+        self.journal(addr, ChangeKind::PendingCode {
+            had_previous: existing.found,
+            prev_offset: existing.value.offset,
+            prev_len: existing.value.len,
+            prev_hash: existing.value.hash,
+        })
+    }
+
+    /// EIP-7851: records `0xef0101 || delegate` as the pending code of `address`, in place of any earlier
+    /// pending code of it. The end of the top-level frame writes it. Nothing else changes until then.
+    pub fn set_pending_delegation(mut self, address: u256, delegate: u256) -> i32 {
+        self.started = true
+        let addr = address_word(address)
+        let indicator = designator(address_word(delegate) | ECDSA_DISABLED_BIT)
+        let offset = self.buffers.pending_code_bytes.len()
+        if !self.buffers.pending_code_bytes.try_reserve(DELEGATION_LEN) { return ERR_HOST_ALLOCATION }
+        for i in 0..DELEGATION_LEN {
+            let at = self.buffers.pending_code_bytes.len()
+            core::assert(self.buffers.pending_code_bytes.try_resize(at + 1))
+            self.buffers.pending_code_bytes[at] = indicator[i]
+        }
+        let existing = self.buffers.pending_code.get(addr)
+        let entry = PendingCodeEntry { offset, len: DELEGATION_LEN, hash: keccak256_word(indicator) }
+        if !self.buffers.pending_code.try_insert(addr, entry) { return ERR_HOST_ALLOCATION }
+        self.journal(addr, ChangeKind::PendingCode {
+            had_previous: existing.found,
+            prev_offset: existing.value.offset,
+            prev_len: existing.value.len,
+            prev_hash: existing.value.hash,
+        })
+    }
+
+    // Writes one pending indicator (EIP-7851) to `addr`, which holds an indicator: the code becomes the
+    // one pending. A hash that is the account's code hash writes nothing, and nor does an account that
+    // does not exist (matching State/Tracker.lean `adoptCode`).
+    fn adopt_delegation(mut self, _ addr: u256, _ entry: PendingCodeEntry) -> i32 {
+        self.assert_code_known(addr)
+        if !self.state.exists(addr) { return OK }
+        if self.state.raw_code_hash(addr) == entry.hash { return OK }
+        let previous = self.state.indicator_word(addr)
+        core::assert(previous.is_some())
+        // Journaled first: restoring an indicator can need allocation.
+        let kind = ChangeKind::Delegation { previous, existed: true }
+        if !self.buffers.journal.push(Change { address: addr, kind }) { return ERR_HOST_ALLOCATION }
+        let written = self.state.set_code_unhashed(
+            address: addr, code: self.buffers.pending_code_bytes.slice(offset: entry.offset, len: entry.len),
+        )
+        if written != OK { let _ = self.buffers.journal.pop() }
+        written
+    }
+
+    // Applies one pending code adoption to `addr` (matching State/Tracker.lean `adoptCode`).
+    fn adopt_code(mut self, _ addr: u256, _ entry: PendingCodeEntry) -> i32 {
+        self.assert_code_known(addr)
+        if !self.state.exists(addr) { return OK }
+        let prev_hash = self.state.raw_code_hash(addr)
+        if prev_hash == entry.hash { return OK }
+        let prev_len = self.state.code_size(addr)
+        let Option::Some(prev_offset) = self.buffers.journal.save_code(self.state.code(addr)) else {
+            return ERR_HOST_ALLOCATION
+        }
+        let prev_adopted = self.buffers.adopted_code.contains(addr)
+        let kind = ChangeKind::CodeAdopted { prev_offset, prev_len, prev_hash, existed: true, prev_adopted }
+        if !self.buffers.journal.push(Change { address: addr, kind }) { return ERR_HOST_ALLOCATION }
+        let written = self.state.set_code(
+            address: addr, code: self.buffers.pending_code_bytes.slice(offset: entry.offset, len: entry.len),
+        )
+        if written != OK {
+            let _ = self.buffers.journal.pop()
+            return written
+        }
+        if !self.buffers.adopted_code.try_insert(addr, true) {
+            let change = self.buffers.journal.pop()
+            self.undo(change)
+            return ERR_HOST_ALLOCATION
+        }
+        OK
+    }
+
+    /// EIP-8298: writes and clears the pending code hash of `address` (at creation exit).
+    pub fn write_pending_code_of(mut self, _ address: u256) -> i32 {
+        let addr = address_word(address)
+        let lookup = self.buffers.pending_code.get(addr)
+        if !lookup.found { return OK }
+        let entry = lookup.value
+        let _ = self.buffers.pending_code.remove(addr)
+        let status = self.journal(addr, ChangeKind::PendingCode {
+            had_previous: true, prev_offset: entry.offset, prev_len: entry.len, prev_hash: entry.hash,
+        })
+        if status != OK { return status }
+        self.adopt_code(addr, entry)
+    }
+
+    /// EIP-8298 and EIP-7851: writes and clears all pending code (at top-level frame exit).
+    pub fn write_pending_code<F: Rules>(mut self) -> i32 {
+        if self.buffers.pending_code.len() == 0 { return OK }
+        var items: MemVec<(u256, PendingCodeEntry)> = MemVec::new()
+        if !items.try_reserve(self.buffers.pending_code.len()) { return ERR_HOST_ALLOCATION }
+        for slot in 0..self.buffers.pending_code.capacity() {
+            let entry = self.buffers.pending_code.entry(slot)
+            if entry.occupied { items.push((entry.key, entry.value)) }
+        }
+        for (addr, entry) in items {
+            let _ = self.buffers.pending_code.remove(addr)
+            var status = self.journal(addr, ChangeKind::PendingCode {
+                had_previous: true, prev_offset: entry.offset, prev_len: entry.len, prev_hash: entry.hash,
+            })
+            if status == OK {
+                status = if F::SETSELFDELEGATE { self.adopt_delegation(addr, entry) } else { self.adopt_code(addr, entry) }
+            }
+            if status != OK { return status }
+        }
+        OK
+    }
+
     // End-of-transaction deletions, after every frame has closed and fees are
     // paid: self-destructed accounts created by this transaction, and touched
     // accounts left empty, which the block's changes note. Each loses its
@@ -801,13 +1404,21 @@ impl<S: StateSource> Transaction<S> {
         while position < self.buffers.journal.len() {
             let change = self.buffers.journal.changes()[position]
             position += 1
-            if !self.changes.keep(change, world: self.state, originals: self.buffers.originals) {
+            if !self.changes.keep(change, world: self.state, originals: self.buffers.originals,
+                                  journal: self.buffers.journal) {
                 // The list has part of a run that is to be undone.
                 self.access.fail()
                 return false
             }
             if !listing { continue }
             let address = change.address
+            let touches_account = match change.kind {
+                ChangeKind::PendingCode { .. } | ChangeKind::FrameApprovedExecution
+                    | ChangeKind::FrameApprovedPayer | ChangeKind::SlotOwner { .. }
+                    | ChangeKind::FrameRefund { .. } => false,
+                _ => true,
+            }
+            if !touches_account { continue }
             if self.note_read(address) != OK {
                 self.access.fail()
                 continue
@@ -816,6 +1427,7 @@ impl<S: StateSource> Transaction<S> {
             // made, of its nonce, code and storage, so they end as they
             // began; from EIP-8246 it keeps the ether.
             let cleared = self.marked(address, Mark::Doomed)
+            let adopted = self.buffers.adopted_code.contains(address)
             match change.kind {
                 ChangeKind::Account { field, previous, .. } => match field {
                     Field::Balance => self.note_balance(address, previous),
@@ -836,8 +1448,19 @@ impl<S: StateSource> Transaction<S> {
                         self.access.storage(address, slot, pre: original, post: self.state.storage_load(address, slot))
                     }
                 },
-                ChangeKind::Code { .. } => if !cleared { self.note_code(address, previous: Option::None) },
-                ChangeKind::Delegation { previous, .. } => if !cleared { self.note_code(address, previous) },
+                ChangeKind::Code { .. } => if !cleared {
+                    self.note_code_with_hash(address, pre_hash: EMPTY_CODE_HASH, adopted)
+                },
+                ChangeKind::Delegation { previous, .. } => if !cleared {
+                    let pre_hash = match previous {
+                        Option::Some(delegate) => keccak256_word(designator(delegate)),
+                        Option::None => EMPTY_CODE_HASH,
+                    }
+                    self.note_code_with_hash(address, pre_hash, adopted)
+                },
+                ChangeKind::CodeAdopted { prev_hash, .. } => if !cleared {
+                    self.note_code_with_hash(address, pre_hash: prev_hash, adopted)
+                },
                 _ => {},
             }
         }
@@ -856,8 +1479,11 @@ impl<S: StateSource> Transaction<S> {
         }
     }
 
-    fn note_code(mut self, _ address: u256, previous: Option<u256>) {
-        if self.first_note(address, NOTED_CODE) { self.access.code(address, pre: previous, post: self.state.code(address)) }
+    fn note_code_with_hash(mut self, _ address: u256, pre_hash: u256, adopted: bool) {
+        if self.first_note(address, NOTED_CODE) {
+            let post_hash = self.state.raw_code_hash(address)
+            self.access.code_with_hash(address, pre_hash, post: self.state.code(address), post_hash, adopted)
+        }
     }
 
     // Commit/abort the transaction only after every frame has been closed.
@@ -875,6 +1501,16 @@ impl<S: StateSource> Transaction<S> {
         self.buffers.marks.clear()
         self.buffers.warm_storage.clear()
         self.buffers.originals.clear()
+        self.buffers.pending_code.clear()
+        self.buffers.pending_code_bytes.truncate(0)
+        self.buffers.adopted_code.clear()
+        self.buffers.slot_owners.clear()
+        self.frame_ctx = Option::None
+        self.sender_approved = false
+        self.payer = Option::None
+        self.frame_refunds = [0; MAX_FRAMES]
+        self.tx_diff = Option::None
+        self.tx_diff_journal_len = 0
     }
 
     /// The state, source and buffers, after `end`.

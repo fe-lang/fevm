@@ -1,32 +1,135 @@
-// Hard forks: `Fork` names one for a host's `Config`, and `Rules` gives the
-// interpreter its rules as constants.
+// A host selects a fork or pin through `Fork`. The interpreter specializes on
+// that selection's `Rules`. Each pin adds a set of proposal revisions to Amsterdam.
 
-/// A hard fork, which a host selects in `Config`.
+use core::Option
+use ingot::constants::MAX_U256
+use ingot::frame::{
+    EXPIRY_VERIFIER, FRAME_TX_TYPE, LEANSPHINCS_VERIFIER, NONCE_MANAGER, P256_VERIFIER,
+    RECENT_ROOT_ADDRESS, SECP256K1_VERIFIER,
+}
+
+/// A hard fork or a pin, which a host selects in `Config`.
 pub enum Fork {
     Osaka,
     // Glamsterdam's execution layer (EIP-7773).
     Amsterdam,
+    // The execution scope of hegota-devnet-0.
+    HegotaDevnet0,
+    // The devnet proposals with EIP-8298 in place of EIP-7851.
+    BogotaEip8298,
+    // Provisional proposals after Hegota (EIP-7906, EIP-8250, EIP-4758,
+    // EIP-8253, EIP-8272), building on `HegotaDevnet0`.
+    BogotaProvisional,
 }
 
 impl Copy for Fork {}
 
+// The fevm session and native case selectors.
+const FORK_OSAKA: u8 = 0
+const FORK_AMSTERDAM: u8 = 1
+const FORK_HEGOTA_DEVNET_0: u8 = 2
+const FORK_BOGOTA_EIP8298: u8 = 3
+const FORK_BOGOTA_PROVISIONAL: u8 = 4
+
 impl Fork {
-    // The forks in activation order.
+    /// The selector stored in session requests and native test cases.
+    pub const fn wire_byte(self) -> u8 {
+        match self {
+            Fork::Osaka => FORK_OSAKA,
+            Fork::Amsterdam => FORK_AMSTERDAM,
+            Fork::HegotaDevnet0 => FORK_HEGOTA_DEVNET_0,
+            Fork::BogotaEip8298 => FORK_BOGOTA_EIP8298,
+            Fork::BogotaProvisional => FORK_BOGOTA_PROVISIONAL,
+        }
+    }
+
+    /// The fork selected by a session request or native test case.
+    pub const fn from_wire_byte(_ byte: u8) -> Option<Self> {
+        match byte {
+            FORK_OSAKA => Option::Some(Fork::Osaka),
+            FORK_AMSTERDAM => Option::Some(Fork::Amsterdam),
+            FORK_HEGOTA_DEVNET_0 => Option::Some(Fork::HegotaDevnet0),
+            FORK_BOGOTA_EIP8298 => Option::Some(Fork::BogotaEip8298),
+            FORK_BOGOTA_PROVISIONAL => Option::Some(Fork::BogotaProvisional),
+            _ => Option::None,
+        }
+    }
+
+    pub(ingot) const fn eip_ids(self) -> ClaimSet {
+        match self {
+            Fork::Osaka => Osaka::EIP_IDS,
+            Fork::Amsterdam => Amsterdam::EIP_IDS,
+            Fork::HegotaDevnet0 => HegotaDevnet0::EIP_IDS,
+            Fork::BogotaEip8298 => BogotaEip8298::EIP_IDS,
+            Fork::BogotaProvisional => BogotaProvisional::EIP_IDS,
+        }
+    }
+
+    // The forks in activation order. Every pin follows Amsterdam and none follows another:
+    // the rules a pin adds are asked through their own `Rules` constants.
     const fn ordinal(self) -> u8 {
         match self {
             Fork::Osaka => 0,
             Fork::Amsterdam => 1,
+            Fork::HegotaDevnet0 => 2,
+            Fork::BogotaEip8298 => 2,
+            Fork::BogotaProvisional => 2,
         }
     }
 
-    /// Whether this fork is `fork` or a later one.
+    /// Whether this is `fork` or a later one, for Osaka and Amsterdam only. Between pins the answer
+    /// is always yes, so a rule of a later proposal is asked through its `Rules` constant.
     pub const fn since(self, _ fork: Fork) -> bool { self.ordinal() >= fork.ordinal() }
+
+    const fn proposal_settings(self) -> ProposalSettings {
+        match self {
+            Fork::Osaka => proposal_settings<Osaka>(),
+            Fork::Amsterdam => proposal_settings<Amsterdam>(),
+            Fork::HegotaDevnet0 => proposal_settings<HegotaDevnet0>(),
+            Fork::BogotaEip8298 => proposal_settings<BogotaEip8298>(),
+            Fork::BogotaProvisional => proposal_settings<BogotaProvisional>(),
+        }
+    }
+
+    /// `Rules::FRAME_TX` of this fork's rules.
+    pub const fn frame_tx(self) -> bool { self.proposal_settings().frame_tx }
+
+    /// `Rules::PQ_REGISTRATION_SYSTEM_CALLS` of this fork's rules.
+    pub const fn pq_registration_system_calls(self) -> bool { self.proposal_settings().pq_registration_system_calls }
+
+    /// `Rules::PQ_VALIDATOR_REGISTRATION_ADDRESS` of this fork's rules.
+    pub const fn pq_validator_registration_address(self) -> u256 { self.proposal_settings().pq_validator_registration_address }
+
+    /// `Rules::PQ_BUILDER_REGISTRATION_ADDRESS` of this fork's rules.
+    pub const fn pq_builder_registration_address(self) -> u256 { self.proposal_settings().pq_builder_registration_address }
+
+    /// `Rules::ZERO_NONCE_STORAGE_UPGRADE` of this fork's rules.
+    pub const fn zero_nonce_storage_upgrade(self) -> bool { self.proposal_settings().zero_nonce_storage_upgrade }
+}
+
+struct ProposalSettings {
+    frame_tx: bool,
+    pq_registration_system_calls: bool,
+    pq_validator_registration_address: u256,
+    pq_builder_registration_address: u256,
+    zero_nonce_storage_upgrade: bool,
+}
+
+const fn proposal_settings<R: Rules>() -> ProposalSettings {
+    ProposalSettings {
+        frame_tx: R::FRAME_TX,
+        pq_registration_system_calls: R::PQ_REGISTRATION_SYSTEM_CALLS,
+        pq_validator_registration_address: R::PQ_VALIDATOR_REGISTRATION_ADDRESS,
+        pq_builder_registration_address: R::PQ_BUILDER_REGISTRATION_ADDRESS,
+        zero_nonce_storage_upgrade: R::ZERO_NONCE_STORAGE_UPGRADE,
+    }
 }
 
 /// A fork's rules, as constants. The public entry points select the `Rules`
 /// type of the fork in `Config` once, and every rule folds into the code
-/// compiled for that type, so no opcode checks the fork as it runs. Each rule
-/// is defined once, from `FORK`, so a fork is one line.
+/// compiled for that type, so no opcode checks the fork as it runs. Rules that
+/// Amsterdam and Osaka differ in are defined from `FORK`. The rules of a later
+/// proposal are off or zero until a pin includes the corresponding revision.
 pub trait Rules {
     const FORK: Fork
     // EIP-7843: SLOTNUM pushes the slot number.
@@ -66,6 +169,79 @@ pub trait Rules {
     const CALL_VALUE: u64 = if Self::FORK.since(Fork::Amsterdam) { 11300 } else { 9000 }
     // CREATE and CREATE2's base; from EIP-8038, an account write and access.
     const CREATE: u64 = if Self::FORK.since(Fork::Amsterdam) { 12000 } else { 32000 }
+
+    // The proposals of the pins. Each is off until a pin includes it.
+
+    // EIP-8141: frame transactions (type 6, whose payload has seven fields, `[chain_id,
+    // nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes]`, where `nonce_keys`
+    // is empty unless KEYED_NONCES), opcodes 0xaa and 0xb0..0xb4, pure context, PROOF frames
+    // and protocol verifiers.
+    const FRAME_TX: bool = false
+    // EIP-8141: the length in bytes of a leanSPHINCS signature, which the verifier at 0x81a3
+    // checks. The parameters of the scheme are not final.
+    const LEANSPHINCS_SIGNATURE_LENGTH: usize = 0
+    // EIP-8141: the gas the verifier at 0x81a3 needs, and its proof frame must give.
+    const LEANSPHINCS_VERIFICATION_GAS: u64 = 0
+    // EIP-8298: deferred SETCODEFROM at opcode 0xa7, pending code map and BAL adopted code hashes.
+    // SETCODEFROM halts exceptionally in a frame entered by DELEGATECALL or CALLCODE.
+    const SETCODEFROM: bool = false
+    // EIP-7851: SETSELFDELEGATE at opcode 0xa7 and the indicator `0xef0101 || delegate`, which disables the
+    // account's ECDSA key. Execution treats it as the indicator `0xef0100 || delegate` of EIP-7702; the
+    // sender check, EIP-7702 authorizations and ECRECOVER do not. The new indicator is written when the
+    // top-level frame ends.
+    const SETSELFDELEGATE: bool = false
+    // EIP-7851: the gas of each SETSELFDELEGATE attempt.
+    const SETSELFDELEGATE_GAS: u64 = 0
+    // EIP-8151: ECRECOVER checks signer account code, and a call to it halts in a pure context.
+    const RESTRICTED_ECRECOVER: bool = false
+    // EIP-8483: post-quantum validator and builder registration system calls, and their addresses.
+    const PQ_REGISTRATION_SYSTEM_CALLS: bool = false
+    const PQ_VALIDATOR_REGISTRATION_ADDRESS: u256 = 0
+    const PQ_BUILDER_REGISTRATION_ADDRESS: u256 = 0
+    // EIP-7906: ASSERT frame mode, TXTRACE (0xb6), EVENTDATACOPY (0xb7) and body rollback.
+    const TX_ASSERTIONS: bool = false
+    // EIP-8250: non-empty nonce_keys, nonce manager storage, keyed gas pricing and TXPARAM 0x0C..0x0F.
+    const KEYED_NONCES: bool = false
+    // EIP-4758: SELFDESTRUCT sends full balance without deleting any account.
+    const SELFDESTRUCT_SENDALL: bool = false
+    // EIP-8253: upgrade listed zero-nonce accounts to nonce 1 on the fork transition block.
+    const ZERO_NONCE_STORAGE_UPGRADE: bool = false
+    // EIP-8272: recent root contract constant and verification frame convention.
+    const RECENT_ROOTS: bool = false
+
+    // Claims made by proposals layered over the base fork.
+    const OPCODES: u256 = 0
+    const TRANSACTION_TYPES: u256 = 0
+    const REQUEST_TYPES: u256 = 0
+    const ADDRESSES: ClaimSet = [NO_CLAIM; CLAIM_CAPACITY]
+    const EIP_IDS: ClaimSet = [NO_CLAIM; CLAIM_CAPACITY]
+    const NO_OPCODE_CONFLICT: u8 = 1
+}
+
+/// The contribution of one proposal revision. Zero values leave a scalar
+/// unchanged. Each revision of an EIP uses the same EIP number.
+pub trait Proposal {
+    const EIP: u16
+    const FRAME_TX: bool = false
+    const LEANSPHINCS_SIGNATURE_LENGTH: usize = 0
+    const LEANSPHINCS_VERIFICATION_GAS: u64 = 0
+    const SETCODEFROM: bool = false
+    const SETSELFDELEGATE: bool = false
+    const SETSELFDELEGATE_GAS: u64 = 0
+    const RESTRICTED_ECRECOVER: bool = false
+    const PQ_REGISTRATION_SYSTEM_CALLS: bool = false
+    const PQ_VALIDATOR_REGISTRATION_ADDRESS: u256 = 0
+    const PQ_BUILDER_REGISTRATION_ADDRESS: u256 = 0
+    const TX_ASSERTIONS: bool = false
+    const KEYED_NONCES: bool = false
+    const SELFDESTRUCT_SENDALL: bool = false
+    const ZERO_NONCE_STORAGE_UPGRADE: bool = false
+    const RECENT_ROOTS: bool = false
+
+    const OPCODES: u256 = 0
+    const TRANSACTION_TYPES: u256 = 0
+    const REQUEST_TYPES: u256 = 0
+    const ADDRESSES: ClaimSet = [NO_CLAIM; CLAIM_CAPACITY]
 }
 
 pub struct Osaka {}
@@ -73,3 +249,220 @@ impl Rules for Osaka { const FORK: Fork = Fork::Osaka }
 
 pub struct Amsterdam {}
 impl Rules for Amsterdam { const FORK: Fork = Fork::Amsterdam }
+
+// A pin keeps its public fork name while inheriting the Amsterdam rules.
+struct AmsterdamAt<const NAME: Fork> {}
+impl<const NAME: Fork> Rules for AmsterdamAt<NAME> {
+    const FORK: Fork = NAME
+}
+
+const CLAIM_CAPACITY: usize = 16
+const NO_CLAIM: u256 = MAX_U256
+/// A sorted set padded with a sentinel outside the range of EVM addresses.
+pub type ClaimSet = [u256; CLAIM_CAPACITY]
+
+/// Build the address set for a proposal revision.
+pub const fn address_claims<const N: usize>(_ addresses: [u256; N]) -> ClaimSet {
+    union_claims(addresses, [NO_CLAIM; CLAIM_CAPACITY])
+}
+
+// Insert each incoming claim in order, shifting larger claims up by one.
+// A duplicate or a full set stops constant evaluation.
+const fn union_claims<const N: usize>(_ incoming: [u256; N], _ prior: ClaimSet) -> ClaimSet {
+    var claims = prior
+    var index: usize = 0
+    while index < N && incoming[index] != NO_CLAIM {
+        var claim = incoming[index]
+        var slot: usize = 0
+        while claim != NO_CLAIM && slot < CLAIM_CAPACITY {
+            let existing = claims[slot]
+            if claim <= existing {
+                claims[slot] = claim / (if claim == existing { 0 } else { 1 })
+                claim = existing
+            }
+            slot += 1
+        }
+        if claim != NO_CLAIM {
+            claims[0] = claim / (claim - claim)
+        }
+        index += 1
+    }
+    claims
+}
+
+const fn disjoint_mask(_ left: u256, _ right: u256) -> u256 {
+    (left | right) / (if (left & right) == 0 { 1 } else { 0 })
+}
+
+const fn merge_value(_ left: u256, _ right: u256) -> u256 {
+    (left | right) / (if left == 0 || right == 0 || left == right { 1 } else { 0 })
+}
+
+/// Extend a base or an existing composition by one proposal revision.
+pub struct With<P, R> {}
+impl<P: Proposal, R: Rules> Rules for With<P, R> {
+    const FORK: Fork = R::FORK
+
+    const FRAME_TX: bool = P::FRAME_TX || R::FRAME_TX
+    // The merged value is zero or equal to one of the inputs, so it fits their type.
+    const LEANSPHINCS_SIGNATURE_LENGTH: usize =
+        merge_value(P::LEANSPHINCS_SIGNATURE_LENGTH as u256, R::LEANSPHINCS_SIGNATURE_LENGTH as u256).downcast_truncate()
+    const LEANSPHINCS_VERIFICATION_GAS: u64 =
+        merge_value(P::LEANSPHINCS_VERIFICATION_GAS as u256, R::LEANSPHINCS_VERIFICATION_GAS as u256).downcast_truncate()
+    const SETCODEFROM: bool = P::SETCODEFROM || R::SETCODEFROM
+    const SETSELFDELEGATE: bool = P::SETSELFDELEGATE || R::SETSELFDELEGATE
+    const SETSELFDELEGATE_GAS: u64 =
+        merge_value(P::SETSELFDELEGATE_GAS as u256, R::SETSELFDELEGATE_GAS as u256).downcast_truncate()
+    const RESTRICTED_ECRECOVER: bool = P::RESTRICTED_ECRECOVER || R::RESTRICTED_ECRECOVER
+    const PQ_REGISTRATION_SYSTEM_CALLS: bool = P::PQ_REGISTRATION_SYSTEM_CALLS || R::PQ_REGISTRATION_SYSTEM_CALLS
+    const PQ_VALIDATOR_REGISTRATION_ADDRESS: u256 =
+        merge_value(P::PQ_VALIDATOR_REGISTRATION_ADDRESS, R::PQ_VALIDATOR_REGISTRATION_ADDRESS)
+    const PQ_BUILDER_REGISTRATION_ADDRESS: u256 =
+        merge_value(P::PQ_BUILDER_REGISTRATION_ADDRESS, R::PQ_BUILDER_REGISTRATION_ADDRESS)
+    const TX_ASSERTIONS: bool = P::TX_ASSERTIONS || R::TX_ASSERTIONS
+    const KEYED_NONCES: bool = P::KEYED_NONCES || R::KEYED_NONCES
+    const SELFDESTRUCT_SENDALL: bool = P::SELFDESTRUCT_SENDALL || R::SELFDESTRUCT_SENDALL
+    const ZERO_NONCE_STORAGE_UPGRADE: bool = P::ZERO_NONCE_STORAGE_UPGRADE || R::ZERO_NONCE_STORAGE_UPGRADE
+    const RECENT_ROOTS: bool = P::RECENT_ROOTS || R::RECENT_ROOTS
+
+    const NO_OPCODE_CONFLICT: u8 = 1 / (if (P::OPCODES & R::OPCODES) == 0 { 1 } else { 0 })
+    const OPCODES: u256 = (P::OPCODES | R::OPCODES) / (Self::NO_OPCODE_CONFLICT as u256)
+    const TRANSACTION_TYPES: u256 = disjoint_mask(P::TRANSACTION_TYPES, R::TRANSACTION_TYPES)
+    const REQUEST_TYPES: u256 = disjoint_mask(P::REQUEST_TYPES, R::REQUEST_TYPES)
+    const ADDRESSES: ClaimSet = union_claims(P::ADDRESSES, R::ADDRESSES)
+    const EIP_IDS: ClaimSet = union_claims([P::EIP as u256], R::EIP_IDS)
+}
+
+// Fe evaluates associated constants on demand. Force every checked constant at
+// the interpreter entry point, including contributions unused by its execution.
+#[inline(always)]
+pub(ingot) fn validate_proposals<R: Rules>() {
+    core::assert(R::NO_OPCODE_CONFLICT == 1)
+    let _ = R::TRANSACTION_TYPES
+    let _ = R::REQUEST_TYPES
+    let _ = R::ADDRESSES
+    let _ = R::EIP_IDS
+    let _ = R::LEANSPHINCS_SIGNATURE_LENGTH
+    let _ = R::LEANSPHINCS_VERIFICATION_GAS
+    let _ = R::SETSELFDELEGATE_GAS
+    let _ = R::PQ_VALIDATOR_REGISTRATION_ADDRESS
+    let _ = R::PQ_BUILDER_REGISTRATION_ADDRESS
+}
+
+/// EIP-8141, Constants, Protocol Verifiers, APPROVE Instruction and Introspection.
+pub struct Eip8141AtD44d2fd4 {}
+impl Proposal for Eip8141AtD44d2fd4 {
+    const EIP: u16 = 8141
+    const FRAME_TX: bool = true
+    const LEANSPHINCS_SIGNATURE_LENGTH: usize = 7740
+    const LEANSPHINCS_VERIFICATION_GAS: u64 = 13200
+    const OPCODES: u256 = (1 << 0xaa) | (0x1f << 0xb0)
+    const TRANSACTION_TYPES: u256 = 1 << (FRAME_TX_TYPE as u256)
+    const ADDRESSES: ClaimSet =
+        address_claims([SECP256K1_VERIFIER, P256_VERIFIER, LEANSPHINCS_VERIFIER, EXPIRY_VERIFIER])
+}
+
+/// EIP-7851, Parameters and SETSELFDELEGATE. The devnet scope assigns 0xa7 to the draft's TBD.
+pub struct Eip7851At2531ce09 {}
+impl Proposal for Eip7851At2531ce09 {
+    const EIP: u16 = 7851
+    const SETSELFDELEGATE: bool = true
+    const SETSELFDELEGATE_GAS: u64 = 9500
+    const OPCODES: u256 = 1 << 0xa7
+}
+
+/// EIP-8151, Modified ecRecover Behavior and Account Code Check.
+pub struct Eip8151At8194528a {}
+impl Proposal for Eip8151At8194528a {
+    const EIP: u16 = 8151
+    const RESTRICTED_ECRECOVER: bool = true
+    const ADDRESSES: ClaimSet = address_claims([0x01])
+}
+
+/// EIP-8483, Execution Layer Constants and System Call. The devnet supplies the predeploys.
+pub struct Eip8483At430e1563 {}
+impl Proposal for Eip8483At430e1563 {
+    const EIP: u16 = 8483
+    const PQ_REGISTRATION_SYSTEM_CALLS: bool = true
+    const PQ_VALIDATOR_REGISTRATION_ADDRESS: u256 = 0x0000cb477fcdafce22307a89f990bff8f87795aa
+    const PQ_BUILDER_REGISTRATION_ADDRESS: u256 = 0x000018973c6addcd2abdde521f97bc7bc5f4b9a3
+    const REQUEST_TYPES: u256 = (1 << 0x05) | (1 << 0x06)
+    const ADDRESSES: ClaimSet =
+        address_claims([Self::PQ_VALIDATOR_REGISTRATION_ADDRESS, Self::PQ_BUILDER_REGISTRATION_ADDRESS])
+}
+
+/// EIP-8298 at 43032fdb, Parameters and SETCODEFROM.
+pub struct Eip8298At43032fdb {}
+impl Proposal for Eip8298At43032fdb {
+    const EIP: u16 = 8298
+    const SETCODEFROM: bool = true
+    const OPCODES: u256 = 1 << 0xa7
+}
+
+/// Compatibility name for the SETCODEFROM rules at 43032fdb.
+pub type Eip8298At06f4e92e = Eip8298At43032fdb
+
+/// EIP-7906, Specification, The ASSERT Frame Mode, Transaction Trace Opcode and Event Data Copy Opcode.
+pub struct Eip7906At25ac2920 {}
+impl Proposal for Eip7906At25ac2920 {
+    const EIP: u16 = 7906
+    const TX_ASSERTIONS: bool = true
+    const OPCODES: u256 = (1 << 0xb6) | (1 << 0xb7)
+}
+
+/// EIP-8250, Constants, Transaction Payload, Nonce State and Transaction Introspection.
+pub struct Eip8250At247fb3ff {}
+impl Proposal for Eip8250At247fb3ff {
+    const EIP: u16 = 8250
+    const KEYED_NONCES: bool = true
+    const ADDRESSES: ClaimSet = address_claims([NONCE_MANAGER])
+}
+
+/// EIP-4758, Specification. SENDALL redefines SELFDESTRUCT at 0xff.
+pub struct Eip4758At3dd83967 {}
+impl Proposal for Eip4758At3dd83967 {
+    const EIP: u16 = 4758
+    const SELFDESTRUCT_SENDALL: bool = true
+    const OPCODES: u256 = 1 << 0xff
+}
+
+/// EIP-8253, State Transition.
+pub struct Eip8253At0cc66cb8 {}
+impl Proposal for Eip8253At0cc66cb8 {
+    const EIP: u16 = 8253
+    const ZERO_NONCE_STORAGE_UPGRADE: bool = true
+}
+
+/// EIP-8272, Constants, Recent Root Contract and Recent Root Verifier Frame.
+pub struct Eip8272At5e32ce9a {}
+impl Proposal for Eip8272At5e32ce9a {
+    const EIP: u16 = 8272
+    const RECENT_ROOTS: bool = true
+    const ADDRESSES: ClaimSet = address_claims([RECENT_ROOT_ADDRESS])
+}
+
+/// The execution scope of hegota-devnet-0, in devnet table order.
+pub type HegotaDevnet0 =
+    With<Eip8141AtD44d2fd4,
+    With<Eip7851At2531ce09,
+    With<Eip8151At8194528a,
+    With<Eip8483At430e1563, AmsterdamAt<{Fork::HegotaDevnet0}>>>>>
+
+/// The draft execution scope using EIP-8298 in place of EIP-7851.
+pub type BogotaEip8298 =
+    With<Eip8141AtD44d2fd4,
+    With<Eip8298At43032fdb,
+    With<Eip8151At8194528a,
+    With<Eip8483At430e1563, AmsterdamAt<{Fork::BogotaEip8298}>>>>>
+
+/// The hegota-devnet-0 proposals with the additions pinned by EthLib at 18c82718a.
+pub type BogotaProvisional =
+    With<Eip8141AtD44d2fd4,
+    With<Eip7851At2531ce09,
+    With<Eip8151At8194528a,
+    With<Eip8483At430e1563,
+    With<Eip7906At25ac2920,
+    With<Eip8250At247fb3ff,
+    With<Eip4758At3dd83967,
+    With<Eip8253At0cc66cb8,
+    With<Eip8272At5e32ce9a, AmsterdamAt<{Fork::BogotaProvisional}>>>>>>>>>>

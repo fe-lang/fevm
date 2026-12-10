@@ -99,6 +99,20 @@ impl LogBuffer {
         self.topics.truncate(topic_end.downcast_truncate())
         self.entries.truncate(count.downcast_truncate())
     }
+
+    /// Appends every log entry from `other` into `self`.
+    pub fn extend_from(mut self, _ other: LogBuffer) -> bool {
+        var i: u64 = 0
+        while i < other.len() {
+            let entry = other.entry(i)
+            if !self.append(address: entry.address, topics: entry.topics,
+                            topic_count: entry.topic_count, data: other.payload(i)) {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
 }
 
 /// A logs bloom filter, a receipt's or a block's: its 256 bytes as eight

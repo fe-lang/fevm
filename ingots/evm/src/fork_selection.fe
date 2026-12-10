@@ -1,0 +1,180 @@
+use core::{MemBuffer, MemSpan, Option}
+use ingot::fork::{
+    Eip4758At3dd83967, Eip7851At2531ce09, Eip7906At25ac2920, Eip8141AtD44d2fd4,
+    Eip8151At8194528a, Eip8250At247fb3ff, Eip8253At0cc66cb8, Eip8272At5e32ce9a,
+    Eip8298At43032fdb, Eip8483At430e1563, Fork, Proposal,
+}
+use std::io::Display
+use std::text
+
+struct ProposalInfo { number: u16, opcodes: u256 }
+
+const fn proposal<P: Proposal>() -> ProposalInfo {
+    ProposalInfo { number: P::EIP, opcodes: P::OPCODES }
+}
+
+// The known revisions, in EIP number order for printing sets.
+const PROPOSALS: [ProposalInfo; 10] = [
+    proposal<Eip4758At3dd83967>(), proposal<Eip7851At2531ce09>(), proposal<Eip7906At25ac2920>(),
+    proposal<Eip8141AtD44d2fd4>(), proposal<Eip8151At8194528a>(), proposal<Eip8250At247fb3ff>(),
+    proposal<Eip8253At0cc66cb8>(), proposal<Eip8272At5e32ce9a>(), proposal<Eip8298At43032fdb>(),
+    proposal<Eip8483At430e1563>(),
+]
+
+const BUILT_PINS: [Fork; 3] = [Fork::HegotaDevnet0, Fork::BogotaEip8298, Fork::BogotaProvisional]
+
+fn mask(_ fork: Fork) -> u256 {
+    let ids = fork.eip_ids()
+    var set: u256 = 0
+    for index in 0..PROPOSALS.len() {
+        for number in ids {
+            if number == PROPOSALS[index].number as u256 { set |= 1 << (index as u256) }
+        }
+    }
+    set
+}
+
+fn notation(_ set: u256, _ defaults: u256) -> MemBuffer {
+    var name = format!("bogota")
+    for index in 0..PROPOSALS.len() {
+        let bit: u256 = 1 << (index as u256)
+        if defaults & bit != 0 && set & bit == 0 {
+            write!(mut name, "-", PROPOSALS[index].number)
+        }
+    }
+    for index in 0..PROPOSALS.len() {
+        let bit: u256 = 1 << (index as u256)
+        if defaults & bit == 0 && set & bit != 0 {
+            write!(mut name, "+", PROPOSALS[index].number)
+        }
+    }
+    name
+}
+
+fn built_names(_ defaults: u256) -> MemBuffer {
+    var names = MemBuffer::empty()
+    for pin in BUILT_PINS {
+        if names.len() != 0 { write!(mut names, ", ") }
+        write!(mut names, notation(mask(pin), defaults))
+    }
+    names
+}
+
+fn known_numbers() -> MemBuffer {
+    var names = MemBuffer::empty()
+    for index in 0..PROPOSALS.len() {
+        if index != 0 { write!(mut names, ", ") }
+        write!(mut names, PROPOSALS[index].number)
+    }
+    names
+}
+
+fn proposal_index(_ number: u256) -> Option<usize> {
+    for index in 0..PROPOSALS.len() {
+        if PROPOSALS[index].number as u256 == number { return Option::Some(index) }
+    }
+    Option::None
+}
+
+fn check_opcodes(_ set: u256, _ defaults: u256) -> Result<MemBuffer, ()> {
+    for later in 0..PROPOSALS.len() {
+        let bit: u256 = 1 << (later as u256)
+        if set & bit == 0 { continue }
+        for earlier in 0..later {
+            let earlier_bit: u256 = 1 << (earlier as u256)
+            if set & earlier_bit == 0 { continue }
+            let overlap = PROPOSALS[later].opcodes & PROPOSALS[earlier].opcodes
+            if overlap == 0 { continue }
+            var opcode: u256 = 0
+            while overlap & (1 << opcode) == 0 { opcode += 1 }
+            return Result::Err(format!(
+                "EIP-", PROPOSALS[later].number, " and EIP-", PROPOSALS[earlier].number,
+                " both define opcode 0x", text::hex(opcode, 1), "; write ", notation(set & ~earlier_bit, defaults),
+            ))
+        }
+    }
+    Result::Ok(())
+}
+
+fn modifier(_ byte: u8) -> bool { byte == b'+' || byte == b'-' }
+
+/// Whether the name uses the Bogota proposal syntax or a named pin alias.
+pub fn is_bogota(_ name: MemSpan) -> bool {
+    if name == "hegota-devnet-0" || name == "bogota-eip8298" || name == "bogota-provisional" {
+        return true
+    }
+    if !name.starts_with("bogota") && !name.starts_with("Bogota") { return false }
+    name.len() == 6 || modifier(name[6])
+}
+
+/// Select a compiled rule set. Signed EIP numbers edit the Bogota defaults.
+pub fn parse(_ name: MemSpan) -> Result<MemBuffer, Fork> {
+    if name == "osaka" || name == "Osaka" { return Result::Ok(Fork::Osaka) }
+    if name == "amsterdam" || name == "Amsterdam" { return Result::Ok(Fork::Amsterdam) }
+    if name == "hegota-devnet-0" { return Result::Ok(Fork::HegotaDevnet0) }
+    if name == "bogota-eip8298" { return Result::Ok(Fork::BogotaEip8298) }
+    if name == "bogota-provisional" { return Result::Ok(Fork::BogotaProvisional) }
+
+    let defaults = mask(Fork::HegotaDevnet0)
+    if !is_bogota(name) {
+        if name.starts_with("osaka+") || name.starts_with("osaka-")
+            || name.starts_with("Osaka+") || name.starts_with("Osaka-")
+            || name.starts_with("amsterdam+") || name.starts_with("amsterdam-")
+            || name.starts_with("Amsterdam+") || name.starts_with("Amsterdam-") {
+            return Result::Err(format!("proposal edits require bogota; built: ", built_names(defaults)))
+        }
+        return Result::Err(format!("unknown fork ", name, "; built: osaka, amsterdam, ", built_names(defaults)))
+    }
+
+    var set = defaults
+    var position: usize = 6
+    while position < name.len() {
+        let add = name[position] == b'+'
+        position += 1
+        let start = position
+        while position < name.len() && !modifier(name[position]) { position += 1 }
+        let digits = name.slice(offset: start, len: position - start)
+        let Option::Some(number) = text::parse_uint(digits) else {
+            return Result::Err(format!("expected an EIP number after + or - in ", name))
+        }
+        let Option::Some(index) = proposal_index(number) else {
+            return Result::Err(format!("unknown EIP-", number, "; known: ", known_numbers()))
+        }
+        let bit: u256 = 1 << (index as u256)
+        if add {
+            set |= bit
+        } else {
+            if set & bit == 0 {
+                return Result::Err(format!("EIP-", number, " is not enabled in ", notation(set, defaults)))
+            }
+            set &= ~bit
+        }
+    }
+
+    check_opcodes(set, defaults)?
+    for pin in BUILT_PINS {
+        if set == mask(pin) { return Result::Ok(pin) }
+    }
+    Result::Err(format!("no built rule set for ", notation(set, defaults), "; built: ", built_names(defaults)))
+}
+
+#[test]
+fn proposal_edits_select_the_built_set() {
+    assert!(parse(format!("bogota").span()).unwrap().wire_byte() == 2)
+    assert!(parse(format!("bogota+8298-7851").span()).unwrap().wire_byte() == 3)
+    assert!(parse(format!("bogota+8253+8272+7906+4758+8250").span()).unwrap().wire_byte() == 4)
+    assert!(parse(format!("bogota-eip8298").span()).unwrap().wire_byte() == 3)
+}
+
+#[test]
+fn proposal_selection_explains_errors() {
+    assert!(parse(format!("bogota+8298").span()).unwrap_err()
+        == "EIP-8298 and EIP-7851 both define opcode 0xa7; write bogota-7851+8298")
+    assert!(parse(format!("bogota+7906").span()).unwrap_err()
+        == "no built rule set for bogota+7906; built: bogota, bogota-7851+8298, bogota+4758+7906+8250+8253+8272")
+    assert!(parse(format!("bogota-7906").span()).unwrap_err() == "EIP-7906 is not enabled in bogota")
+    let unknown = parse(format!("bogota+9999").span()).unwrap_err()
+    assert!(unknown.span().starts_with("unknown EIP-9999; known: "))
+    let early = parse(format!("osaka+7906").span()).unwrap_err()
+    assert!(early.span().starts_with("proposal edits require bogota"))
+}

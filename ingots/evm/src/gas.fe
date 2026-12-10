@@ -35,23 +35,37 @@ pub fn account_access<F: Rules>(warm: bool) -> u64 {
 /// EIP-8037's state gas of a frame: the reservoir, which state charges draw
 /// on before the frame's gas; the level a failure refills it to; the gas
 /// state charges took from the frame's gas once the reservoir ran dry, which
-/// failures and refunds return first; and of that, what `commit` kept through
-/// failures.
-pub struct StateGas { pub reservoir: u64, baseline: u64, pub spilled: u64, pub committed: u64 }
+/// failures and refunds return first; of that, what `commit` kept through
+/// failures; and whether charges may spill into execution gas (false for
+/// EIP-8141 frame transaction pools).
+pub struct StateGas { pub reservoir: u64, baseline: u64, pub spilled: u64, pub committed: u64, pub spillable: bool }
 
 impl Copy for StateGas {}
 
 impl StateGas {
-    /// A frame's state gas with `reservoir`.
-    pub fn new(_ reservoir: u64) -> Self { StateGas { reservoir, baseline: reservoir, spilled: 0, committed: 0 } }
+    /// A frame's state gas with `reservoir` that spills into execution gas.
+    pub fn new(_ reservoir: u64) -> Self {
+        StateGas { reservoir, baseline: reservoir, spilled: 0, committed: 0, spillable: true }
+    }
 
-    /// Charges `amount`, from the reservoir and then `gas`; false, changing
-    /// nothing, if the two fall short.
+    /// EIP-8141: an independent state gas pool that never spills into execution gas.
+    pub fn pool(_ pool: u64) -> Self {
+        StateGas { reservoir: pool, baseline: pool, spilled: 0, committed: 0, spillable: false }
+    }
+
+    /// A child frame's state gas preserving its parent's spill mode.
+    pub fn child(_ reservoir: u64, spillable: bool) -> Self {
+        StateGas { reservoir, baseline: reservoir, spilled: 0, committed: 0, spillable }
+    }
+
+    /// Charges `amount`, from the reservoir and then `gas` if `spillable`; false,
+    /// changing nothing, if insufficient.
     pub fn charge(mut self, _ gas: mut u64, _ amount: u64) -> bool {
         if amount <= self.reservoir {
             self.reservoir -= amount
             return true
         }
+        if !self.spillable { return false }
         let rest = amount - self.reservoir
         if rest > gas { return false }
         self.reservoir = 0

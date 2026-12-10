@@ -1,13 +1,32 @@
-use core::{MemBuffer, Option, Result}
+use core::{MemBuffer, MemSpan, MemVec, Option, Result}
 use std::text::decode_hex
-use fevm::{Config, Evm, WorldSource, WorldState}
-use fevm::status::{INVALID_CHAIN_ID, OK}
+use fevm::{BlockError, Bloom, Config, Evm, FrameReceipt, LogBuffer, Receipt, WorldSource, WorldState}
+use fevm::frame::{
+    BEACON_ROOTS_ADDR,
+    BUILDER_DEPOSIT_REQUESTS_ADDR,
+    BUILDER_EXIT_REQUESTS_ADDR,
+    CONSOLIDATION_REQUESTS_ADDR,
+    FRAME_STATUS_SUCCESS,
+    HISTORY_STORAGE_ADDR,
+    PQ_BUILDER_REGISTRATION_ADDR,
+    PQ_VALIDATOR_REGISTRATION_ADDR,
+    WITHDRAWAL_REQUESTS_ADDR,
+}
+use fevm::gas::NEW_ACCOUNT
+use fevm::processor::TX_FRAME
+use fevm::status::{INVALID_CHAIN_ID, OK, VALID}
+use fevm::transaction::SYSTEM_ADDRESS
+use fevm_precompiles::sha256
+use fevm_rlp::Encoder
+use ingot::artifacts::wire::frame_transaction_with_default_verification
 use ingot::chain::{Chain, Import, InvalidBlock, checked_env, decode_block, mismatch, run, write_changes}
 use ingot::header::{Header, HeaderError}
+use ingot::receipt::encode_receipt
 use ingot::schedule::Schedule
 use ingot::state_trie::{Nodes, StateTrie, world_account}
 use ingot::transaction::TxError
-use ingot::trie::{hash, state_root}
+use ingot::trie::{EMPTY_ROOT, Trie, hash, state_root}
+use ingot::witness::{Verdict, Witness, validate}
 
 // tests@v21.0.2 blockchain test for_osaka/prague/eip6110_deposits/
 // modified_contract/extra_logs.json, test_extra_logs[fork_Osaka-
@@ -251,4 +270,271 @@ fn import_steps_compose_as_a_host_composes_them() {
         }
     }
     core::assert(removed == 1 && undo.root().unwrap() == GENESIS_STATE_ROOT)
+}
+
+const EMPTY_OMMERS: u256 = 0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347
+const EMPTY_REQUESTS_HASH: u256 = 0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+const EMPTY_BAL_HASH: u256 = 0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347
+const TRANSFER_TOPIC: u256 = 0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef
+
+// Encodes an Amsterdam/Bogota 23-field block header RLP.
+fn encode_bogota_header(
+    parent_hash: u256,
+    coinbase: u256,
+    state_root_word: u256,
+    tx_root: u256,
+    receipt_root: u256,
+    bloom: Bloom,
+    number: u64,
+    gas_limit: u64,
+    gas_used: u64,
+    timestamp: u64,
+    base_fee: u256,
+    requests_hash: u256,
+    bal_hash: u256,
+    slot_number: u64,
+) -> MemBuffer {
+    var rlp = Encoder::new()
+    let list = rlp.begin()
+    rlp.fixed(parent_hash, len: 32)
+    rlp.fixed(EMPTY_OMMERS, len: 32)
+    rlp.fixed(coinbase, len: 20)
+    rlp.fixed(state_root_word, len: 32)
+    rlp.fixed(tx_root, len: 32)
+    rlp.fixed(receipt_root, len: 32)
+    rlp.words(bloom.words)
+    rlp.uint(0) // difficulty
+    rlp.uint(number as u256)
+    rlp.uint(gas_limit as u256)
+    rlp.uint(gas_used as u256)
+    rlp.uint(timestamp as u256)
+    rlp.fixed(0, len: 0) // extra_data
+    rlp.fixed(0, len: 32) // prev_randao
+    rlp.fixed(0, len: 8) // nonce
+    rlp.uint(base_fee)
+    rlp.fixed(EMPTY_ROOT, len: 32) // withdrawals_root
+    rlp.uint(0) // blob_gas_used
+    rlp.uint(0) // excess_blob_gas
+    rlp.fixed(0, len: 32) // parent_beacon_block_root
+    rlp.fixed(requests_hash, len: 32)
+    rlp.fixed(bal_hash, len: 32)
+    rlp.uint(slot_number as u256)
+    rlp.end(list)
+    rlp.finish().unwrap()
+}
+
+fn encode_block_with_one_typed_tx(_ header_rlp: MemSpan, _ tx_bytes: MemSpan) -> MemBuffer {
+    var rlp = Encoder::new()
+    let block = rlp.begin()
+    rlp.raw(header_rlp)
+    let txs = rlp.begin()
+    rlp.bytes(tx_bytes)
+    rlp.end(txs)
+    let ommers = rlp.begin()
+    rlp.end(ommers)
+    let withdrawals = rlp.begin()
+    rlp.end(withdrawals)
+    rlp.end(block)
+    rlp.finish().unwrap()
+}
+
+// Prepares a Bogota genesis world with all 8 system contracts (all STOP except PQ validator
+// returning 0x11 and PQ builder returning 0x22) and sender 0x1111 (balance 1_000_000_000, APPROVE(3)).
+fn bogota_genesis_world(with_pq_validator: bool) -> WorldState {
+    var w = WorldState::empty()
+    let stop: [u8; 1] = [0x00]
+    let val_reply: [u8; 8] = [0x60, 0x11, 0x5f, 0x53, 0x60, 0x01, 0x5f, 0xf3]
+    let bld_reply: [u8; 8] = [0x60, 0x22, 0x5f, 0x53, 0x60, 0x01, 0x5f, 0xf3]
+    for sys in [
+        BEACON_ROOTS_ADDR, HISTORY_STORAGE_ADDR, WITHDRAWAL_REQUESTS_ADDR,
+        CONSOLIDATION_REQUESTS_ADDR, BUILDER_DEPOSIT_REQUESTS_ADDR, BUILDER_EXIT_REQUESTS_ADDR,
+    ] {
+        core::assert(w.set_code(address: sys, code: stop) == OK)
+    }
+    if with_pq_validator {
+        core::assert(w.set_code(address: PQ_VALIDATOR_REGISTRATION_ADDR, code: val_reply) == OK)
+    }
+    core::assert(w.set_code(address: PQ_BUILDER_REGISTRATION_ADDR, code: bld_reply) == OK)
+    core::assert(w.set_balance(0x1111, 1_000_000_000))
+    core::assert(w.set_code(address: 0x1111, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    w
+}
+
+// The block, its commitments and the failing imports for one raw frame transaction, under the rules of `config`.
+fn import_frame_tx_block_checks(_ raw_tx: MemSpan, _ config: Config) {
+    // Raw type 0x06 frame tx (chain 1, nonce 0, sender 0x1111 -> VERIFY(APPROVE 3) + SENDER(0x2222, value 100)).
+    // Hand-derived expected values from EthLib FrameGas/FrameFees/FrameProcess/Blocks/Receipt/Transition:
+    //   frame 0: [1, [107, 0], []]
+    //   frame 1: [1, [3000, 183600], [EIP-7708 Transfer(0x1111, 0x2222, 100)]]
+    //   receipt.cumulative_gas_used = 22057 + 183600 = 205657
+    //   block.gas_used = max(22057, 183600) = 183600 (EIP-7778 / EIP-8037)
+    //   base_fee (parent gas_used = 15_000_000 == target) = 10; priority = 2
+    //   post balances: 0x1111 = 997_532_016 (nonce 1), 0x2222 = 100, coinbase 0xc01b = 411_314
+    // 1. Compute hand-derived roots for Block 1 from the expected post-state, receipt, bloom, requests and BAL.
+    var gen_world = bogota_genesis_world(with_pq_validator: true)
+    var gen_clone = gen_world.try_clone().unwrap()
+    let gen_state_root = state_root(mut gen_clone).unwrap()
+    let gen_header_rlp = encode_bogota_header(
+        parent_hash: 0, coinbase: 0, state_root_word: gen_state_root,
+        tx_root: EMPTY_ROOT, receipt_root: EMPTY_ROOT, bloom: Bloom::new(),
+        number: 0, gas_limit: 30_000_000, gas_used: 15_000_000, timestamp: 1000,
+        base_fee: 10, requests_hash: EMPTY_REQUESTS_HASH, bal_hash: EMPTY_BAL_HASH, slot_number: 0,
+    )
+    let gen_header = Header::decode(gen_header_rlp.span()).unwrap()
+
+    // Expected post-state root derived directly from expected post-balances/nonces!
+    var post_world = bogota_genesis_world(with_pq_validator: true)
+    core::assert(post_world.set_nonce(0x1111, 1))
+    core::assert(post_world.set_balance(0x1111, 997_532_016))
+    core::assert(post_world.set_balance(0x2222, 100))
+    core::assert(post_world.set_balance(0xc01b, 411_314))
+    let expected_post_state_root = state_root(mut post_world).unwrap()
+
+    // Expected transactions root.
+    var tx_trie = Trie::new()
+    tx_trie.item().raw(raw_tx)
+    let expected_tx_root = tx_trie.root().unwrap()
+
+    // Expected transfer log, block bloom, and 3-field type 0x06 receipts root.
+    var f1_logs = LogBuffer::new()
+    core::assert(f1_logs.append_word(address: SYSTEM_ADDRESS, topics: [TRANSFER_TOPIC, 0x1111, 0x2222, 0],
+                                     topic_count: 3, word: 100))
+    var expected_bloom = Bloom::new()
+    expected_bloom.add_logs(f1_logs)
+    var frame_receipts: MemVec<FrameReceipt> = MemVec::new()
+    core::assert(frame_receipts.try_push(FrameReceipt {
+        status: FRAME_STATUS_SUCCESS, execution_gas: 107, state_gas: 0, logs: LogBuffer::new(),
+    }).is_ok())
+    core::assert(frame_receipts.try_push(FrameReceipt {
+        status: FRAME_STATUS_SUCCESS, execution_gas: 3000, state_gas: NEW_ACCOUNT, logs: f1_logs,
+    }).is_ok())
+    let expected_receipt = Receipt {
+        invalid: VALID, status: OK, gas_used: 205_657, cumulative_gas_used: 205_657, gas_refunded: 0,
+        execution_gas_used: 22_057, state_gas_used: NEW_ACCOUNT, created: Option::None, output: MemBuffer::empty(),
+        logs: LogBuffer::new(), payer: Option::Some(0x1111), frame_receipts,
+    }
+    var rc_trie = Trie::new()
+    encode_receipt(mut rc_trie.item(), expected_receipt, kind: TX_FRAME)
+    let expected_receipts_root = rc_trie.root().unwrap()
+
+    // Expected EIP-7685 / EIP-8483 requests hash: sha256(sha256(0x0511) || sha256(0x0622)).
+    var req_hashes = MemBuffer::empty()
+    core::assert(req_hashes.try_reserve(64))
+    let r5: [u8; 2] = [5, 0x11]
+    let r6: [u8; 2] = [6, 0x22]
+    req_hashes.extend_from_word(sha256(r5, offset: 0, len: 2), len: 32)
+    req_hashes.extend_from_word(sha256(r6, offset: 0, len: 2), len: 32)
+    let expected_requests_hash = sha256(req_hashes.span(), offset: 0, len: 64)
+
+    // Expected BAL hash: build expected EIP-7928 BAL directly from exact reads & balance/nonce changes.
+    // Index 0: reads BEACON_ROOTS, HISTORY_STORAGE.
+    // Index 1: 0x1111 (balance -> 997_532_016, nonce -> 1), 0x2222 (balance -> 100), 0xc01b (balance -> 411_314).
+    // Index 2: reads WITHDRAWAL, CONSOLIDATION, BUILDER_DEPOSIT, BUILDER_EXIT, PQ_VALIDATOR, PQ_BUILDER.
+    var bal_rec = fevm::access::AccessRecorder::new()
+    bal_rec.start()
+    bal_rec.account(BEACON_ROOTS_ADDR)
+    bal_rec.account(HISTORY_STORAGE_ADDR)
+    bal_rec.set_index(1)
+    bal_rec.begin_changes()
+    bal_rec.account(0x1111)
+    bal_rec.balance(0x1111, pre: 1_000_000_000, post: 997_532_016)
+    bal_rec.nonce(0x1111, pre: 0, post: 1)
+    bal_rec.account(0x2222)
+    bal_rec.balance(0x2222, pre: 0, post: 100)
+    bal_rec.account(0xc01b)
+    bal_rec.balance(0xc01b, pre: 0, post: 411_314)
+    bal_rec.set_index(2)
+    bal_rec.account(WITHDRAWAL_REQUESTS_ADDR)
+    bal_rec.account(CONSOLIDATION_REQUESTS_ADDR)
+    bal_rec.account(BUILDER_DEPOSIT_REQUESTS_ADDR)
+    bal_rec.account(BUILDER_EXIT_REQUESTS_ADDR)
+    bal_rec.account(PQ_VALIDATOR_REGISTRATION_ADDR)
+    bal_rec.account(PQ_BUILDER_REGISTRATION_ADDR)
+    let expected_bal_hash = bal_rec.build().unwrap().hash
+
+    let block1_header_rlp = encode_bogota_header(
+        parent_hash: gen_header.hash, coinbase: 0xc01b, state_root_word: expected_post_state_root,
+        tx_root: expected_tx_root, receipt_root: expected_receipts_root, bloom: expected_bloom,
+        number: 1, gas_limit: 30_000_000, gas_used: 183_600, timestamp: 1012,
+        base_fee: 10, requests_hash: expected_requests_hash, bal_hash: expected_bal_hash, slot_number: 1,
+    )
+    let block1_rlp = encode_block_with_one_typed_tx(block1_header_rlp.span(), raw_tx)
+
+    // 2. Import Block 1 on a Bogota chain -> MUST succeed and match EVERY commitment!
+    var chain = Chain::new(gen_world, Schedule::new(config), chain_id: 1, genesis: gen_header)
+    // Also build a stateless witness of genesis before importing Block 1, and verify `witness::validate` agrees.
+    var witness = Witness::new()
+    core::assert(witness.header(gen_header_rlp.span()))
+    var trie_nodes = Nodes::new()
+    core::assert(chain.write_nodes(mut trie_nodes))
+    for i in 0..trie_nodes.len() { core::assert(witness.node(trie_nodes.node(i))) }
+    for i in 0..chain.world().account_count() {
+        let addr = chain.world().account_at(i).address
+        let code = chain.world().code(addr)
+        if code.len() != 0 { core::assert(witness.code(code)) }
+    }
+    var tracer = ()
+    match validate(block1_rlp.span(), parent_hash: chain.head().hash, mut witness,
+                   schedule: Schedule::new(config), chain_id: 1, mut tracer) {
+        Verdict::Valid(validated) => {
+            core::assert(validated.output.gas_used == 183_600 && validated.receipts.len() == 1)
+            core::assert(validated.receipts[0].payer == Option::Some(0x1111))
+        },
+        _ => core::assert(false),
+    }
+    match chain.import(block1_rlp.span(), mut tracer) {
+        Import::Valid(imported) => {
+            core::assert(imported.output.gas_used == 183_600 && imported.receipts.len() == 1)
+            core::assert(imported.receipts[0].cumulative_gas_used == 205_657)
+            core::assert(imported.receipts[0].payer == Option::Some(0x1111))
+            core::assert(imported.receipts[0].frame_receipts.len() == 2)
+            core::assert(imported.output.requests.len() == 2)
+        },
+        _ => core::assert(false),
+    }
+    core::assert(chain.world().nonce(0x1111) == 1 && chain.world().balance(0x1111) == 997_532_016)
+    core::assert(chain.world().balance(0x2222) == 100 && chain.world().balance(0xc01b) == 411_314)
+    core::assert(root(mut chain) == expected_post_state_root)
+
+    // 3. Importing on a Bogota world with missing PQ validator contract -> RequestContractMissing + rollback!
+    var missing_world = bogota_genesis_world(with_pq_validator: false)
+    var missing_clone = missing_world.try_clone().unwrap()
+    let missing_root = state_root(mut missing_clone).unwrap()
+    let missing_gen_rlp = encode_bogota_header(
+        parent_hash: 0, coinbase: 0, state_root_word: missing_root,
+        tx_root: EMPTY_ROOT, receipt_root: EMPTY_ROOT, bloom: Bloom::new(),
+        number: 0, gas_limit: 30_000_000, gas_used: 15_000_000, timestamp: 1000,
+        base_fee: 10, requests_hash: EMPTY_REQUESTS_HASH, bal_hash: EMPTY_BAL_HASH, slot_number: 0,
+    )
+    let missing_gen = Header::decode(missing_gen_rlp.span()).unwrap()
+    let missing_b1_hdr = encode_bogota_header(
+        parent_hash: missing_gen.hash, coinbase: 0xc01b, state_root_word: expected_post_state_root,
+        tx_root: expected_tx_root, receipt_root: expected_receipts_root, bloom: expected_bloom,
+        number: 1, gas_limit: 30_000_000, gas_used: 183_600, timestamp: 1012,
+        base_fee: 10, requests_hash: expected_requests_hash, bal_hash: expected_bal_hash, slot_number: 1,
+    )
+    let missing_b1 = encode_block_with_one_typed_tx(missing_b1_hdr.span(), raw_tx)
+    var missing_chain = Chain::new(missing_world, Schedule::new(config), chain_id: 1, genesis: missing_gen)
+    match missing_chain.import(missing_b1.span(), mut tracer) {
+        Import::Invalid(InvalidBlock::Execution(BlockError::RequestContractMissing)) => {},
+        _ => core::assert(false),
+    }
+    core::assert(missing_chain.head().number == 0 && root(mut missing_chain) == missing_root)
+
+    // 4. Importing the same type 0x06 block under Amsterdam -> Undecodable(0, TxError::UnknownType)!
+    let gen_header2 = Header::decode(gen_header_rlp.span()).unwrap()
+    var amst_chain = Chain::new(bogota_genesis_world(with_pq_validator: true),
+                                Schedule::new(Config::amsterdam()), chain_id: 1, genesis: gen_header2)
+    match amst_chain.import(block1_rlp.span(), mut tracer) {
+        Import::Invalid(InvalidBlock::Undecodable(0, TxError::UnknownType)) => {},
+        _ => core::assert(false),
+    }
+    core::assert(amst_chain.head().number == 0)
+}
+
+#[test]
+fn bogota_chain_imports_block_with_frame_tx_and_rejects_missing_pq_or_wrong_fork() {
+    // The 80-byte EIP-8141 transaction has an empty `nonce_keys` list after the chain ID.
+    let raw_tx = frame_transaction_with_default_verification()
+    import_frame_tx_block_checks(raw_tx.span(), Config::hegota_devnet_0())
 }

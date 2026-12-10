@@ -238,11 +238,35 @@ impl Config {
         config
     }
 
+    /// The settings of `HegotaDevnet0`, inheriting Amsterdam's code size limits and blob schedule.
+    pub fn hegota_devnet_0() -> Self {
+        var config = Self::amsterdam()
+        config.fork = Fork::HegotaDevnet0
+        config
+    }
+
+    /// The settings of `BogotaEip8298`, which are those of `HegotaDevnet0`.
+    pub fn bogota_eip8298() -> Self {
+        var config = Self::hegota_devnet_0()
+        config.fork = Fork::BogotaEip8298
+        config
+    }
+
+    /// BogotaProvisional's settings, inheriting those of `HegotaDevnet0`.
+    pub fn bogota_provisional() -> Self {
+        var config = Self::hegota_devnet_0()
+        config.fork = Fork::BogotaProvisional
+        config
+    }
+
     /// Mainnet's settings for `fork`.
     pub fn of(_ fork: Fork) -> Self {
         match fork {
             Fork::Osaka => Self::osaka(),
             Fork::Amsterdam => Self::amsterdam(),
+            Fork::HegotaDevnet0 => Self::hegota_devnet_0(),
+            Fork::BogotaEip8298 => Self::bogota_eip8298(),
+            Fork::BogotaProvisional => Self::bogota_provisional(),
         }
     }
 }

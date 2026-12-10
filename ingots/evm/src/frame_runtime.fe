@@ -1,0 +1,1785 @@
+// Stage 2 tests for EIP-8141 frame transactions: codec, hashes, static validity,
+// intrinsic gas, fee budget, inclusion, execution loop, PROOF frames, default
+// VERIFY code, atomic batches, cross-frame SSTORE refills, deferred SETCODEFROM
+// across frames and EIP-8246 SELFDESTRUCT settlement.
+use ingot::testing::TEST_COINBASE
+use ingot::testing::helpers::{make_frame, make_tx}
+use ingot::testing::asm::{
+    Asm, OP_APPROVE, OP_CALLDATALOAD, OP_CALLER, OP_DUP1, OP_EQ, OP_FRAMEDATACOPY,
+    OP_FRAMEDATALOAD, OP_FRAMEPARAM, OP_HASCLAIM, OP_JUMPDEST, OP_JUMPI, OP_LOG0, OP_MSTORE,
+    OP_ORIGIN, OP_PUSH0, OP_RETURN, OP_REVERT, OP_SETSELFDELEGATE, OP_SHR, OP_SLOAD,
+    OP_SSTORE, OP_STOP, OP_TLOAD, OP_TXPARAM,
+}
+use ingot::testing::helpers::{buf_from, push_byte, push_word_be}
+use ingot::frame::{TXPARAM_CURRENT_FRAME_INDEX, TXPARAM_FRAME_COUNT, TXPARAM_SIG_HASH}
+use ingot::frame::{FRAMEPARAM_MODE, FRAMEPARAM_STATE_GAS_USED, FRAMEPARAM_STATUS}
+use ingot::frame::LEANSPHINCS_SIGNATURE_LEN
+use ingot::frame::MAX_NONCE_SEQ
+use ingot::state::EMPTY_CODE_HASH
+use ingot::frame_builder::PRIV1_ADDRESS
+use core::{MemBuffer, MemVec, Option, Result}
+use keccak::keccak256_word
+use ingot::address::create_address
+use ingot::constants::MAX_U256
+use ingot::evm::Evm
+use ingot::fork::HegotaDevnet0
+use ingot::frame_builder::sign_secp256k1_priv1
+use ingot::frame::{
+    ENTRY_POINT,
+    EXPIRY_VERIFIER,
+    FRAME_MODE_DEFAULT,
+    FRAME_MODE_PROOF,
+    FRAME_MODE_SENDER,
+    FRAME_MODE_VERIFY,
+    FRAME_STATUS_FAILURE,
+    FRAME_STATUS_SKIPPED,
+    FRAME_STATUS_SUCCESS,
+    FRAME_TX_TYPE,
+    FrameDecodeError,
+    FrameTx,
+    LEANSPHINCS_VERIFIER,
+    P256_VERIFIER,
+    SECP256K1_VERIFIER,
+    TxFrame,
+    frame_disbursement,
+    frame_fees,
+    frame_intrinsic_gas,
+    validate_frame_tx,
+}
+use ingot::gas::{NEW_ACCOUNT, STORAGE_SET}
+use ingot::processor::{GAS_PER_BLOB, TX_FRAME, TxRequest}
+use ingot::state::{ECDSA_DISABLED_BIT, WorldState, address_word, designator}
+use ingot::status::{
+    INVALID_BLOB_COUNT,
+    INVALID_BLOB_GAS,
+    INVALID_BLOB_VERSION,
+    INVALID_CHAIN_ID,
+    INVALID_CLAIM,
+    INVALID_FEE_CAP,
+    INVALID_FRAME,
+    INVALID_FRAME_COUNT,
+    INVALID_GAS_LIMIT,
+    INVALID_GAS_LIMIT_CAP,
+    INVALID_NO_PAYER,
+    INVALID_NONCE,
+    INVALID_NONCE_LIMIT,
+    INVALID_SENDER_NOT_APPROVED,
+    INVALID_TX_TYPE,
+    INVALID_VERIFY_FRAME,
+    OK,
+    VALID,
+}
+use ingot::trace::Trace
+use ingot::types::{Config, default_block_env}
+
+fn proof_frame_data(key: u256, message: u256, proof: MemBuffer) -> MemBuffer {
+    var data = MemBuffer::empty()
+    push_word_be(mut data, key)
+    push_word_be(mut data, message)
+    let start = data.len()
+    if proof.len() != 0 {
+        core::assert(data.try_resize(start + proof.len()))
+        data.slice(offset: start, len: proof.len()).copy_from(proof.span())
+    }
+    data
+}
+
+fn run_frame_tx(_ evm: mut Evm, _ tx: own FrameTx, base_fee: u256) -> ingot::Receipt {
+    var block = default_block_env()
+    block.chainid = 1
+    block.gaslimit = 30_000_000
+    block.basefee = base_fee
+    block.coinbase = TEST_COINBASE
+    var tracer = ()
+    evm.transact(TxRequest::frame(tx), block, mut tracer)
+}
+
+#[test]
+fn frame_codec_and_hashes_roundtrip_and_reject_invalid_forms() {
+    // 1. Roundtrip encode/decode of a multi-frame tx with PROOF, VERIFY, SENDER, and blob hash.
+    var frames: MemVec<TxFrame> = MemVec::new()
+    let proof_a = buf_from([0x11 as u8, 0x22, 0x33, 0x44])
+    let proof_b = buf_from([0xaa as u8, 0xbb, 0xcc, 0xdd])
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+        execution_limit: 50_000, state_limit: 0, value: 0,
+        data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: proof_a),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 40_000, state_limit: 200_000, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222),
+        execution_limit: 60_000, state_limit: 100_000, value: 500, data: buf_from([0xde as u8, 0xad]),
+    )).is_ok())
+    var blobs: MemVec<u256> = MemVec::new()
+    core::assert(blobs.try_push(((1 as u256) << 248) | 0x42).is_ok())
+    let tx1 = FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 7, sender: PRIV1_ADDRESS, frames, max_fee: 1_000_000_000,
+        max_priority_fee_per_gas: 10, blob_versioned_hashes: blobs,
+    }
+    let encoded = tx1.encode<HegotaDevnet0>().unwrap()
+    core::assert(encoded[0] == FRAME_TX_TYPE)
+    let decoded = match FrameTx::decode<HegotaDevnet0>(encoded.span()) {
+        Result::Ok(d) => d,
+        Result::Err(_) => {
+            core::assert(false)
+            return
+        },
+    }
+    core::assert(decoded.chain_id == 1 && decoded.nonce == 7 && decoded.sender == PRIV1_ADDRESS)
+    core::assert(decoded.frames.len() == 3 && decoded.frames[1].target.is_none())
+    core::assert(decoded.frames[2].target == Option::Some(0x2222) && decoded.frames[2].value == 500)
+    core::assert(decoded.blob_versioned_hashes.len() == 1)
+    core::assert(decoded.sig_hash<HegotaDevnet0>().unwrap() == tx1.sig_hash<HegotaDevnet0>().unwrap())
+    core::assert(decoded.witness_hash() == tx1.witness_hash())
+    core::assert(decoded.tx_hash<HegotaDevnet0>().unwrap() == tx1.tx_hash<HegotaDevnet0>().unwrap())
+
+    // 2. Elision invariant: swapping proof bytes of equal length preserves sig_hash
+    //    but changes witness_hash and tx_hash.
+    var tx2 = tx1.try_clone().unwrap()
+    let f0 = mut tx2.frames[0]
+    f0.data = proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: proof_b)
+    core::assert(tx2.sig_hash<HegotaDevnet0>().unwrap() == tx1.sig_hash<HegotaDevnet0>().unwrap())
+    core::assert(tx2.witness_hash() != tx1.witness_hash())
+    core::assert(tx2.tx_hash<HegotaDevnet0>().unwrap() != tx1.tx_hash<HegotaDevnet0>().unwrap())
+
+    // 3. Witness hash with zero proof frames is keccak256(b"").
+    var no_proof: MemVec<TxFrame> = MemVec::new()
+    core::assert(no_proof.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx_np = make_tx(sender: PRIV1_ADDRESS, nonce: 0, frames: no_proof, max_fee: 0, max_priority: 0)
+    let empty_hash: u256 = EMPTY_CODE_HASH
+    core::assert(tx_np.witness_hash() == empty_hash)
+
+    // 4. Reject ASSERT at this pin, reserved flags and trailing bytes. Accept the seven-field payload.
+    var bad_mode = tx_np.try_clone().unwrap()
+    let fm = mut bad_mode.frames[0]
+    fm.mode = 4
+    let bad_mode_bytes = bad_mode.encode<HegotaDevnet0>().unwrap()
+    match FrameTx::decode<HegotaDevnet0>(bad_mode_bytes.span()) {
+        Result::Err(FrameDecodeError::UnknownMode) => {},
+        _ => core::assert(false),
+    }
+
+    var bad_flags = tx_np.try_clone().unwrap()
+    let ff = mut bad_flags.frames[0]
+    ff.flags = 8
+    let bad_flags_bytes = bad_flags.encode<HegotaDevnet0>().unwrap()
+    match FrameTx::decode<HegotaDevnet0>(bad_flags_bytes.span()) {
+        Result::Err(FrameDecodeError::ReservedFlags) => {},
+        _ => core::assert(false),
+    }
+
+    // The payload [1, [], 0, sender(20), [], [0, 0], []] has seven fields, which EIP-8141 takes, so it
+    // decodes here (its empty frame list is for validation to reject).
+    var rlp7 = fevm_rlp::Encoder::new()
+    rlp7.uint(FRAME_TX_TYPE as u256)
+    let l7 = rlp7.begin()
+    rlp7.uint(1)
+    let nk = rlp7.begin()
+    rlp7.end(nk)
+    rlp7.uint(0)
+    rlp7.fixed(PRIV1_ADDRESS, len: 20)
+    let fl = rlp7.begin()
+    rlp7.end(fl)
+    let fe = rlp7.begin()
+    rlp7.uint(0)
+    rlp7.uint(0)
+    rlp7.end(fe)
+    let bl = rlp7.begin()
+    rlp7.end(bl)
+    rlp7.end(l7)
+    let bytes7 = rlp7.finish().unwrap()
+    match FrameTx::decode<HegotaDevnet0>(bytes7.span()) {
+        Result::Ok(seven) => core::assert(seven.frames.len() == 0 && seven.sender == PRIV1_ADDRESS && seven.chain_id == 1),
+        Result::Err(_) => core::assert(false),
+    }
+
+    // Trailing byte -> Malformed.
+    var trailing = tx_np.encode<HegotaDevnet0>().unwrap()
+    push_byte(mut trailing, 0x00)
+    match FrameTx::decode<HegotaDevnet0>(trailing.span()) {
+        Result::Err(FrameDecodeError::Malformed) => {},
+        _ => core::assert(false),
+    }
+}
+
+fn expect_err(_ result: Result<i32, ingot::frame::FrameValidation>, _ expected: i32) {
+    match result {
+        Result::Err(code) => core::assert(code == expected),
+        Result::Ok(_) => core::assert(false),
+    }
+}
+
+#[test]
+fn frame_static_validity_checks_every_rule_in_order() {
+    let config = Config::hegota_devnet_0()
+    // Helper: base valid 1-frame tx (VERIFY to sender, flags=3).
+    var base_frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(base_frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let base = make_tx(sender: 0x1111, nonce: 0, frames: base_frames, max_fee: 100, max_priority: 0)
+    core::assert(validate_frame_tx<HegotaDevnet0>(base, chain_id: 1, config).is_ok())
+
+    // 1. Wrong chain ID.
+    expect_err(validate_frame_tx<HegotaDevnet0>(base, chain_id: 2, config), INVALID_CHAIN_ID)
+
+    // 2. Nonce == 2^64 - 1.
+    var t = base.try_clone().unwrap()
+    t.nonce = MAX_NONCE_SEQ
+    expect_err(validate_frame_tx<HegotaDevnet0>(t, chain_id: 1, config), INVALID_NONCE_LIMIT)
+
+    // 3. Blob count > 6 and bad blob version.
+    var t = base.try_clone().unwrap()
+    for _ in 0..7 { core::assert(t.blob_versioned_hashes.try_push((1 as u256) << 248).is_ok()) }
+    expect_err(validate_frame_tx<HegotaDevnet0>(t, chain_id: 1, config), INVALID_BLOB_COUNT)
+    var t = base.try_clone().unwrap()
+    core::assert(t.blob_versioned_hashes.try_push((2 as u256) << 248).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(t, chain_id: 1, config), INVALID_BLOB_VERSION)
+
+    // 4. Frame count 0 and 65.
+    var t = base.try_clone().unwrap()
+    t.frames = MemVec::new()
+    expect_err(validate_frame_tx<HegotaDevnet0>(t, chain_id: 1, config), INVALID_FRAME_COUNT)
+    for _ in 0..65 {
+        core::assert(t.frames.try_push(make_frame(
+            mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0x2222),
+            execution_limit: 1000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+        )).is_ok())
+    }
+    expect_err(validate_frame_tx<HegotaDevnet0>(t, chain_id: 1, config), INVALID_FRAME_COUNT)
+
+    // 5. Total frame gas >= 2^64.
+    var f: MemVec<TxFrame> = MemVec::new()
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 1, state_limit: 0xffffffffffffffff, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ), INVALID_FRAME)
+
+    // 6. Value outside SENDER mode.
+    for mode in [FRAME_MODE_DEFAULT, FRAME_MODE_VERIFY, FRAME_MODE_PROOF] {
+        var f: MemVec<TxFrame> = MemVec::new()
+        let data = if mode == FRAME_MODE_PROOF { proof_frame_data(key: 1, message: 0, proof: MemBuffer::empty()) }
+            else { MemBuffer::empty() }
+        core::assert(f.try_push(make_frame(
+            mode, flags: 0, target: Option::Some(0x2222), execution_limit: 10_000, state_limit: 0, value: 1, data,
+        )).is_ok())
+        expect_err(validate_frame_tx<HegotaDevnet0>(
+            make_tx(sender: 0x1111, nonce: 0, frames: f, max_fee: 0, max_priority: 0),
+            chain_id: 1, config,
+        ), INVALID_FRAME)
+    }
+
+    // 7. PROOF rules: non-leading, nonzero flags, nonzero state_limit, data len 63, zero key.
+    var f: MemVec<TxFrame> = MemVec::new()
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 10_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER), execution_limit: 10_000,
+        state_limit: 0, value: 0, data: proof_frame_data(key: 1, message: 0, proof: MemBuffer::empty()),
+    )).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ), INVALID_FRAME)
+
+    for bad_case in 0..4 {
+        var f: MemVec<TxFrame> = MemVec::new()
+        let flags: u8 = if bad_case == 0 { 1 } else { 0 }
+        let state_limit: u64 = if bad_case == 1 { 1 } else { 0 }
+        let data = if bad_case == 2 { MemBuffer::new(63) }
+            else if bad_case == 3 { proof_frame_data(key: 0, message: 1, proof: MemBuffer::empty()) }
+            else { proof_frame_data(key: 1, message: 0, proof: MemBuffer::empty()) }
+        core::assert(f.try_push(make_frame(
+            mode: FRAME_MODE_PROOF, flags, target: Option::Some(SECP256K1_VERIFIER),
+            execution_limit: 10_000, state_limit, value: 0, data,
+        )).is_ok())
+        expect_err(validate_frame_tx<HegotaDevnet0>(
+            make_tx(sender: 0x1111, nonce: 0, frames: f, max_fee: 0, max_priority: 0),
+            chain_id: 1, config,
+        ), INVALID_FRAME)
+    }
+
+    // 8. approveExecution targeting non-sender.
+    var f: MemVec<TxFrame> = MemVec::new()
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 2, target: Option::Some(0x9999), execution_limit: 10_000, state_limit: 0,
+        value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ), INVALID_FRAME)
+
+    // 9. Atomic batch rules: on VERIFY, on last frame, before VERIFY, approval scope on first or last frame.
+    var f: MemVec<TxFrame> = MemVec::new()
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 4, target: Option::None, execution_limit: 10_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0x2222), execution_limit: 10_000, state_limit: 0,
+        value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ), INVALID_FRAME)
+
+    // Batch on last frame.
+    var f: MemVec<TxFrame> = MemVec::new()
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 4, target: Option::Some(0x2222), execution_limit: 10_000, state_limit: 0,
+        value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ), INVALID_FRAME)
+
+    // Batch before VERIFY.
+    var f: MemVec<TxFrame> = MemVec::new()
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 4, target: Option::Some(0x2222), execution_limit: 10_000, state_limit: 0,
+        value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::None, execution_limit: 10_000, state_limit: 0,
+        value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ), INVALID_FRAME)
+
+    // Approval scope on last frame of atomic batch.
+    var f: MemVec<TxFrame> = MemVec::new()
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 4, target: Option::Some(0x2222), execution_limit: 10_000, state_limit: 0,
+        value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 1, target: Option::Some(0x3333), execution_limit: 10_000, state_limit: 0,
+        value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ), INVALID_FRAME)
+
+    // 10. EXPIRY_VERIFIER rules: valid 8 bytes passes; 7 bytes, nonzero flags/state, or second expiry fails.
+    var f: MemVec<TxFrame> = MemVec::new()
+    core::assert(f.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(EXPIRY_VERIFIER),
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::new(8),
+    )).is_ok())
+    core::assert(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ).is_ok())
+    // Second EXPIRY_VERIFIER fails.
+    var f2: MemVec<TxFrame> = MemVec::new()
+    core::assert(f2.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(EXPIRY_VERIFIER),
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::new(8),
+    )).is_ok())
+    core::assert(f2.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(EXPIRY_VERIFIER),
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::new(8),
+    )).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f2, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ), INVALID_FRAME)
+    // Wrong data length (7 bytes) fails.
+    var f3: MemVec<TxFrame> = MemVec::new()
+    core::assert(f3.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(EXPIRY_VERIFIER),
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::new(7),
+    )).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f3, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ), INVALID_FRAME)
+
+    // 11. EIP-7825 execution cap (2^24) applies to execution only; state_limit > 2^24 is exempt.
+    var f_big_state: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_big_state.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 100_000, state_limit: 20_000_000, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f_big_state, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ).is_ok())
+    var f_big_exec: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_big_exec.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 16_777_216, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    expect_err(validate_frame_tx<HegotaDevnet0>(
+        make_tx(sender: 0x1111, nonce: 0, frames: f_big_exec, max_fee: 0, max_priority: 0),
+        chain_id: 1, config,
+    ), INVALID_GAS_LIMIT_CAP)
+
+    // 12. Frame tx rejected with INVALID_TX_TYPE before Bogota (Osaka & Amsterdam).
+    var block = default_block_env()
+    block.chainid = 1
+    block.gaslimit = 30_000_000
+    for old_cfg in [Config::osaka(), Config::amsterdam()] {
+        var evm = Evm::new(WorldState::empty(), old_cfg)
+        core::assert(evm.validate(TxRequest::frame(base.try_clone().unwrap()), block).unwrap() == INVALID_TX_TYPE)
+    }
+}
+
+#[test]
+fn frame_inclusion_gas_fees_and_disbursement() {
+    // Frame 0: PROOF with 64-byte claim (63 zeros + 1 nonzero -> 67 tokens) + 10-byte proof (40 tokens) = 107 tokens.
+    // Frame 1: SENDER with value 1 to explicit non-sender 0x2222 (pays 6000) and data [0x00, 0xff] (5 tokens).
+    // Frame 2: SENDER with value 1 to explicit sender 0x1111 (does NOT pay 6000) and empty data.
+    // base = 12000 + 475*3 + 6000*1 = 19425.
+    // intrinsic.execution = 19425 + 4*(107 + 5) = 19425 + 448 = 19873.
+    // calldata_floor = 19425 + 64*(74 + 2 + 0) = 19425 + 4864 = 24289.
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+        execution_limit: 5_000, state_limit: 0, value: 0,
+        data: proof_frame_data(key: 1, message: 0, proof: MemBuffer::new(10)),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222),
+        execution_limit: 10_000, state_limit: 200_000, value: 1, data: buf_from([0x00 as u8, 0xff]),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x1111),
+        execution_limit: 5_000, state_limit: 0, value: 1, data: MemBuffer::empty(),
+    )).is_ok())
+    var tx = make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 5)
+    core::assert(tx.blob_versioned_hashes.try_push((1 as u256) << 248).is_ok())
+
+    let ig = frame_intrinsic_gas(tx)
+    core::assert(ig.execution == 19_873 && ig.calldata_floor == 24_289)
+    let val = validate_frame_tx<HegotaDevnet0>(tx, chain_id: 1, Config::hegota_devnet_0()).unwrap()
+    // standardGasLimit = 19873 + 20000 + 200000 = 239873; floor + state = 24289 + 200000 = 224289 -> maxGas = 239873.
+    core::assert(val.standard_gas_limit == 239_873 && val.max_gas == 239_873)
+
+    // Fee budget: baseFee = 10, blobBaseFee = 2, blobGas = 131072.
+    // required = 239873 * 10 + 131072 * 2 = 2_398_730 + 262_144 = 2_660_874.
+    tx.max_fee = 2_660_873
+    core::assert(frame_fees(tx, max_gas: val.max_gas, base_fee: 10, blob_base_fee: 2).is_none())
+    // Give headroom 500_000 (< 5 * 239_873 = 1_199_365) -> tip capped at headroom 500_000.
+    tx.max_fee = 2_660_874 + 500_000
+    let fees = frame_fees(tx, max_gas: val.max_gas, base_fee: 10, blob_base_fee: 2).unwrap()
+    core::assert(fees.max_cost == 3_160_874 && fees.gas_price == 10 + 500_000 / 239_873)
+    // Disbursement for gasUsed = 50_000:
+    // burned = 50_000 * 10 + 262_144 = 762_144; priority = min(50_000 * 5, 3_160_874 - 762_144) = 250_000;
+    // refund = 3_160_874 - 762_144 - 250_000 = 2_148_730.
+    let split = frame_disbursement(tx, max_cost: fees.max_cost, gas_used: 50_000, base_fee: 10, blob_base_fee: 2)
+    core::assert(split.burned == 762_144 && split.priority_fee == 250_000 && split.payer_refund == 2_148_730)
+
+    // Inclusion checks via Evm::validate: block gas limit, blob gas limit, fee cap, nonce.
+    var world = WorldState::empty()
+    core::assert(world.set_nonce(0x1111, 5))
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    var block = default_block_env()
+    block.chainid = 1
+    block.basefee = 10
+    block.blobbasefee = 2
+    block.gaslimit = 39_872 // < exec reservation 19873 + 20000 = 39873
+    core::assert(evm.validate(TxRequest::frame(tx.try_clone().unwrap()), block).unwrap() == INVALID_GAS_LIMIT)
+    block.gaslimit = 199_999 // < state reservation 200_000
+    core::assert(evm.validate(TxRequest::frame(tx.try_clone().unwrap()), block).unwrap() == INVALID_GAS_LIMIT)
+    block.gaslimit = 30_000_000
+    var low_fee = tx.try_clone().unwrap()
+    low_fee.max_fee = 2_660_873
+    core::assert(evm.validate(TxRequest::frame(low_fee), block).unwrap() == INVALID_FEE_CAP)
+    core::assert(evm.validate(TxRequest::frame(tx.try_clone().unwrap()), block).unwrap() == INVALID_NONCE)
+    tx.nonce = 5
+    core::assert(evm.validate(TxRequest::frame(tx.try_clone().unwrap()), block).unwrap() == VALID)
+    // Blob gas capacity check (0 max blobs in config -> INVALID_BLOB_GAS).
+    var no_blobs_cfg = Config::hegota_devnet_0()
+    no_blobs_cfg.blob_schedule.max = 0
+    var evm_nb = Evm::new(WorldState::empty(), no_blobs_cfg)
+    core::assert(evm_nb.validate(TxRequest::frame(tx), block).unwrap() == INVALID_BLOB_GAS)
+}
+
+#[test]
+fn frame_tx_end_to_end_contract_verify_sender_default_and_sponsor() {
+    // 1. Self-sponsored 3-frame tx:
+    //    Frame 0 (VERIFY, None -> sender 0x1111, flags=3): APPROVE(0, 0, 3) (PUSH1 3, PUSH0, PUSH0, APPROVE).
+    //    Frame 1 (SENDER, 0x2222, value=100): TSTORE(0, 0x99), SSTORE(0, 0x42), LOG0(0, 0), STOP.
+    //    Frame 2 (DEFAULT, 0x3333): verifies ORIGIN==0xaa, CALLER==0xaa, TLOAD(0)==0 (cleared!),
+    //            FRAMEPARAM(1, 0x05)==1 (success), FRAMEPARAM(1, 0x0b)==STORAGE_SET, stores 1 to slot 1.
+    let approve_both: [u8; 5] = [0x60, 3, 0x5f, 0x5f, 0xaa]
+    let f1_code: [u8; 12] = [0x60, 0x99, 0x5f, 0x5d, 0x60, 0x42, 0x5f, 0x55, 0x5f, 0x5f, 0xa0, 0x00]
+    // Frame 2 checks:
+    // ORIGIN == 0xaa -> SSTORE(1, ORIGIN)
+    // CALLER == 0xaa -> SSTORE(2, CALLER)
+    // TLOAD(0) == 0  -> SSTORE(3, TLOAD(0))
+    // FRAMEPARAM(1, 0x0b) -> SSTORE(4, state_gas_of_f1)
+    let f2_code: [u8; 22] = Asm::new()
+        .op(OP_ORIGIN)
+        .push(width: 1, value: 0x01)
+        .op(OP_SSTORE)
+        .op(OP_CALLER)
+        .push(width: 1, value: 0x02)
+        .op(OP_SSTORE)
+        .op(OP_PUSH0)
+        .op(OP_TLOAD)
+        .push(width: 1, value: 0x03)
+        .op(OP_SSTORE)
+        .push(width: 1, value: FRAMEPARAM_STATE_GAS_USED as u256)
+        .push(width: 1, value: 0x01)
+        .op(OP_FRAMEPARAM)
+        .push(width: 1, value: 0x04)
+        .op(OP_SSTORE)
+        .op(OP_STOP)
+        .array<22>()
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x1111, 10_000_000_000))
+    core::assert(world.set_code(address: 0x1111, code: approve_both) == OK)
+    core::assert(world.set_code(address: 0x2222, code: f1_code) == OK)
+    core::assert(world.set_code(address: 0x3333, code: f2_code) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222),
+        execution_limit: 80_000, state_limit: 200_000, value: 100, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0x3333),
+        execution_limit: 80_000, state_limit: 400_000, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx = make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 100_000_000, max_priority: 2)
+    let receipt = run_frame_tx(mut evm, tx, base_fee: 10)
+    core::assert(receipt.invalid == VALID && receipt.status == OK)
+    core::assert(receipt.payer == Option::Some(0x1111))
+    core::assert(receipt.frame_receipts.len() == 3)
+    core::assert(receipt.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(receipt.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(receipt.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    // Frame 1 paid STORAGE_SET (97920) state gas (0x2222 already had code, so not empty) and emitted 2 logs (Transfer + LOG0).
+    core::assert(receipt.frame_receipts[1].state_gas == STORAGE_SET)
+    core::assert(receipt.frame_receipts[1].logs.len() == 2)
+    core::assert(receipt.logs.len() == 2)
+    // Verify post-state.
+    core::assert(evm.world().nonce(0x1111) == 1)
+    core::assert(evm.world().balance(0x2222) == 100)
+    core::assert(evm.world().storage_load(address: 0x2222, slot: 0) == 0x42)
+    core::assert(evm.world().storage_load(address: 0x3333, slot: 1) == ENTRY_POINT)
+    core::assert(evm.world().storage_load(address: 0x3333, slot: 2) == ENTRY_POINT)
+    core::assert(evm.world().storage_load(address: 0x3333, slot: 3) == 0)
+    core::assert(evm.world().storage_load(address: 0x3333, slot: 4) == STORAGE_SET as u256)
+    // Exact fee disbursement: baseFee=10, priority=2 -> total 12 per gas_used; coinbase gets 2*gas_used.
+    core::assert(evm.world().balance(TEST_COINBASE) == receipt.gas_used as u256 * 2)
+    core::assert(evm.world().balance(0x1111) == 10_000_000_000 - 100 - receipt.gas_used as u256 * 12)
+
+    // 2. Third-party sponsor pays gas while empty sender (balance 0) executes!
+    let approve_exec: [u8; 5] = [0x60, 2, 0x5f, 0x5f, 0xaa]
+    let approve_pay: [u8; 5] = [0x60, 1, 0x5f, 0x5f, 0xaa]
+    var world2 = WorldState::empty()
+    core::assert(world2.set_code(address: 0x1111, code: approve_exec) == OK)
+    core::assert(world2.set_code(address: 0x5555, code: approve_pay) == OK)
+    core::assert(world2.set_balance(0x5555, 1_000_000_000))
+    var evm2 = Evm::new(world2, Config::hegota_devnet_0())
+    var f_sp: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_sp.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 2, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f_sp.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 1, target: Option::Some(0x5555),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx_sp = make_tx(sender: 0x1111, nonce: 0, frames: f_sp, max_fee: 100_000_000, max_priority: 1)
+    let r_sp = run_frame_tx(mut evm2, tx_sp, base_fee: 5)
+    core::assert(r_sp.invalid == VALID && r_sp.payer == Option::Some(0x5555))
+    core::assert(evm2.world().nonce(0x1111) == 1 && evm2.world().balance(0x1111) == 0)
+    core::assert(evm2.world().balance(0x5555) == 1_000_000_000 - r_sp.gas_used as u256 * 6)
+    core::assert(evm2.world().balance(TEST_COINBASE) == r_sp.gas_used as u256)
+}
+
+#[test]
+fn frame_tx_default_verify_code_and_protocol_verifiers() {
+    // 1. Default VERIFY code on codeless EOA (PRIV1_ADDRESS) authenticated by 0x81a1 PROOF frame.
+    //    Compute sig_hash first using a 65-byte placeholder proof (since sig_hash commits only to length!).
+    var world = WorldState::empty()
+    core::assert(world.set_balance(PRIV1_ADDRESS, 1_000_000_000))
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+        execution_limit: 3_100, state_limit: 0, value: 0, // 100 (warm protocol verifier) + 3000 (secp256k1)
+        data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 100, state_limit: 0, value: 0, // target == sender is warm (100 gas)
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x7777),
+        execution_limit: 3_000, state_limit: NEW_ACCOUNT, value: 1234, data: MemBuffer::empty(),
+    )).is_ok())
+    var tx = make_tx(sender: PRIV1_ADDRESS, nonce: 0, frames, max_fee: 10_000_000, max_priority: 0)
+    let sig_hash = tx.sig_hash<HegotaDevnet0>().unwrap()
+    let f0 = mut tx.frames[0]
+    f0.data = proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: sign_secp256k1_priv1(sig_hash))
+    core::assert(tx.sig_hash<HegotaDevnet0>().unwrap() == sig_hash)
+
+    let receipt = run_frame_tx(mut evm, tx, base_fee: 1)
+    core::assert(receipt.invalid == VALID && receipt.status == OK)
+    core::assert(receipt.payer == Option::Some(PRIV1_ADDRESS))
+    core::assert(receipt.frame_receipts[0].status == FRAME_STATUS_SUCCESS && receipt.frame_receipts[0].execution_gas == 3_100)
+    core::assert(receipt.frame_receipts[1].status == FRAME_STATUS_SUCCESS && receipt.frame_receipts[1].execution_gas == 100)
+    core::assert(receipt.frame_receipts[1].state_gas == 0) // sender was alive (had balance)
+    core::assert(receipt.frame_receipts[2].status == FRAME_STATUS_SUCCESS && receipt.frame_receipts[2].execution_gas == 3_000)
+    core::assert(receipt.frame_receipts[2].state_gas == NEW_ACCOUNT) // 0x7777 was empty
+    core::assert(evm.world().nonce(PRIV1_ADDRESS) == 1 && evm.world().balance(0x7777) == 1234)
+
+    // 2. Empty codeless EOA with max_fee = 0 (base_fee = 0) MUST pay NEW_ACCOUNT state gas in default VERIFY.
+    var evm_empty = Evm::new(WorldState::empty(), Config::hegota_devnet_0())
+    var f_e: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_e.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+        execution_limit: 3_100, state_limit: 0, value: 0,
+        data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+    )).is_ok())
+    core::assert(f_e.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 100, state_limit: NEW_ACCOUNT, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    var tx_e = make_tx(sender: PRIV1_ADDRESS, nonce: 0, frames: f_e, max_fee: 0, max_priority: 0)
+    let sh_e = tx_e.sig_hash<HegotaDevnet0>().unwrap()
+    let f0e = mut tx_e.frames[0]
+    f0e.data = proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: sign_secp256k1_priv1(sh_e))
+    let r_e = run_frame_tx(mut evm_empty, tx_e, base_fee: 0)
+    core::assert(r_e.invalid == VALID && r_e.frame_receipts[1].state_gas == NEW_ACCOUNT)
+    core::assert(evm_empty.world().nonce(PRIV1_ADDRESS) == 1)
+
+    // 3. P-256 protocol verifier (0x81a2) in a PROOF frame with explicit nonzero message.
+    let p256_msg: u256 = 0xecee5c5ea2fc5190cc080e82f5bf1e49cd7aaa8a3590d255f0163ff9e5756afc
+    let p256_r: u256 = 0xbcb24510422611d27b32d883cc1e49c7c699f3291c93aba133e70e70473a7bd7
+    let p256_s: u256 = 0x7c7f9023f0bd6745e4b9baeb0c4a80473996dba928440be18659951d75d58c64
+    let p256_x: u256 = 0x60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6
+    let p256_y: u256 = 0x7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299
+    var kh = keccak::Keccak256::new()
+    kh.update_word(p256_x, len: 32)
+    kh.update_word(p256_y, len: 32)
+    let p256_key = address_word(kh.finish_word())
+    var p256_proof = MemBuffer::empty()
+    push_word_be(mut p256_proof, p256_r)
+    push_word_be(mut p256_proof, p256_s)
+    push_word_be(mut p256_proof, p256_x)
+    push_word_be(mut p256_proof, p256_y)
+
+    var world_p = WorldState::empty()
+    // The contract at 0x1111 approves execution and payment.
+    let approve_both: [u8; 5] = [0x60, 3, 0x5f, 0x5f, 0xaa]
+    core::assert(world_p.set_code(address: 0x1111, code: approve_both) == OK)
+    var evm_p = Evm::new(world_p, Config::hegota_devnet_0())
+    var f_p: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_p.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(P256_VERIFIER),
+        execution_limit: 7_000, state_limit: 0, value: 0, // 100 + 6900
+        data: proof_frame_data(key: p256_key, message: p256_msg, proof: p256_proof),
+    )).is_ok())
+    core::assert(f_p.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx_p = make_tx(sender: 0x1111, nonce: 0, frames: f_p, max_fee: 0, max_priority: 0)
+    let r_p = run_frame_tx(mut evm_p, tx_p, base_fee: 0)
+    core::assert(r_p.invalid == VALID && r_p.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+
+    // 4. leanSPHINCS (0x81a3) always rejects -> INVALID_CLAIM.
+    var f_ls: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_ls.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(LEANSPHINCS_VERIFIER),
+        execution_limit: 20_000, state_limit: 0, value: 0,
+        data: proof_frame_data(key: 1, message: 2, proof: MemBuffer::new(LEANSPHINCS_SIGNATURE_LEN)),
+    )).is_ok())
+    core::assert(f_ls.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    var world_ls = WorldState::empty()
+    core::assert(world_ls.set_code(address: 0x1111, code: approve_both) == OK)
+    var evm_ls = Evm::new(world_ls, Config::hegota_devnet_0())
+    let r_ls = run_frame_tx(mut evm_ls, make_tx(sender: 0x1111, nonce: 0, frames: f_ls, max_fee: 0, max_priority: 0),
+                            base_fee: 0)
+    core::assert(r_ls.invalid == INVALID_CLAIM)
+}
+
+#[test]
+fn frame_tx_contract_verifier_warm_isolation_and_runtime_invalidity() {
+    // 1. Contract verifier at 0x8888 runs in pure context, checks calldata[64] == 0xab (else REVERT),
+    //    and succeeds; then Frame 2 targets 0x8888 with ONLY 2999 gas -> MUST fail (0x8888 stayed COLD!).
+    // Code: PUSH1 64, CALLDATALOAD, PUSH1 248, SHR, PUSH1 0xab, EQ, PUSH1 15, JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST.
+    let verifier_code: [u8; 16] = [
+        0x60, 64, 0x35, 0x60, 248, 0x1c, 0x60, 0xab, 0x14, 0x60, 15, 0x57, 0x5f, 0x5f, 0xfd, 0x5b,
+    ]
+    let approve_both: [u8; 5] = [0x60, 3, 0x5f, 0x5f, 0xaa]
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0x8888, code: verifier_code) == OK)
+    core::assert(world.set_code(address: 0x1111, code: approve_both) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(0x8888),
+        execution_limit: 10_000, state_limit: 0, value: 0,
+        data: proof_frame_data(key: 0x1234, message: 0, proof: buf_from([0xab as u8])),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0x8888),
+        execution_limit: 2_999, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let r = run_frame_tx(mut evm, make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 0), base_fee: 0)
+    core::assert(r.invalid == VALID)
+    core::assert(r.frame_receipts[0].status == FRAME_STATUS_SUCCESS && r.frame_receipts[0].execution_gas == 10_000)
+    // Frame 2 failed because 0x8888 was COLD (needed 3000 > 2999)!
+    core::assert(r.frame_receipts[2].status == FRAME_STATUS_FAILURE && r.frame_receipts[2].execution_gas == 2_999)
+
+    // 2. Impure opcode (TIMESTAMP 0x42) in contract verifier -> INVALID_CLAIM.
+    var w_imp = WorldState::empty()
+    core::assert(w_imp.set_code(address: 0x8888, code: [0x42 as u8, 0x00]) == OK)
+    core::assert(w_imp.set_code(address: 0x1111, code: approve_both) == OK)
+    var evm_imp = Evm::new(w_imp, Config::hegota_devnet_0())
+    var f_imp: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_imp.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(0x8888),
+        execution_limit: 10_000, state_limit: 0, value: 0,
+        data: proof_frame_data(key: 1, message: 0, proof: MemBuffer::empty()),
+    )).is_ok())
+    core::assert(f_imp.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(run_frame_tx(mut evm_imp, make_tx(sender: 0x1111, nonce: 0, frames: f_imp, max_fee: 0, max_priority: 0),
+                              base_fee: 0).invalid == INVALID_CLAIM)
+
+    // 3. Delegated contract verifier -> INVALID_CLAIM.
+    var w_del = WorldState::empty()
+    core::assert(w_del.set_code(address: 0x8888, code: designator(0x9999)) == OK)
+    core::assert(w_del.set_code(address: 0x9999, code: [0x00 as u8]) == OK)
+    core::assert(w_del.set_code(address: 0x1111, code: approve_both) == OK)
+    var evm_del = Evm::new(w_del, Config::hegota_devnet_0())
+    var f_del: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_del.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(0x8888),
+        execution_limit: 10_000, state_limit: 0, value: 0,
+        data: proof_frame_data(key: 1, message: 0, proof: MemBuffer::empty()),
+    )).is_ok())
+    core::assert(f_del.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(run_frame_tx(mut evm_del, make_tx(sender: 0x1111, nonce: 0, frames: f_del, max_fee: 0, max_priority: 0),
+                              base_fee: 0).invalid == INVALID_CLAIM)
+
+    // 4. Runtime invalidity: VERIFY reverts -> INVALID_VERIFY_FRAME; SENDER before approval -> INVALID_SENDER_NOT_APPROVED;
+    //    no payer after all frames -> INVALID_NO_PAYER.
+    var w_inv = WorldState::empty()
+    core::assert(w_inv.set_code(address: 0x1111, code: [0x5f as u8, 0x5f, 0xfd]) == OK)
+    core::assert(w_inv.set_code(address: 0x2222, code: [0x00 as u8]) == OK)
+    var evm_inv = Evm::new(w_inv, Config::hegota_devnet_0())
+
+    var fv: MemVec<TxFrame> = MemVec::new()
+    core::assert(fv.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(run_frame_tx(mut evm_inv, make_tx(sender: 0x1111, nonce: 0, frames: fv, max_fee: 0, max_priority: 0),
+                              base_fee: 0).invalid == INVALID_VERIFY_FRAME)
+
+    var fs: MemVec<TxFrame> = MemVec::new()
+    core::assert(fs.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222),
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(run_frame_tx(mut evm_inv, make_tx(sender: 0x1111, nonce: 0, frames: fs, max_fee: 0, max_priority: 0),
+                              base_fee: 0).invalid == INVALID_SENDER_NOT_APPROVED)
+
+    var fp: MemVec<TxFrame> = MemVec::new()
+    core::assert(fp.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0x2222),
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(run_frame_tx(mut evm_inv, make_tx(sender: 0x1111, nonce: 0, frames: fp, max_fee: 0, max_priority: 0),
+                              base_fee: 0).invalid == INVALID_NO_PAYER)
+}
+
+#[test]
+fn frame_tx_atomic_batch_rollback_skip_and_cross_frame_sstore_refill() {
+    // Contract 0x2222:
+    //   calldata[0] == 1 -> SSTORE(0, 7), LOG0(0, 0)
+    //   calldata[0] == 2 -> SSTORE(0, 0), LOG0(0, 0) (clears slot 0, refilling owner frame!)
+    //   calldata[0] == 3 -> REVERT
+    //   calldata[0] == 4 -> SSTORE(1, SLOAD(0))
+    // Code:
+    //   0: PUSH0, CALLDATALOAD, PUSH1 248, SHR  (op on stack)
+    //   6: DUP1, PUSH1 1, EQ, PUSH1 32, JUMPI   (-> set)
+    //  13: DUP1, PUSH1 2, EQ, PUSH1 41, JUMPI   (-> clear)
+    //  20: DUP1, PUSH1 3, EQ, PUSH1 50, JUMPI   (-> rev)
+    //  27: PUSH0, SLOAD, PUSH1 1, SSTORE, STOP
+    //  32: JUMPDEST, PUSH1 7, PUSH0, SSTORE, PUSH0, PUSH0, LOG0, STOP
+    //  41: JUMPDEST, PUSH0, PUSH0, SSTORE, PUSH0, PUSH0, LOG0, STOP
+    //  50: JUMPDEST, PUSH0, PUSH0, REVERT
+    let target_code: [u8; 54] = Asm::new()
+        .op(OP_PUSH0)
+        .op(OP_CALLDATALOAD)
+        .push(width: 1, value: 0xf8)
+        .op(OP_SHR)
+        .op(OP_DUP1)
+        .push(width: 1, value: 0x01)
+        .op(OP_EQ)
+        .push(width: 1, value: 0x20)
+        .op(OP_JUMPI)
+        .op(OP_DUP1)
+        .push(width: 1, value: 0x02)
+        .op(OP_EQ)
+        .push(width: 1, value: 0x29)
+        .op(OP_JUMPI)
+        .op(OP_DUP1)
+        .push(width: 1, value: 0x03)
+        .op(OP_EQ)
+        .push(width: 1, value: 0x32)
+        .op(OP_JUMPI)
+        .op(OP_PUSH0)
+        .op(OP_SLOAD)
+        .push(width: 1, value: 0x01)
+        .op(OP_SSTORE)
+        .op(OP_STOP)
+        .op(OP_JUMPDEST)
+        .push(width: 1, value: 0x07)
+        .op(OP_PUSH0)
+        .op(OP_SSTORE)
+        .op(OP_PUSH0)
+        .op(OP_PUSH0)
+        .op(OP_LOG0)
+        .op(OP_STOP)
+        .op(OP_JUMPDEST)
+        .op(OP_PUSH0)
+        .op(OP_PUSH0)
+        .op(OP_SSTORE)
+        .op(OP_PUSH0)
+        .op(OP_PUSH0)
+        .op(OP_LOG0)
+        .op(OP_STOP)
+        .op(OP_JUMPDEST)
+        .op(OP_PUSH0)
+        .op(OP_PUSH0)
+        .op(OP_REVERT)
+        .op(OP_STOP)
+        .array<54>()
+    let approve_both: [u8; 5] = [0x60, 3, 0x5f, 0x5f, 0xaa]
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0x1111, code: approve_both) == OK)
+    core::assert(world.set_code(address: 0x2222, code: target_code) == OK)
+
+    // Test A: Atomic batch [F2 (clear slot 0, batched), F3 (revert, batched), F4 (skipped)]
+    // after F1 sets slot 0 = 7 (paying STORAGE_SET).
+    // F2's refill of F1's state_gas MUST be rolled back when F3 fails!
+    // F5 (after batch) reads slot 0 -> must still be 7!
+    var evm = Evm::new(world.try_clone().unwrap(), Config::hegota_devnet_0())
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222), execution_limit: 50_000, state_limit: 200_000,
+        value: 0, data: buf_from([1 as u8]),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 4, target: Option::Some(0x2222), execution_limit: 50_000, state_limit: 0,
+        value: 0, data: buf_from([2 as u8]),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 4, target: Option::Some(0x2222), execution_limit: 50_000, state_limit: 0,
+        value: 0, data: buf_from([3 as u8]),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222), execution_limit: 50_000, state_limit: 0,
+        value: 0, data: buf_from([2 as u8]),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222), execution_limit: 50_000, state_limit: 200_000,
+        value: 0, data: buf_from([4 as u8]),
+    )).is_ok())
+
+    let r = run_frame_tx(mut evm, make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 0), base_fee: 0)
+    core::assert(r.invalid == VALID && r.frame_receipts.len() == 6)
+    // F1 kept its STORAGE_SET state gas and its 1 log (F2's refill was undone by batch rollback!).
+    core::assert(r.frame_receipts[1].status == FRAME_STATUS_SUCCESS && r.frame_receipts[1].state_gas == STORAGE_SET)
+    core::assert(r.frame_receipts[1].logs.len() == 1)
+    // F2 was unrolled: status=1, exec_gas > 0, state_gas=0, logs cleared!
+    core::assert(r.frame_receipts[2].status == FRAME_STATUS_SUCCESS && r.frame_receipts[2].execution_gas > 0)
+    core::assert(r.frame_receipts[2].state_gas == 0 && r.frame_receipts[2].logs.len() == 0)
+    // F3 failed.
+    core::assert(r.frame_receipts[3].status == FRAME_STATUS_FAILURE && r.frame_receipts[3].state_gas == 0)
+    // F4 was skipped!
+    core::assert(r.frame_receipts[4].status == FRAME_STATUS_SKIPPED && r.frame_receipts[4].execution_gas == 0
+        && r.frame_receipts[4].state_gas == 0 && r.frame_receipts[4].logs.len() == 0)
+    // F5 succeeded and copied slot 0 (still 7!) into slot 1.
+    core::assert(r.frame_receipts[5].status == FRAME_STATUS_SUCCESS && r.frame_receipts[5].state_gas == STORAGE_SET)
+    core::assert(evm.world().storage_load(address: 0x2222, slot: 0) == 7)
+    core::assert(evm.world().storage_load(address: 0x2222, slot: 1) == 7)
+    core::assert(r.state_gas_used == 2 * STORAGE_SET)
+    core::assert(r.logs.len() == 1)
+
+    // Test B: Succeeding cross-frame SSTORE refill reduces earlier frame's state_gas to 0!
+    var evm2 = Evm::new(world, Config::hegota_devnet_0())
+    var f2: MemVec<TxFrame> = MemVec::new()
+    core::assert(f2.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f2.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222), execution_limit: 50_000, state_limit: 200_000,
+        value: 0, data: buf_from([1 as u8]),
+    )).is_ok())
+    core::assert(f2.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222), execution_limit: 50_000, state_limit: 0,
+        value: 0, data: buf_from([2 as u8]),
+    )).is_ok())
+    let r2 = run_frame_tx(mut evm2, make_tx(sender: 0x1111, nonce: 0, frames: f2, max_fee: 0, max_priority: 0), base_fee: 0)
+    core::assert(r2.invalid == VALID)
+    core::assert(r2.frame_receipts[1].state_gas == 0 && r2.frame_receipts[2].state_gas == 0)
+    core::assert(r2.state_gas_used == 0)
+    core::assert(evm2.world().storage_load(address: 0x2222, slot: 0) == 0)
+}
+
+#[test]
+fn frame_tx_deferred_setcodefrom_across_frames_and_selfdestruct_settlement() {
+    // 1. Deferred SETCODEFROM across frames:
+    //    Frame 0 (VERIFY): sender 0x1111 approves both (if calldata[0] == 0) OR runs SETCODEFROM(0xbb) (if calldata[0] == 1).
+    //    Frame 1 (SENDER, 0x1111): adopts 0xbb's code ([PUSH1 0x55, PUSH0, SSTORE, STOP]) at end of Frame 1.
+    //    Frame 2 (DEFAULT, 0x1111): runs the newly adopted code and stores 0x55 in slot 0!
+    // Sender code:
+    //   0: PUSH0, CALLDATALOAD, PUSH1 248, SHR, PUSH1 1, EQ, PUSH1 16, JUMPI
+    //  11: PUSH1 3, PUSH0, PUSH0, APPROVE
+    //  16: JUMPDEST, PUSH1 0xbb, SETCODEFROM, STOP
+    let sender_code: [u8; 20] = Asm::new()
+        .op(OP_PUSH0)
+        .op(OP_CALLDATALOAD)
+        .push(width: 1, value: 0xf8)
+        .op(OP_SHR)
+        .push(width: 1, value: 0x01)
+        .op(OP_EQ)
+        .push(width: 1, value: 0x10)
+        .op(OP_JUMPI)
+        .push(width: 1, value: 0x03)
+        .op(OP_PUSH0)
+        .op(OP_PUSH0)
+        .op(OP_APPROVE)
+        .op(OP_JUMPDEST)
+        .push(width: 1, value: 0xbb)
+        .op(OP_SETSELFDELEGATE)
+        .array<20>()
+    let adopted_code: [u8; 5] = [0x60, 0x55, 0x5f, 0x55, 0x00]
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0x1111, code: sender_code) == OK)
+    core::assert(world.set_code(address: 0xbb, code: adopted_code) == OK)
+    var evm = Evm::new(world, Config::bogota_eip8298())
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: buf_from([1 as u8]),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::None, execution_limit: 50_000, state_limit: 200_000, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    let r = run_frame_tx(mut evm, make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 0), base_fee: 0)
+    core::assert(r.invalid == VALID && r.frame_receipts[1].status == FRAME_STATUS_SUCCESS
+        && r.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(evm.world().code_size(0x1111) == 5 && evm.world().storage_load(address: 0x1111, slot: 0) == 0x55)
+
+    // 2. Deliberate proposal-aligned EIP-8141 + EIP-8246 SELFDESTRUCT settlement:
+    //    Factory 0x2222 creates child C with 500 wei; child's initcode stores 1 to slot 0,
+    //    executes SELFDESTRUCT(ADDRESS) (self-destructing to itself), and finishes.
+    //    At frame tx settlement, C loses nonce, code and storage, while preserving its 500 wei balance!
+    // Child initcode (6 bytes): PUSH1 1, PUSH0, SSTORE, ADDRESS, SELFDESTRUCT, STOP.
+    // Factory (16 bytes): PUSH6 <initcode>, PUSH0, MSTORE, PUSH1 6, PUSH1 26, PUSH2 500, CREATE, STOP.
+    let factory: [u8; 17] = [
+        0x65, 0x60, 0x01, 0x5f, 0x55, 0x30, 0xff,
+        0x5f, 0x52,
+        0x60, 6, 0x60, 26, 0x61, 0x01, 0xf4, 0xf0,
+    ]
+    let approve_both: [u8; 5] = [0x60, 3, 0x5f, 0x5f, 0xaa]
+    var w2 = WorldState::empty()
+    core::assert(w2.set_code(address: 0x1111, code: approve_both) == OK)
+    core::assert(w2.set_code(address: 0x2222, code: factory) == OK)
+    core::assert(w2.set_balance(0x2222, 1000))
+    var evm2 = Evm::new(w2, Config::hegota_devnet_0())
+    var f_sd: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_sd.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f_sd.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222),
+        execution_limit: 200_000, state_limit: 500_000, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let r_sd = run_frame_tx(mut evm2, make_tx(sender: 0x1111, nonce: 0, frames: f_sd, max_fee: 0, max_priority: 0),
+                            base_fee: 0)
+    core::assert(r_sd.invalid == VALID && r_sd.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    let child = create_address(sender: 0x2222, nonce: 0)
+    // EIP-8246 + EIP-8141: same-tx created SELFDESTRUCT clears nonce, code and storage, keeping 500 wei!
+    core::assert(evm2.world().balance(child) == 500)
+    core::assert(evm2.world().nonce(child) == 0 && evm2.world().code_size(child) == 0
+        && evm2.world().storage_load(address: child, slot: 0) == 0)
+}
+
+// The transaction of the raw-byte tests: chain_id 1, nonce 0, sender 0x1111,
+//   frame 0: [VERIFY(1), flags=3, target=None, [10000, 0], value=0, data=""]
+//   frame 1: [SENDER(2), flags=0, target=0x2222, [30000, 183600], value=100, data=""]
+//   fees: [max_fee=10_000_000, max_priority_fee_per_gas=2], blobs: [].
+// Six fields, as an earlier text of EIP-8141 had it, 79 bytes. No pin takes it now:
+const SIX_FIELD_RAW: [u8; 79] = [
+    0x06, 0xf8, 0x4c,
+    0x01, 0x80,
+    0x94, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+    0xed,
+    0xca, 0x01, 0x03, 0x80, 0xc4, 0x82, 0x27, 0x10, 0x80, 0x80, 0x80,
+    0xe1, 0x02, 0x80, 0x94, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x22, 0x22,
+    0xc7, 0x82, 0x75, 0x30, 0x83, 0x02, 0xcd, 0x30, 0x64, 0x80,
+    0xc5, 0x83, 0x98, 0x96, 0x80, 0x02,
+    0xc0,
+]
+// Seven fields, as the current EIP-8141 text has it, 80 bytes: the empty `nonce_keys`, the byte 0xc0, follow the
+// chain id and the length byte of the list is one more.
+const SEVEN_FIELD_RAW: [u8; 80] = [
+    0x06, 0xf8, 0x4d,
+    0x01, 0xc0, 0x80,
+    0x94, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+    0xed,
+    0xca, 0x01, 0x03, 0x80, 0xc4, 0x82, 0x27, 0x10, 0x80, 0x80, 0x80,
+    0xe1, 0x02, 0x80, 0x94, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x22, 0x22,
+    0xc7, 0x82, 0x75, 0x30, 0x83, 0x02, 0xcd, 0x30, 0x64, 0x80,
+    0xc5, 0x83, 0x98, 0x96, 0x80, 0x02,
+    0xc0,
+]
+
+// Executes the transaction of the raw-byte test and checks the receipt that the rules give it.
+fn hand_derived_receipt_checks(_ tx: own FrameTx, _ config: Config) {
+    // Pre-state: 0x1111 holds 1_000_000_000 wei and PUSH1 3, PUSH0, PUSH0, APPROVE.
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x1111, 1_000_000_000))
+    core::assert(world.set_code(address: 0x1111, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    var evm = Evm::new(world, config)
+    let receipt = run_frame_tx(mut evm, tx, base_fee: 10)
+
+    // Hand-derived from FrameGas.lean `frameIntrinsicGas`, FrameFees.lean `frameFees`/`frameDisbursement`,
+    // and FrameProcess.lean `executeFrame`/`settleFrameGas`:
+    //   base = 12000 + 475*2 + 6000 = 18950
+    //   frame 0: access(warm 100) + PUSH1(3) + PUSH0(2) + PUSH0(2) + APPROVE(0) = 107 exec, 0 state
+    //   frame 1: access(cold 3000) = 3000 exec, NEW_ACCOUNT = 183600 state, 1 transfer log
+    //   execution_gas_used = 18950 + 107 + 3000 = 22057, state_gas_used = 183600, gas_used = 205657
+    //   coinbase += 205657 * 2 = 411314; sender = 1_000_000_000 - 100 - 205657 * 12 = 997_532_016
+    core::assert(receipt.invalid == VALID && receipt.status == OK)
+    core::assert(receipt.payer == Option::Some(0x1111))
+    core::assert(receipt.frame_receipts.len() == 2)
+    core::assert(receipt.frame_receipts[0].status == FRAME_STATUS_SUCCESS
+        && receipt.frame_receipts[0].execution_gas == 107 && receipt.frame_receipts[0].state_gas == 0)
+    core::assert(receipt.frame_receipts[1].status == FRAME_STATUS_SUCCESS
+        && receipt.frame_receipts[1].execution_gas == 3_000 && receipt.frame_receipts[1].state_gas == 183_600
+        && receipt.frame_receipts[1].logs.len() == 1)
+    core::assert(receipt.execution_gas_used == 22_057 && receipt.state_gas_used == 183_600
+        && receipt.gas_used == 205_657)
+    core::assert(evm.world().nonce(0x1111) == 1 && evm.world().balance(0x1111) == 997_532_016)
+    core::assert(evm.world().balance(0x2222) == 100 && evm.world().balance(TEST_COINBASE) == 411_314)
+}
+
+#[test]
+fn frame_tx_raw_hex_wire_bytes_with_nonce_keys_field_match_hand_derived_values() {
+    // The same transaction in the seven-field payload of the current EIP-8141 text:
+    //   [chain_id, nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes]
+    // with the empty `nonce_keys` as the byte 0xc0 after the chain id. The list is one byte longer,
+    // so its length byte is 0x4d and the transaction has 80 bytes.
+    let raw = SEVEN_FIELD_RAW
+    let raw_buf = buf_from(raw)
+    let tx = match FrameTx::decode<HegotaDevnet0>(raw_buf.span()) {
+        Result::Ok(d) => d,
+        Result::Err(_) => {
+            core::assert(false)
+            return
+        },
+    }
+    let reencoded = tx.encode<HegotaDevnet0>().unwrap()
+    core::assert(reencoded.len() == 80)
+    for i in 0..80 { core::assert(reencoded[i] == raw[i]) }
+    // Execution does not depend on the encoding.
+    hand_derived_receipt_checks(tx, Config::hegota_devnet_0())
+}
+
+// The seven-field payload [chain_id, nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes] of
+// EIP-8141, where `nonce_keys` must be the empty list. A payload with six fields, or with a key in the
+// list, is not a transaction of this fork.
+#[test]
+fn frame_tx_payload_has_seven_fields_with_empty_nonce_keys() {
+    let seven = buf_from(SEVEN_FIELD_RAW)
+    let six = buf_from(SIX_FIELD_RAW)
+    // Accepted, and its re-encoding is the same 80 bytes.
+    let tx = match FrameTx::decode<HegotaDevnet0>(seven.span()) {
+        Result::Ok(d) => d,
+        Result::Err(_) => {
+            core::assert(false)
+            return
+        },
+    }
+    let reencoded = tx.encode<HegotaDevnet0>().unwrap()
+    core::assert(reencoded.len() == 80)
+    for i in 0..80 { core::assert(reencoded[i] == SEVEN_FIELD_RAW[i]) }
+    core::assert(tx.chain_id == 1 && tx.nonce == 0 && tx.sender == 0x1111 && tx.frames.len() == 2)
+    // Six fields: rejected as malformed.
+    match FrameTx::decode<HegotaDevnet0>(six.span()) {
+        Result::Err(FrameDecodeError::Malformed) => {},
+        _ => core::assert(false),
+    }
+    // A key in the list, [0x01] for 0xc1 0x01, makes the list one byte longer (0x4e) and is refused as such.
+    var keyed = MemBuffer::empty()
+    for b in [0x06 as u8, 0xf8, 0x4e, 0x01, 0xc1, 0x01] { push_byte(mut keyed, b) }
+    for i in 5..80 { push_byte(mut keyed, SEVEN_FIELD_RAW[i]) }
+    core::assert(keyed.len() == 81)
+    match FrameTx::decode<HegotaDevnet0>(keyed.span()) {
+        Result::Err(FrameDecodeError::NonceKeys) => {},
+        _ => core::assert(false),
+    }
+    // The same for a list of an empty list, [[]] for 0xc1 0xc0, and for a longer list of keys.
+    var nested = MemBuffer::empty()
+    for b in [0x06 as u8, 0xf8, 0x4e, 0x01, 0xc1, 0xc0] { push_byte(mut nested, b) }
+    for i in 5..80 { push_byte(mut nested, SEVEN_FIELD_RAW[i]) }
+    match FrameTx::decode<HegotaDevnet0>(nested.span()) {
+        Result::Err(FrameDecodeError::NonceKeys) => {},
+        _ => core::assert(false),
+    }
+    var two = MemBuffer::empty()
+    for b in [0x06 as u8, 0xf8, 0x4f, 0x01, 0xc2, 0x01, 0x02] { push_byte(mut two, b) }
+    for i in 5..80 { push_byte(mut two, SEVEN_FIELD_RAW[i]) }
+    match FrameTx::decode<HegotaDevnet0>(two.span()) {
+        Result::Err(FrameDecodeError::NonceKeys) => {},
+        _ => core::assert(false),
+    }
+    // A string where the list belongs, the empty string 0x80, is not a list.
+    var string = buf_from(SEVEN_FIELD_RAW)
+    string[4] = 0x80
+    match FrameTx::decode<HegotaDevnet0>(string.span()) {
+        Result::Err(FrameDecodeError::Malformed) => {},
+        _ => core::assert(false),
+    }
+}
+
+// Both hashes cover the field. The preimages are written out as bytes: this transaction has no proof frame,
+// so the elided payload is the payload itself, and the signature hash is keccak256 of the 80 bytes. The
+// identifying hash is keccak256(0x06 || RLP([sig_hash, witness_hash])), whose witness hash for no proof
+// frames is keccak256 of the empty string.
+#[test]
+fn frame_tx_hashes_cover_the_nonce_keys_field() {
+    let seven = buf_from(SEVEN_FIELD_RAW)
+    let six = buf_from(SIX_FIELD_RAW)
+    let tx = FrameTx::decode<HegotaDevnet0>(seven.span()).unwrap()
+    let sig = tx.sig_hash<HegotaDevnet0>().unwrap()
+    core::assert(sig == keccak256_word(seven.span()))
+    // The six-field form of the same fields, which no pin takes now, hashes to keccak256 of its 79 bytes,
+    // a different value.
+    core::assert(keccak256_word(six.span()) != sig)
+
+    // 0x06 0xf8 0x42 (list of 66 bytes) 0xa0 <sig_hash> 0xa0 <witness_hash>.
+    let empty_hash: u256 = EMPTY_CODE_HASH
+    core::assert(tx.witness_hash() == empty_hash)
+    var preimage = MemBuffer::empty()
+    for b in [0x06 as u8, 0xf8, 0x42, 0xa0] { push_byte(mut preimage, b) }
+    push_word_be(mut preimage, sig)
+    push_byte(mut preimage, 0xa0)
+    push_word_be(mut preimage, empty_hash)
+    core::assert(preimage.len() == 69)
+    core::assert(tx.tx_hash<HegotaDevnet0>().unwrap() == keccak256_word(preimage.span()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame transaction paths that no earlier test reached. Each test gives its derivation before its
+// assertions: the expected statuses, gas and state come from the text of EIP-8141 and EIP-8298 and
+// from the Lean reference named in the comment, not from a run.
+// ---------------------------------------------------------------------------------------------
+
+fn run_frame_tx_traced(_ evm: mut Evm, _ tx: own FrameTx, base_fee: u256, _ tracer: mut Trace) -> ingot::Receipt {
+    var block = default_block_env()
+    block.chainid = 1
+    block.gaslimit = 30_000_000
+    block.basefee = base_fee
+    block.coinbase = TEST_COINBASE
+    evm.transact(TxRequest::frame(tx), block, mut tracer)
+}
+
+// The index of the nth event that leaves a frame at `depth`.
+fn leave_event(_ trace: Trace, depth: usize, nth: usize) -> usize {
+    var seen: usize = 0
+    for i in 0..trace.call_count() {
+        let event = trace.call(i)
+        if !event.enter && event.depth == depth {
+            if seen == nth { return i }
+            seen += 1
+        }
+    }
+    core::assert(false)
+    0
+}
+
+// APPROVE ends the frame as RETURN does: the bytes of memory it names are the frame's output
+// (EIP-8141, `APPROVE`; Lean `Evm/Instructions/FrameData.approveStep`). A frame transaction whose VERIFY
+// frame approves with output succeeds in the same way as one that approves with none.
+#[test]
+fn frame_tx_approve_returns_its_memory_as_the_frame_output() {
+    // Sender code PUSH2 0xbeef, PUSH0, MSTORE, PUSH1 3, PUSH1 2, PUSH1 30, APPROVE: scope 3, the two
+    // bytes at offset 30, which are the low bytes of the word 0xbeef that MSTORE put at offset 0.
+    //   gas: warm access 100 + PUSH2 3 + PUSH0 2 + MSTORE 3 and the expansion to one word 3 + three
+    //   PUSH1 of 3 + APPROVE 0 (the range lies in the memory that exists) = 120.
+    //   Result: the frame succeeds with 120 gas, the payer is the sender, whose nonce is 1, and the
+    //   output is 0xbe 0xef.
+    let code: [u8; 12] = [0x61, 0xbe, 0xef, 0x5f, 0x52, 0x60, 0x03, 0x60, 0x02, 0x60, 0x1e, 0xaa]
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x1111, 1_000_000_000))
+    core::assert(world.set_code(address: 0x1111, code) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    var trace = Trace::new(steps: false, calls: true)
+    let receipt = run_frame_tx_traced(mut evm, make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 0),
+                                      base_fee: 0, mut trace)
+    core::assert(receipt.invalid == VALID && receipt.status == OK && receipt.payer == Option::Some(0x1111))
+    core::assert(receipt.frame_receipts.len() == 1 && receipt.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(receipt.frame_receipts[0].execution_gas == 120 && receipt.frame_receipts[0].state_gas == 0)
+    core::assert(evm.world().nonce(0x1111) == 1)
+    let left = leave_event(trace, depth: 0, nth: 0)
+    core::assert(trace.call(left).status == OK)
+    let output = trace.call_data(left)
+    core::assert(output.len() == 2 && output[0] == 0xbe && output[1] == 0xef)
+
+    // Sender code PUSH1 3, PUSH1 64, PUSH0, APPROVE: no MSTORE, so APPROVE expands memory to two
+    // words, 6 gas, and its output is 64 zero bytes. Gas: 100 + 3 + 3 + 2 + 6 = 114.
+    let wide: [u8; 6] = [0x60, 0x03, 0x60, 0x40, 0x5f, 0xaa]
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x1111, 1_000_000_000))
+    core::assert(world.set_code(address: 0x1111, code: wide) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    var trace = Trace::new(steps: false, calls: true)
+    let receipt = run_frame_tx_traced(mut evm, make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 0),
+                                      base_fee: 0, mut trace)
+    core::assert(receipt.invalid == VALID && receipt.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(receipt.frame_receipts[0].execution_gas == 114)
+    let output = trace.call_data(leave_event(trace, depth: 0, nth: 0))
+    core::assert(output.len() == 64)
+    for i in 0..64 { core::assert(output[i] == 0) }
+}
+
+// A frame transaction's fee budget is `max_gas * base_fee + blob_gas * blob_base_fee`, and the escrow adds
+// the largest tip the rest allows. The Lean reference computes these in unbounded integers, so a budget
+// that exceeds 2^256 exceeds every maximum fee, which is below 2^256, and the transaction is refused.
+// fevm computes in 256 bits and must refuse the same inputs, and must not refuse any whose budget fits.
+fn tx_with_fees(max_fee: u256, max_priority: u256, blobs: usize) -> FrameTx {
+    var tx = make_tx(sender: 0x1111, nonce: 0, frames: MemVec::new(), max_fee, max_priority)
+    for i in 0..blobs { core::assert(tx.blob_versioned_hashes.try_push(((1 as u256) << 248) | i as u256).is_ok()) }
+    tx
+}
+
+#[test]
+fn frame_fees_refuse_what_unbounded_arithmetic_refuses_and_accept_what_fits() {
+    let max = MAX_U256
+    // A control, checked by hand: max_gas 1000, base fee 10, no blobs, max fee 20000, priority 3.
+    //   required = 1000 * 10 = 10000, headroom = 10000, tip = min(3 * 1000, 10000) = 3000,
+    //   max_cost = 13000, gas price = 10 + 3000 / 1000 = 13.
+    let control = frame_fees(tx_with_fees(max_fee: 20_000, max_priority: 3, blobs: 0), max_gas: 1000, base_fee: 10,
+                             blob_base_fee: 0).unwrap()
+    core::assert(control.max_cost == 13_000 && control.gas_price == 13)
+
+    // max_gas * base_fee = 2^64 * 2^192 = 2^256: above every maximum fee.
+    core::assert(frame_fees(tx_with_fees(max_fee: max, max_priority: 0, blobs: 0), max_gas: (1 as u128) << 64,
+                            base_fee: (1 as u256) << 192, blob_base_fee: 0).is_none())
+    // One less in the factor: 2^64 * (2^192 - 1) = 2^256 - 2^64 fits. headroom = (2^256 - 1) - required =
+    // 2^64 - 1, the tip is 0, so max_cost = 2^256 - 2^64 and the gas price is the base fee.
+    let near = frame_fees(tx_with_fees(max_fee: max, max_priority: 0, blobs: 0), max_gas: (1 as u128) << 64,
+                          base_fee: ((1 as u256) << 192) - 1, blob_base_fee: 0).unwrap()
+    core::assert(near.max_cost == (MAX_U256 - (((1 as u256) << 64) - 1)) && near.gas_price == ((1 as u256) << 192) - 1)
+
+    // The blob term alone: 6 blobs = 786432 = 3 * 2^18 gas, times a blob base fee of 2^240, is 3 * 2^258.
+    core::assert(frame_fees(tx_with_fees(max_fee: max, max_priority: 0, blobs: 6), max_gas: 1000, base_fee: 0,
+                            blob_base_fee: (1 as u256) << 240).is_none())
+
+    // The sum of the two terms: 2^255 from the gas (2^100 * 2^155) and 2^255 from one blob (2^17 * 2^238)
+    // make 2^256, which is above every maximum fee. With the blob base fee 2^238 - 1 the sum is
+    // 2^256 - 2^17, which fits: headroom 2^17 - 1, tip 0, max_cost = 2^256 - 2^17, gas price 2^155.
+    let gas_term = (1 as u128) << 100
+    let base = (1 as u256) << 155
+    core::assert(frame_fees(tx_with_fees(max_fee: max, max_priority: 0, blobs: 1), max_gas: gas_term, base_fee: base,
+                            blob_base_fee: (1 as u256) << 238).is_none())
+    let sum = frame_fees(tx_with_fees(max_fee: max, max_priority: 0, blobs: 1), max_gas: gas_term, base_fee: base,
+                         blob_base_fee: ((1 as u256) << 238) - 1).unwrap()
+    core::assert(sum.max_cost == MAX_U256 - (((1 as u256) << 17) - 1) && sum.gas_price == base)
+
+    // The tip: max_priority * max_gas = 2^200 * 2^100 is above 2^256, so the unbounded minimum is the
+    // headroom. With base fee 0 and max fee 2^256 - 1 the headroom is all of it: max_cost = 2^256 - 1 and
+    // the gas price is (2^256 - 1) / 2^100 = 2^156 - 1.
+    let tip = frame_fees(tx_with_fees(max_fee: max, max_priority: (1 as u256) << 200, blobs: 0), max_gas: gas_term,
+                         base_fee: 0, blob_base_fee: 0).unwrap()
+    core::assert(tip.max_cost == MAX_U256 && tip.gas_price == ((1 as u256) << 156) - 1)
+}
+
+// The same refusal through inclusion: a block whose base fee makes the budget exceed 2^256 holds no frame
+// transaction, whatever its maximum fee, and the refusal is the one for a fee cap below the base fee.
+#[test]
+fn frame_tx_whose_fee_budget_overflows_is_refused_for_its_fee_cap() {
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x1111, 1_000_000_000))
+    core::assert(world.set_code(address: 0x1111, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    // The gas of the transaction is at least 12475, so with a base fee of 2^250 the budget is above 2^256
+    // (12475 * 2^250 > 2^263).
+    let receipt = run_frame_tx(mut evm, make_tx(sender: 0x1111, nonce: 0, frames, max_fee: MAX_U256, max_priority: 0),
+                               base_fee: (1 as u256) << 250)
+    core::assert(receipt.invalid == INVALID_FEE_CAP && receipt.payer.is_none() && receipt.frame_receipts.len() == 0)
+    core::assert(evm.world().nonce(0x1111) == 0 && evm.world().balance(0x1111) == 1_000_000_000)
+}
+
+// The expiry verifier contract of EIP-8141, `Expiry Verifier Frame`: runtime code
+// 0x60083614600a575f5ffd5b5f3560c01c4211601657005b5f5ffd, deployed at EXPIRY_VERIFIER. A VERIFY frame that
+// targets it has the 8-byte expiry as data, runs the contract and succeeds unless the block's timestamp is
+// above the expiry. The static rules of the frame are tested elsewhere; this runs the contract.
+const EXPIRY_VERIFIER_CODE: [u8; 26] = [
+    0x60, 0x08, 0x36, 0x14, 0x60, 0x0a, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x5f, 0x35, 0x60, 0xc0, 0x1c, 0x42,
+    0x11, 0x60, 0x16, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd,
+]
+
+fn expiry_frame_tx(expiry: u64) -> FrameTx {
+    var data = MemBuffer::empty()
+    for shift in [56 as u64, 48, 40, 32, 24, 16, 8, 0] { push_byte(mut data, ((expiry >> shift) & 0xff).downcast_truncate()) }
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(EXPIRY_VERIFIER), execution_limit: 5_000, state_limit: 0,
+        value: 0, data,
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 0)
+}
+
+fn expiry_world(deployed: bool) -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x1111, 1_000_000_000))
+    core::assert(world.set_code(address: 0x1111, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    if deployed { core::assert(world.set_code(address: EXPIRY_VERIFIER, code: EXPIRY_VERIFIER_CODE) == OK) }
+    world
+}
+
+fn run_at_timestamp(_ evm: mut Evm, _ tx: own FrameTx, timestamp: u256) -> ingot::Receipt {
+    var block = default_block_env()
+    block.chainid = 1
+    block.gaslimit = 30_000_000
+    block.coinbase = TEST_COINBASE
+    block.timestamp = timestamp
+    var tracer = ()
+    evm.transact(TxRequest::frame(tx), block, mut tracer)
+}
+
+#[test]
+fn expiry_verifier_frame_runs_the_deployed_contract_and_refuses_an_expired_transaction() {
+    // Gas of frame 0 when it succeeds. The target is cold: 3000 (EIP-8038). The code takes the branch of an
+    // 8-byte calldata and the branch of a timestamp that is not above the expiry:
+    //   PUSH1 3 + CALLDATASIZE 2 + EQ 3 + PUSH1 3 + JUMPI 10 + JUMPDEST 1 + PUSH0 2 + CALLDATALOAD 3
+    //   + PUSH1 3 + SHR 3 + TIMESTAMP 2 + GT 3 + PUSH1 3 + JUMPI 10 + STOP 0 = 51.
+    // So 3051. Frame 1 is the sender's VERIFY approval: warm access 100 + PUSH1 3 + PUSH0 2 + PUSH0 2 + 0 = 107.
+    // The contract reverts when `block.timestamp > expiry`: the timestamp 1000 passes an expiry of 1000, the
+    // boundary, and one of 2000, and fails an expiry of 999.
+    for expiry in [1000 as u64, 2000] {
+        var evm = Evm::new(expiry_world(deployed: true), Config::hegota_devnet_0())
+        let receipt = run_at_timestamp(mut evm, expiry_frame_tx(expiry), timestamp: 1000)
+        core::assert(receipt.invalid == VALID && receipt.payer == Option::Some(0x1111))
+        core::assert(receipt.frame_receipts.len() == 2)
+        core::assert(receipt.frame_receipts[0].status == FRAME_STATUS_SUCCESS
+            && receipt.frame_receipts[0].execution_gas == 3_051 && receipt.frame_receipts[0].state_gas == 0)
+        core::assert(receipt.frame_receipts[1].status == FRAME_STATUS_SUCCESS && receipt.frame_receipts[1].execution_gas == 107)
+        core::assert(evm.world().nonce(0x1111) == 1)
+    }
+
+    // Expired: the contract reverts, so the VERIFY frame fails and the transaction is invalid, with no state change.
+    var evm = Evm::new(expiry_world(deployed: true), Config::hegota_devnet_0())
+    let expired = run_at_timestamp(mut evm, expiry_frame_tx(expiry: 999), timestamp: 1000)
+    core::assert(expired.invalid == INVALID_VERIFY_FRAME && expired.payer.is_none() && expired.frame_receipts.len() == 0)
+    core::assert(evm.world().nonce(0x1111) == 0)
+
+    // Not deployed: the target has no code, so the frame runs the default code of EIP-8141, which refuses
+    // a frame without an approval scope (its flags are 0), and the transaction is invalid however late the expiry.
+    var evm = Evm::new(expiry_world(deployed: false), Config::hegota_devnet_0())
+    let absent = run_at_timestamp(mut evm, expiry_frame_tx(expiry: 2000), timestamp: 1000)
+    core::assert(absent.invalid == INVALID_VERIFY_FRAME && evm.world().nonce(0x1111) == 0)
+}
+
+// TXPARAM, FRAMEPARAM, FRAMEDATALOAD, FRAMEDATACOPY and HASCLAIM read the transaction, not the call depth: a
+// contract that a SENDER frame's code calls sees the same transaction, with the index of the executing frame.
+#[test]
+fn frame_introspection_opcodes_work_in_a_nested_call() {
+    // The transaction: frame 0 a PROOF frame (secp256k1, key PRIV1_ADDRESS, message 0 for the signature
+    // hash), frame 1 the default VERIFY approval of the sender, frame 2 a SENDER frame to 0x9999 whose
+    // data is the 40 bytes 0x10 .. 0x37. Frame 2's code CALLs 0x9090, which runs the code below and returns
+    // eight words (memory 0 to 0x100):
+    //   word 0  TXPARAM(0x09), the frame count                      3
+    //   word 1  TXPARAM(0x0a), the index of the executing frame      2 (the frame that made the call)
+    //   word 2  FRAMEPARAM(frame 0, 0x02), its mode                  3 (PROOF)
+    //   word 3  FRAMEDATALOAD(frame 2, offset 0)                     bytes 0x10 .. 0x2f
+    //   word 4  FRAMEDATACOPY(frame 2, offset 36, length 4) to 0x80   bytes 0x34 0x35 0x36 0x37, then zeros
+    //   word 5  HASCLAIM(0x81a1, PRIV1_ADDRESS, TXPARAM(0x08))          1
+    //   word 6  HASCLAIM(0x81a1, PRIV1_ADDRESS + 1, TXPARAM(0x08))      0
+    //   word 7  FRAMEPARAM(frame 1, 0x05), its status                1 (it completed with success)
+    let nested_code = Asm::new()
+        .push(width: 1, value: TXPARAM_FRAME_COUNT as u256)
+        .op(OP_TXPARAM)
+        .op(OP_PUSH0)
+        .op(OP_MSTORE)
+        .push(width: 1, value: TXPARAM_CURRENT_FRAME_INDEX as u256)
+        .op(OP_TXPARAM)
+        .push(width: 1, value: 0x20)
+        .op(OP_MSTORE)
+        .push(width: 1, value: FRAMEPARAM_MODE as u256)
+        .op(OP_PUSH0)
+        .op(OP_FRAMEPARAM)
+        .push(width: 1, value: 0x40)
+        .op(OP_MSTORE)
+        .push(width: 1, value: 0x02)
+        .op(OP_PUSH0)
+        .op(OP_FRAMEDATALOAD)
+        .push(width: 1, value: 0x60)
+        .op(OP_MSTORE)
+        .push(width: 1, value: 0x02)
+        .push(width: 1, value: 0x04)
+        .push(width: 1, value: 0x24)
+        .push(width: 1, value: 0x80)
+        .op(OP_FRAMEDATACOPY)
+        .push(width: 1, value: TXPARAM_SIG_HASH as u256)
+        .op(OP_TXPARAM)
+        .push(width: 20, value: PRIV1_ADDRESS)
+        .push(width: 2, value: 0x81a1)
+        .op(OP_HASCLAIM)
+        .push(width: 1, value: 0xa0)
+        .op(OP_MSTORE)
+        .push(width: 1, value: TXPARAM_SIG_HASH as u256)
+        .op(OP_TXPARAM)
+        .push(width: 20, value: PRIV1_ADDRESS + 1)
+        .push(width: 2, value: 0x81a1)
+        .op(OP_HASCLAIM)
+        .push(width: 1, value: 0xc0)
+        .op(OP_MSTORE)
+        .push(width: 1, value: FRAMEPARAM_STATUS as u256)
+        .push(width: 1, value: 0x01)
+        .op(OP_FRAMEPARAM)
+        .push(width: 1, value: 0xe0)
+        .op(OP_MSTORE)
+        .push(width: 2, value: 0x0100)
+        .op(OP_PUSH0)
+        .op(OP_RETURN)
+        .bytes()
+    // The caller: CALL(gas, 0x9090, 0, 0, 0, 0, 0), then STOP.
+    let caller: [u8; 11] = [0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x90, 0x90, 0x5a, 0xf1, 0x00]
+
+    var world = WorldState::empty()
+    core::assert(world.set_balance(PRIV1_ADDRESS, 1_000_000_000))
+    core::assert(world.set_code(address: 0x9090, code: nested_code.span()) == OK)
+    core::assert(world.set_code(address: 0x9999, code: caller) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+
+    var data = MemBuffer::empty()
+    for i in 0..40 { push_byte(mut data, (0x10 + i).downcast_truncate()) }
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER), execution_limit: 3_100, state_limit: 0,
+        value: 0, data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 100, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x9999), execution_limit: 100_000, state_limit: 0, value: 0,
+        data,
+    )).is_ok())
+    var tx = make_tx(sender: PRIV1_ADDRESS, nonce: 0, frames, max_fee: 10_000_000, max_priority: 0)
+    let sig_hash = tx.sig_hash<HegotaDevnet0>().unwrap()
+    let f0 = mut tx.frames[0]
+    f0.data = proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: sign_secp256k1_priv1(sig_hash))
+
+    var trace = Trace::new(steps: false, calls: true)
+    let receipt = run_frame_tx_traced(mut evm, tx, base_fee: 1, mut trace)
+    core::assert(receipt.invalid == VALID && receipt.payer == Option::Some(PRIV1_ADDRESS))
+    core::assert(receipt.frame_receipts.len() == 3)
+    for i in 0..3 { core::assert(receipt.frame_receipts[i].status == FRAME_STATUS_SUCCESS) }
+
+    // The output of the nested call, at depth 1: the first event that leaves it.
+    let output = trace.call_data(leave_event(trace, depth: 1, nth: 0))
+    core::assert(output.len() == 256)
+    core::assert(trace.call(leave_event(trace, depth: 1, nth: 0)).status == OK)
+    core::assert(output.read_word(0) == 3)
+    core::assert(output.read_word(32) == 2)
+    core::assert(output.read_word(64) == 3)
+    var expected_load: u256 = 0
+    for i in 0..32 { expected_load = (expected_load << 8) | (0x10 + i) as u256 }
+    core::assert(output.read_word(96) == expected_load)
+    core::assert(output.read_word(128) == (0x34353637 as u256) << 224)
+    core::assert(output.read_word(160) == 1)
+    core::assert(output.read_word(192) == 0)
+    core::assert(output.read_word(224) == 1)
+}
+
+// EIP-8141, `Transaction Hash`: witness_hash = keccak256 of the concatenated keccak256 digests of the
+// proofs of the proof frames, in frame order, one digest for each frame, duplicates included, an empty
+// proof contributing keccak256(b""); the transaction hash is keccak256(0x06 || RLP([sig_hash, witness_hash])),
+// whose two items are 32-byte strings, so its bytes are 0x06 0xf8 0x42 0xa0 <sig_hash> 0xa0 <witness_hash>.
+// The signature hash covers the claim and the length of each proof but not its bytes.
+fn proof_frame(_ proof: MemBuffer) -> TxFrame {
+    make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER), execution_limit: 50_000,
+        state_limit: 0, value: 0, data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof),
+    )
+}
+
+fn proofs_tx(_ one: MemBuffer, _ two: MemBuffer, _ three: MemBuffer) -> FrameTx {
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(proof_frame(one)).is_ok())
+    core::assert(frames.try_push(proof_frame(two)).is_ok())
+    core::assert(frames.try_push(proof_frame(three)).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    make_tx(sender: PRIV1_ADDRESS, nonce: 0, frames, max_fee: 0, max_priority: 0)
+}
+
+fn digest_of(_ bytes: MemBuffer) -> u256 { keccak256_word(bytes.span()) }
+
+fn witness_of(_ first: u256, _ second: u256, _ third: u256) -> u256 {
+    var joined = MemBuffer::empty()
+    push_word_be(mut joined, first)
+    push_word_be(mut joined, second)
+    push_word_be(mut joined, third)
+    keccak256_word(joined.span())
+}
+
+fn transaction_hash_of(_ sig_hash: u256, _ witness: u256) -> u256 {
+    var preimage = MemBuffer::empty()
+    for b in [0x06 as u8, 0xf8, 0x42, 0xa0] { push_byte(mut preimage, b) }
+    push_word_be(mut preimage, sig_hash)
+    push_byte(mut preimage, 0xa0)
+    push_word_be(mut preimage, witness)
+    keccak256_word(preimage.span())
+}
+
+#[test]
+fn witness_and_transaction_hashes_of_several_proof_frames() {
+    let empty_digest: u256 = EMPTY_CODE_HASH
+    let first = buf_from([0x11 as u8, 0x22, 0x33, 0x44])
+    let second = buf_from([0xaa as u8, 0xbb, 0xcc, 0xdd, 0xee])
+    let tx = proofs_tx(first, MemBuffer::empty(), second)
+    // keccak256(first), keccak256(b"") and keccak256(second), joined in frame order.
+    let h_first = digest_of(first)
+    let h_second = digest_of(second)
+    let witness = witness_of(h_first, empty_digest, h_second)
+    core::assert(tx.witness_hash() == witness)
+    let sig = tx.sig_hash<HegotaDevnet0>().unwrap()
+    core::assert(tx.tx_hash<HegotaDevnet0>().unwrap() == transaction_hash_of(sig, witness))
+
+    // Duplicates count each time: the same proof twice, and an empty one, are three digests.
+    let dup = proofs_tx(first, first, MemBuffer::empty())
+    core::assert(dup.witness_hash() == witness_of(h_first, h_first, empty_digest))
+    core::assert(dup.witness_hash() != witness_of(h_first, empty_digest, empty_digest))
+    // The order matters: the same proofs the other way round are another witness.
+    let swapped = proofs_tx(second, MemBuffer::empty(), first)
+    core::assert(swapped.witness_hash() == witness_of(h_second, empty_digest, h_first))
+    core::assert(swapped.witness_hash() != witness)
+
+    // The signature hash commits to lengths, not bytes: another proof of the same length keeps it and
+    // changes the transaction hash; another length changes both.
+    let other = buf_from([0x99 as u8, 0x98, 0x97, 0x96, 0x95])
+    let reproved = proofs_tx(first, MemBuffer::empty(), other)
+    core::assert(reproved.sig_hash<HegotaDevnet0>().unwrap() == sig)
+    core::assert(reproved.tx_hash<HegotaDevnet0>().unwrap() == transaction_hash_of(sig, witness_of(h_first, empty_digest, digest_of(other))))
+    core::assert(reproved.tx_hash<HegotaDevnet0>().unwrap() != tx.tx_hash<HegotaDevnet0>().unwrap())
+    let longer = buf_from([0x11 as u8, 0x22, 0x33, 0x44, 0x55, 0x66])
+    let resized = proofs_tx(first, MemBuffer::empty(), longer)
+    core::assert(resized.sig_hash<HegotaDevnet0>().unwrap() != sig)
+}
+
+// An account whose code is an EIP-7702 delegation to a protocol verifier runs empty code when it is called
+// (EIP-8141, `Protocol verifiers`: "code resolution yields empty code, as for a delegation to a precompile"),
+// so a frame that targets it, or a call to it from a frame, succeeds and does nothing, and pays the access of
+// the account and of the delegate. A PROOF frame whose verifier is such an account does not prove its claim.
+#[test]
+fn frame_tx_with_an_account_delegated_to_a_protocol_verifier() {
+    // Frame 0: the sender's VERIFY approval, 107 as before. Frame 1: a SENDER frame to 0xa1, which holds
+    // the indicator of 0x81a1: both accounts are cold, 3000 each, and the code resolves to nothing, so the
+    // frame succeeds with 6000. Frame 2: a SENDER frame to 0x9999, whose code CALLs 0xa2, also delegated
+    // to 0x81a1, and returns the result word. 0x9999 is cold, 3000; in the call 0xa2 is cold, 3000, and
+    // 0x81a1 is warm since frame 1, 100, so the call costs 3100 and runs nothing, the caller getting 1 and the
+    // forwarded gas back:
+    //   PUSH0 x5 10 + PUSH1 3 + PUSH2 3 + CALL 3100 + PUSH0 2 + MSTORE 3 + expansion 3 + PUSH1 3 + PUSH0 2
+    //   + RETURN 0 = 3129, so the frame costs 3000 + 3129 = 6129.
+    let caller: [u8; 17] = [
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xa2, 0x61, 0x27, 0x10, 0xf1, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+    ]
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x1111, 1_000_000_000))
+    core::assert(world.set_code(address: 0x1111, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    core::assert(world.set_code(address: 0xa1, code: designator(SECP256K1_VERIFIER)) == OK)
+    core::assert(world.set_code(address: 0xa2, code: designator(SECP256K1_VERIFIER)) == OK)
+    core::assert(world.set_code(address: 0x9999, code: caller) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0xa1), execution_limit: 20_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x9999), execution_limit: 30_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    var trace = Trace::new(steps: false, calls: true)
+    let receipt = run_frame_tx_traced(mut evm, make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 0),
+                                      base_fee: 0, mut trace)
+    core::assert(receipt.invalid == VALID && receipt.payer == Option::Some(0x1111))
+    core::assert(receipt.frame_receipts.len() == 3)
+    for i in 0..3 { core::assert(receipt.frame_receipts[i].status == FRAME_STATUS_SUCCESS) }
+    core::assert(receipt.frame_receipts[0].execution_gas == 107)
+    core::assert(receipt.frame_receipts[1].execution_gas == 6_000)
+    core::assert(receipt.frame_receipts[2].execution_gas == 6_129)
+    // The call of 0xa2 returned 1: the output of the frame that made it.
+    let output = trace.call_data(leave_event(trace, depth: 0, nth: 1))
+    core::assert(output.len() == 32 && output.read_word(0) == 1)
+
+    // A PROOF frame whose verifier is the delegating account: the claim is not proved, so the
+    // transaction is invalid ("a verifier whose code is an EIP-7702 delegation indicator results in an
+    // exceptional halt").
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x1111, 1_000_000_000))
+    core::assert(world.set_code(address: 0x1111, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    core::assert(world.set_code(address: 0xa1, code: designator(SECP256K1_VERIFIER)) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(0xa1), execution_limit: 10_000, state_limit: 0, value: 0,
+        data: proof_frame_data(key: 1, message: 7, proof: MemBuffer::empty()),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    let refused = run_frame_tx(mut evm, make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 0),
+                               base_fee: 0)
+    core::assert(refused.invalid == INVALID_CLAIM && refused.payer.is_none() && evm.world().nonce(0x1111) == 0)
+}
+
+// EIP-7851 in a frame transaction. Each frame of a frame transaction is a top-level frame, so the end of a frame that
+// succeeds writes the indicator that SETSELFDELEGATE recorded in it, and the next frame sees it
+// (`Transactions/FrameProcess.lean:295`, `writePendingCode`). The sender 0x1111 holds the indicator of 0xd1, whose code is
+//   0: CALLDATASIZE, PUSH1 9, JUMPI           with calldata, go to 9
+//   4: PUSH1 3, PUSH0, PUSH0, APPROVE         the verification frame has none: approve execution and payment
+//   9: JUMPDEST, PUSH0, CALLDATALOAD, PUSH1 248, SHR, PUSH1 2, EQ, PUSH1 31, JUMPI    first byte of the calldata is 2: go to 31
+//  21: PUSH1 0xe1, SETSELFDELEGATE, POP        otherwise delegate to 0xe1,
+//  25: ADDRESS, EXTCODEHASH, PUSH1 1, SSTORE   store the code hash of the account that the frame sees, in slot 1, and stop
+//  31: JUMPDEST, PUSH1 0xe1, SETSELFDELEGATE, POP, PUSH0, PUSH0, REVERT      delegate to 0xe1 and revert
+const SETTING_DELEGATE: [u8; 39] = [
+    0x36, 0x60, 0x09, 0x57, 0x60, 0x03, 0x5f, 0x5f, 0xaa, 0x5b, 0x5f, 0x35, 0x60, 0xf8, 0x1c, 0x60, 0x02, 0x14, 0x60, 0x1f, 0x57,
+    0x60, 0xe1, 0xa7, 0x50, 0x30, 0x3f, 0x60, 0x01, 0x55, 0x00, 0x5b, 0x60, 0xe1, 0xa7, 0x50, 0x5f, 0x5f, 0xfd,
+]
+
+fn setting_frames(_ data: u8) -> MemVec<TxFrame> {
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::None, execution_limit: 200_000, state_limit: 500_000, value: 0,
+        data: buf_from([data]),
+    )).is_ok())
+    // The observer 0x4444 stores EXTCODEHASH(0x1111) in slot 0: PUSH2 0x1111, EXTCODEHASH, PUSH0, SSTORE, STOP.
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0x4444), execution_limit: 100_000, state_limit: 200_000, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    frames
+}
+
+fn setting_world() -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0x1111, code: designator(0xd1)) == OK)
+    core::assert(world.set_code(address: 0xd1, code: SETTING_DELEGATE) == OK)
+    core::assert(world.set_code(address: 0x4444, code: [0x61 as u8, 0x11, 0x11, 0x3f, 0x5f, 0x55, 0x00]) == OK)
+    world
+}
+
+#[test]
+fn frame_tx_sets_a_delegation_in_one_frame_and_the_next_frame_observes_it() {
+    let old_hash = keccak256_word(designator(0xd1))
+    let new_hash = keccak256_word(designator(0xe1 | ECDSA_DISABLED_BIT))
+    // Frame 1 (SENDER, calldata 1) records `0xef0101 || 0xe1` and stores the code hash it sees: the old one, since the write
+    // comes when the frame ends. Frame 2 sees the new indicator.
+    var evm = Evm::new(setting_world(), Config::hegota_devnet_0())
+    let ok = run_frame_tx(mut evm, make_tx(sender: 0x1111, nonce: 0, frames: setting_frames(1), max_fee: 0, max_priority: 0), base_fee: 0)
+    core::assert(ok.invalid == VALID && ok.payer == Option::Some(0x1111))
+    core::assert(ok.frame_receipts[0].status == FRAME_STATUS_SUCCESS && ok.frame_receipts[1].status == FRAME_STATUS_SUCCESS
+        && ok.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(evm.world().storage_load(address: 0x1111, slot: 1) == old_hash)
+    core::assert(evm.world().storage_load(address: 0x4444, slot: 0) == new_hash)
+    core::assert(evm.world().code_size(0x1111) == 23 && evm.world().code(0x1111)[2] == 1 && evm.world().code(0x1111)[22] == 0xe1)
+    // With calldata 2 frame 1 records the indicator and reverts: the frame fails, nothing is written, and frame 2 sees the old one.
+    var evm2 = Evm::new(setting_world(), Config::hegota_devnet_0())
+    let reverted = run_frame_tx(mut evm2, make_tx(sender: 0x1111, nonce: 0, frames: setting_frames(2), max_fee: 0, max_priority: 0), base_fee: 0)
+    core::assert(reverted.invalid == VALID)
+    core::assert(reverted.frame_receipts[1].status == FRAME_STATUS_FAILURE && reverted.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(evm2.world().storage_load(address: 0x4444, slot: 0) == old_hash)
+    core::assert(evm2.world().code(0x1111)[2] == 0)
+}

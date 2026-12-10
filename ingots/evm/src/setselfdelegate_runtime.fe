@@ -1,0 +1,319 @@
+// EIP-7851 at 2531ce09: SETSELFDELEGATE (0xa7) as `HegotaDevnet0` has it, from the Lean reference
+// (`Evm/Instructions/SetSelfDelegate.lean`, `Evm/Delegation.lean`, `State/Tracker.lean`).
+//
+// The instruction pops a delegate, charges 9500 gas, and requires that the raw code of the current
+// account is a delegation indicator, `0xef0100 || address` or `0xef0101 || address`. For the zero address
+// it pushes 0 and changes nothing. Otherwise it records `0xef0101 || delegate` as the pending code of
+// the account and pushes 1; the end of a top-level frame that succeeds writes it. Every observer
+// sees the old code until then. A root program at the account `A` is started directly, as the
+// transaction processor starts the code of its target, and what the account holds is read after
+// the top-level frame ends. Each test gives its derivation before its assertions.
+use ingot::testing::helpers::same_delegation
+use ingot::testing::asm::{
+    Asm, OP_SETSELFDELEGATE, OP_STOP,
+}
+use ingot::testing::helpers::{disabled}
+use core::MemSpan
+use keccak::keccak256_word
+use ingot::fork::{BogotaEip8298, BogotaProvisional, HegotaDevnet0, Osaka, Rules}
+use ingot::address::create_address
+use ingot::state::{ECDSA_DISABLED_BIT, WorldState, designator}
+use ingot::status::{
+    ERR_INVALID_OPCODE, ERR_OUT_OF_GAS, ERR_REVERT, ERR_SELF_DELEGATE_WITHOUT_DELEGATION, ERR_STACK_UNDERFLOW,
+    ERR_STATIC_WRITE, OK,
+}
+use ingot::transaction::Transaction
+use ingot::types::{CallEnv, Config, Program, default_block_env, default_call_env, empty_bytes}
+use ingot::vm::{Buffers, Vm}
+
+// The account whose code runs, and the delegates that its indicators name.
+const A: u256 = 0xaa
+const D: u256 = 0xdd
+
+// `0xef0101 || delegate`, the indicator that SETSELFDELEGATE records.
+fn hash_of(_ code: [u8; 23]) -> u256 { keccak256_word(code) }
+
+// The code `C` holds is exactly `expected`.
+fn holds(_ tx: Transaction, _ account: u256, _ expected: [u8; 23]) -> bool {
+    let code = tx.code(account)
+    same_delegation(code, expected)
+}
+
+fn world_with(_ account: u256, _ code: [u8; 23]) -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: account, code) == OK)
+    world
+}
+
+fn call_at(_ account: u256, _ gas: u64, _ is_static: bool) -> CallEnv {
+    var call = default_call_env()
+    call.address = account
+    call.gas_limit = gas
+    call.is_static = is_static
+    call
+}
+
+// Runs `program` as the root frame at `account` and returns the frame and the transaction, which
+// holds the world after the frame ended.
+fn run_in<const N: usize>(_ world: own WorldState, _ program: [u8; N], _ account: u256, _ gas: u64, _ is_static: bool,
+                          _ config: Config) -> (Vm, Transaction) {
+    var tx = Transaction::new(world, sender: 0x1000, destination: account, coinbase: 0, config: config,
+                              buffers: Buffers::new())
+    var vm = Vm::new()
+    var tracer = ()
+    vm.run(Program::copy_from(program, len: N), empty_bytes(), call_at(account, gas, is_static),
+           default_block_env(), mut tx, mut tracer)
+    (vm, tx)
+}
+
+fn run_hegota<const N: usize>(_ world: own WorldState, _ program: [u8; N], _ gas: u64) -> (Vm, Transaction) {
+    run_in(world, program, A, gas, false, Config::hegota_devnet_0())
+}
+
+#[test]
+fn the_opcode_belongs_to_the_pins_that_include_eip_7851() {
+    // The constants of the pins: HegotaDevnet0 and what builds on it have SETSELFDELEGATE, the pin
+    // with EIP-8298 has SETCODEFROM instead, and no pin has both.
+    core::assert(HegotaDevnet0::SETSELFDELEGATE && !HegotaDevnet0::SETCODEFROM)
+    core::assert(BogotaProvisional::SETSELFDELEGATE && !BogotaProvisional::SETCODEFROM)
+    core::assert(!BogotaEip8298::SETSELFDELEGATE && BogotaEip8298::SETCODEFROM)
+    core::assert(!Osaka::SETSELFDELEGATE && !Osaka::SETCODEFROM)
+    core::assert(HegotaDevnet0::SETSELFDELEGATE_GAS == 9500 && BogotaProvisional::SETSELFDELEGATE_GAS == 9500)
+    // The compile-time check holds for each pin, so these constants evaluate.
+    core::assert(HegotaDevnet0::NO_OPCODE_CONFLICT == 1 && BogotaEip8298::NO_OPCODE_CONFLICT == 1)
+    core::assert(BogotaProvisional::NO_OPCODE_CONFLICT == 1 && Osaka::NO_OPCODE_CONFLICT == 1)
+    // Before the pins the opcode is undefined.
+    for config in [Config::osaka(), Config::amsterdam()] {
+        var world = WorldState::empty()
+        let (vm, tx) = run_in(world, [0x5f as u8, 0xa7], A, 100_000, false, config)
+        core::assert(vm.status == ERR_INVALID_OPCODE)
+    }
+}
+
+#[test]
+fn it_halts_in_a_static_frame_before_the_pop_and_the_charge() {
+    // Derivation: `setselfdelegateStep` throws `writeInStaticContext` first. The stack is empty and
+    // the gas is 5, so a pop or a charge that came first would give another halt.
+    let (vm, tx) = run_in(world_with(A, designator(D)), [0xa7 as u8], A, 5, true, Config::hegota_devnet_0())
+    core::assert(vm.status == ERR_STATIC_WRITE && vm.gas_remaining == 0)
+    core::assert(holds(tx, A, designator(D)))
+}
+
+#[test]
+fn it_halts_on_an_empty_stack_and_without_gas() {
+    // The pop comes after the static check and before the charge: an empty stack with gas to spare
+    // underflows. With a word and 9502 gas left after PUSH1 (3 + 9500 = 9503), the charge fails.
+    let (vm, _tx) = run_hegota(world_with(A, designator(D)), [0xa7 as u8], 100_000)
+    core::assert(vm.status == ERR_STACK_UNDERFLOW && vm.gas_remaining == 0)
+    let (short, _tx2) = run_hegota(world_with(A, designator(D)), [0x60 as u8, 0xbb, 0xa7], 9_502)
+    core::assert(short.status == ERR_OUT_OF_GAS && short.gas_remaining == 0)
+    // The exact gas is enough: 3 for PUSH1 and 9500.
+    let (exact, _tx3) = run_hegota(world_with(A, designator(D)), [0x60 as u8, 0xbb, 0xa7], 9_503)
+    core::assert(exact.status == OK && exact.gas_remaining == 0 && exact.stack[0] == 1)
+}
+
+#[test]
+fn it_charges_before_it_reads_the_code() {
+    // A contract account: with 9503 gas the charge passes and the code check halts; with 9502 the
+    // charge fails first. Both halts consume all gas, so the status tells them apart.
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: A, code: [0x00 as u8]) == OK)
+    let (checked, _tx) = run_hegota(world, [0x60 as u8, 0xbb, 0xa7], 9_503)
+    core::assert(checked.status == ERR_SELF_DELEGATE_WITHOUT_DELEGATION && checked.gas_remaining == 0)
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: A, code: [0x00 as u8]) == OK)
+    let (unpaid, _tx2) = run_hegota(world, [0x60 as u8, 0xbb, 0xa7], 9_502)
+    core::assert(unpaid.status == ERR_OUT_OF_GAS)
+}
+
+#[test]
+fn it_halts_unless_the_current_account_holds_an_indicator() {
+    // Derivation: `isDelegation fork code` is false for a contract, for no code, for a prefix
+    // that is not exactly 23 bytes, and for the empty code of an account under construction.
+    let program: [u8; 3] = [0x60, 0xbb, 0xa7]
+    // A contract.
+    var contract_world = WorldState::empty()
+    core::assert(contract_world.set_code(address: A, code: [0x00 as u8]) == OK)
+    let (c, _t1) = run_hegota(contract_world, program, 100_000)
+    core::assert(c.status == ERR_SELF_DELEGATE_WITHOUT_DELEGATION && c.gas_remaining == 0)
+    // No account at all, and an account without code.
+    let (n, _t2) = run_hegota(WorldState::empty(), program, 100_000)
+    core::assert(n.status == ERR_SELF_DELEGATE_WITHOUT_DELEGATION && n.gas_remaining == 0)
+    var empty = WorldState::empty()
+    core::assert(empty.set_balance(A, 1))
+    let (e, _t3) = run_hegota(empty, program, 100_000)
+    core::assert(e.status == ERR_SELF_DELEGATE_WITHOUT_DELEGATION)
+    // 22 bytes that start like an indicator, and 24 bytes.
+    var short = WorldState::empty()
+    let short_code: [u8; 22] = [0xef, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xdd]
+    core::assert(short.set_code(address: A, code: short_code) == OK)
+    let (s, _t4) = run_hegota(short, program, 100_000)
+    core::assert(s.status == ERR_SELF_DELEGATE_WITHOUT_DELEGATION)
+    var long = WorldState::empty()
+    let long_code: [u8; 24] = [0xef, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xdd, 0]
+    core::assert(long.set_code(address: A, code: long_code) == OK)
+    let (l, _t5) = run_hegota(long, program, 100_000)
+    core::assert(l.status == ERR_SELF_DELEGATE_WITHOUT_DELEGATION)
+    // Another marker: 0xef0102.
+    var other = WorldState::empty()
+    let other_code: [u8; 23] = [0xef, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xdd]
+    core::assert(other.set_code(address: A, code: other_code) == OK)
+    let (o, _t6) = run_hegota(other, program, 100_000)
+    core::assert(o.status == ERR_SELF_DELEGATE_WITHOUT_DELEGATION)
+}
+
+#[test]
+fn it_halts_in_an_account_under_construction() {
+    // The root at A runs PUSH4 <initcode>, PUSH0, MSTORE, PUSH1 4, PUSH1 28, PUSH0, CREATE, STOP.
+    // The initcode PUSH1 0xbb, SETSELFDELEGATE, STOP runs in the account being created, whose code is
+    // empty: the instruction halts, the creation fails and CREATE pushes 0.
+    let creator: [u8; 14] = [0x63, 0x60, 0xbb, 0xa7, 0x00, 0x5f, 0x52, 0x60, 4, 0x60, 28, 0x5f, 0xf0, 0x00]
+    var world = world_with(A, designator(D))
+    let (vm, tx) = run_hegota(world, creator, 1_000_000)
+    core::assert(vm.status == OK && vm.stack[0] == 0)
+    core::assert(!tx.exists(create_address(sender: A, nonce: 0)))
+}
+
+#[test]
+fn the_zero_address_pushes_zero_and_changes_nothing() {
+    // Derivation: a code check that passes, then `delegate = NULL_ADDRESS` pushes 0 and returns.
+    // The gas is PUSH0 (2) and 9500. A word whose low 160 bits are zero is the zero address too.
+    let (vm, tx) = run_hegota(world_with(A, designator(D)), [0x5f as u8, 0xa7, 0x00], 100_000)
+    core::assert(vm.status == OK && vm.stack.len() == 1 && vm.stack[0] == 0)
+    core::assert(vm.gas_remaining == 100_000 - 2 - 9_500)
+    core::assert(holds(tx, A, designator(D)))
+    // PUSH32 (1 << 160): bit 160 is above the address.
+    let high: [u8; 35] = Asm::new()
+        .push(width: 32, value: 0x0000000000000000000000010000000000000000000000000000000000000000)
+        .op(OP_SETSELFDELEGATE)
+        .op(OP_STOP)
+        .array<35>()
+    let (masked, tx2) = run_hegota(world_with(A, disabled(D)), high, 100_000)
+    core::assert(masked.status == OK && masked.stack[0] == 0 && holds(tx2, A, disabled(D)))
+}
+
+#[test]
+fn it_records_an_indicator_and_the_end_of_the_frame_writes_it() {
+    // Derivation: PUSH1 0xbb, SETSELFDELEGATE, ADDRESS, EXTCODEHASH, ADDRESS, EXTCODESIZE, STOP.
+    // The instruction pushes 1 and costs 3 + 9500. It stores `0xef0101 || 0xbb` as pending code of A, so
+    // EXTCODEHASH(A) in the same frame is still the hash of the old indicator and EXTCODESIZE is 23.
+    // The end of the top-level frame writes the pending indicator.
+    let program: [u8; 9] = [0x60, 0xbb, 0xa7, 0x30, 0x3f, 0x30, 0x3b, 0x00, 0x00]
+    let (vm, tx) = run_hegota(world_with(A, designator(D)), program, 100_000)
+    core::assert(vm.status == OK && vm.stack.len() == 3)
+    core::assert(vm.stack[0] == 1 && vm.stack[1] == hash_of(designator(D)) && vm.stack[2] == 23)
+    core::assert(holds(tx, A, disabled(0xbb)))
+    // The plain gas: 3 + 9500, then STOP.
+    let (plain, _tx2) = run_hegota(world_with(A, designator(D)), [0x60 as u8, 0xbb, 0xa7, 0x00], 100_000)
+    core::assert(plain.status == OK && plain.gas_remaining == 100_000 - 9_503 && plain.stack[0] == 1)
+}
+
+#[test]
+fn a_later_instruction_replaces_the_pending_indicator() {
+    // PUSH1 0xb1, SETSELFDELEGATE, POP, PUSH1 0xb2, SETSELFDELEGATE, STOP: the second replaces the
+    // first, so the end of the frame writes `0xef0101 || 0xb2`. The gas is 2 * (3 + 9500) + 2.
+    let program: [u8; 8] = [0x60, 0xb1, 0xa7, 0x50, 0x60, 0xb2, 0xa7, 0x00]
+    let (vm, tx) = run_hegota(world_with(A, designator(D)), program, 100_000)
+    core::assert(vm.status == OK && vm.stack[0] == 1)
+    core::assert(vm.gas_remaining == 100_000 - 3 - 9_500 - 2 - 3 - 9_500)
+    core::assert(holds(tx, A, disabled(0xb2)))
+}
+
+#[test]
+fn an_account_with_either_marker_may_redelegate() {
+    // The step accepts `0xef0100` and `0xef0101` indicators: an enabled account becomes disabled and a
+    // disabled one changes its delegate.
+    let program: [u8; 4] = [0x60, 0xbb, 0xa7, 0x00]
+    let (a, ta) = run_hegota(world_with(A, designator(D)), program, 100_000)
+    core::assert(a.status == OK && holds(ta, A, disabled(0xbb)))
+    let (b, tb) = run_hegota(world_with(A, disabled(D)), program, 100_000)
+    core::assert(b.status == OK && b.stack[0] == 1 && holds(tb, A, disabled(0xbb)))
+    // The address is the low 160 bits of the word: PUSH32 with bit 160 set and 0xbb below.
+    let high: [u8; 35] = Asm::new()
+        .push(width: 32, value: 0x00000000000000000000000100000000000000000000000000000000000000bb)
+        .op(OP_SETSELFDELEGATE)
+        .op(OP_STOP)
+        .array<35>()
+    let (c, tc) = run_hegota(world_with(A, designator(D)), high, 100_000)
+    core::assert(c.status == OK && c.stack[0] == 1 && holds(tc, A, disabled(0xbb)))
+}
+
+#[test]
+fn the_same_indicator_writes_nothing() {
+    // Derivation: `adoptCode` writes nothing when the pending hash is the code hash of the account.
+    // The instruction pushes 1 and costs 9503 all the same.
+    let (vm, tx) = run_hegota(world_with(A, disabled(0xbb)), [0x60 as u8, 0xbb, 0xa7, 0x00], 100_000)
+    core::assert(vm.status == OK && vm.stack[0] == 1 && vm.gas_remaining == 100_000 - 9_503)
+    core::assert(holds(tx, A, disabled(0xbb)))
+}
+
+#[test]
+fn a_halt_or_a_revert_of_the_root_leaves_the_code() {
+    // After the instruction the root halts with INVALID (0xfe) or reverts. The pending code is
+    // restored from the frame's entry, so the account keeps its indicator.
+    let halts: [u8; 4] = [0x60, 0xbb, 0xa7, 0xfe]
+    let (h, th) = run_hegota(world_with(A, designator(D)), halts, 100_000)
+    core::assert(h.status == ERR_INVALID_OPCODE && holds(th, A, designator(D)))
+    let reverts: [u8; 7] = [0x60, 0xbb, 0xa7, 0x5f, 0x5f, 0xfd, 0x00]
+    let (r, tr) = run_hegota(world_with(A, designator(D)), reverts, 100_000)
+    core::assert(r.status == ERR_REVERT && holds(tr, A, designator(D)))
+}
+
+// CALL of the account `target` with no data and no value: PUSH0 x5, PUSH1 target, GAS, CALL.
+// The pushes, as bytes: 0x5f x5, 0x60 target, 0x5a, 0xf1.
+
+#[test]
+fn a_child_that_reverts_leaves_no_pending_indicator() {
+    // The root at A CALLs C (0xc1), whose code is the indicator of D1 (0xd1), whose code is
+    // PUSH1 0xbb, SETSELFDELEGATE, PUSH0, PUSH0, REVERT. The current account of the child frame is C.
+    // The child's revert restores the pending code of the frame's entry, so C keeps its indicator.
+    // Then the root reads EXTCODEHASH(C) and stops.
+    let root: [u8; 14] = [0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xc1, 0x5a, 0xf1, 0x50, 0x60, 0xc1, 0x3f, 0x00]
+    let d1: [u8; 7] = [0x60, 0xbb, 0xa7, 0x5f, 0x5f, 0xfd, 0x00]
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0xc1, code: designator(0xd1)) == OK)
+    core::assert(world.set_code(address: 0xd1, code: d1) == OK)
+    let (vm, tx) = run_hegota(world, root, 1_000_000)
+    core::assert(vm.status == OK && vm.stack[0] == hash_of(designator(0xd1)))
+    core::assert(holds(tx, 0xc1, designator(0xd1)))
+}
+
+#[test]
+fn a_child_that_succeeds_is_written_when_the_top_level_frame_ends() {
+    // As above, with D1 = PUSH1 0xbb, SETSELFDELEGATE, STOP. The child returns normally; its pending
+    // indicator is not written at its end, so the root's EXTCODEHASH(C) still sees the old indicator.
+    // The end of the root, the top-level frame, writes it.
+    let root: [u8; 14] = [0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xc1, 0x5a, 0xf1, 0x50, 0x60, 0xc1, 0x3f, 0x00]
+    let d1: [u8; 4] = [0x60, 0xbb, 0xa7, 0x00]
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0xc1, code: designator(0xd1)) == OK)
+    core::assert(world.set_code(address: 0xd1, code: d1) == OK)
+    let (vm, tx) = run_hegota(world, root, 1_000_000)
+    core::assert(vm.status == OK && vm.stack[0] == hash_of(designator(0xd1)))
+    core::assert(holds(tx, 0xc1, disabled(0xbb)))
+    // The library account 0xd1 itself is unchanged.
+    core::assert(tx.code_size(0xd1) == 4)
+}
+
+#[test]
+fn it_acts_on_the_account_whose_context_the_frame_has() {
+    // The root at A (holding the indicator of D) DELEGATECALLs the library 0xab, whose code is
+    // PUSH1 0xbb, SETSELFDELEGATE, STOP. The frame's current account is A, so A is updated and the
+    // library keeps its code. DELEGATECALL is PUSH0 x4, PUSH1 target, GAS, DELEGATECALL, STOP.
+    let root: [u8; 10] = [0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xab, 0x5a, 0xf4, 0x00, 0x00]
+    var world = world_with(A, designator(D))
+    core::assert(world.set_code(address: 0xab, code: [0x60 as u8, 0xbb, 0xa7, 0x00]) == OK)
+    let (vm, tx) = run_hegota(world, root, 1_000_000)
+    core::assert(vm.status == OK && vm.stack[0] == 1)
+    core::assert(holds(tx, A, disabled(0xbb)) && tx.code_size(0xab) == 4)
+}
+
+#[test]
+fn the_pin_with_eip_8298_has_no_such_instruction() {
+    // BogotaEip8298 has SETCODEFROM at the byte: it pops an address and finds no source, pushing 0,
+    // and it does not read the indicator or write 0xef0101.
+    let (vm, tx) = run_in(world_with(A, designator(D)), [0x60 as u8, 0xbb, 0xa7, 0x00], A, 100_000, false,
+                          Config::bogota_eip8298())
+    core::assert(vm.status == OK && vm.stack[0] == 0)
+    core::assert(holds(tx, A, designator(D)))
+}

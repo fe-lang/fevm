@@ -2,6 +2,7 @@ use core::MemBuffer
 use std::env::{Arg, Args}
 use std::io::{Display, Stdin, Stdout}
 use ingot::fork::Fork
+use ingot::fork_selection
 use ingot::transaction::Transaction
 use ingot::session::serve
 use ingot::hex::{
@@ -69,7 +70,7 @@ pub fn run() -> i32 uses (args: Args, input: mut Stdin, out: mut Stdout) {
 }
 
 fn usage() -> i32 uses (text: mut MemBuffer) {
-    "usage: fevm [--fork osaka|amsterdam] <hex-bytecode> [hex-calldata] | fevm serve\n".fmt(mut text)
+    "usage: fevm [--fork osaka|amsterdam|bogota[+EIP|-EIP]...] <hex-bytecode> [hex-calldata] | fevm serve\n".fmt(mut text)
     ERR_USAGE
 }
 
@@ -79,12 +80,14 @@ fn execute() -> i32 uses (args: Args, text: mut MemBuffer) {
     var fork = Fork::Osaka
     var first: usize = 1
     if args.count() > 1 && args.get(1) == "--fork" {
-        if args.count() > 2 && args.get(2) == "osaka" {
-            fork = Fork::Osaka
-        } else if args.count() > 2 && args.get(2) == "amsterdam" {
-            fork = Fork::Amsterdam
-        } else {
-            return usage()
+        if args.count() <= 3 { return usage() }
+        match fork_selection::parse(args.get(2).span()) {
+            Result::Ok(selected) => fork = selected,
+            Result::Err(message) => {
+                message.fmt(mut text)
+                "\n".fmt(mut text)
+                return ERR_USAGE
+            },
         }
         first = 3
     }

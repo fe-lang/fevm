@@ -1,0 +1,260 @@
+// Raw-byte transaction test vectors that are not frame transactions: the instructions of the frame
+// proposals outside a frame transaction, EIP-8298 SETCODEFROM and the EIP-8151 ECRECOVER restriction.
+// These 14 cases come from the Lean reference's vector set. Their expected values were derived by hand.
+use ingot::artifacts::wire::{ecrecover_wrapper, fee_market_call_to_2222}
+use ingot::test_support::{
+    same_bytes as span_eq, set_acc,
+}
+use fevm::frame_builder::PRIV1_ADDRESS
+use fevm::gas::STORAGE_SET
+use core::{MemBuffer, MemSpan, Option}
+use std::text::decode_hex
+use fevm::{Config, Evm, Receipt, WorldState, default_block_env}
+use fevm::status::{OK, VALID}
+use ingot::test_support::transact_fixture
+
+fn run_tx(_ world: own WorldState, _ raw: MemSpan, chain_id: u256, number: u256,
+          timestamp: u256, gas_limit: u256, base_fee: u256, blob_base_fee: u256,
+          coinbase: u256) -> (Evm, Receipt) {
+    run_tx_under(Config::hegota_devnet_0(), world, raw, chain_id, number, timestamp, gas_limit, base_fee, blob_base_fee, coinbase)
+}
+
+// As `run_tx`, under the pin with EIP-8298.
+fn run_tx_8298(_ world: own WorldState, _ raw: MemSpan, chain_id: u256, number: u256,
+               timestamp: u256, gas_limit: u256, base_fee: u256, blob_base_fee: u256,
+               coinbase: u256) -> (Evm, Receipt) {
+    run_tx_under(Config::bogota_eip8298(), world, raw, chain_id, number, timestamp, gas_limit, base_fee, blob_base_fee, coinbase)
+}
+
+fn run_tx_under(_ config: Config, _ world: own WorldState, _ raw: MemSpan, _ chain_id: u256, _ number: u256,
+                _ timestamp: u256, _ gas_limit: u256, _ base_fee: u256, _ blob_base_fee: u256,
+                _ coinbase: u256) -> (Evm, Receipt) {
+    var block = default_block_env()
+    block.chainid = chain_id
+    block.number = number
+    block.timestamp = timestamp
+    block.gaslimit = gas_limit
+    block.basefee = base_fee
+    block.blobbasefee = blob_base_fee
+    block.coinbase = coinbase
+    transact_fixture(config, world, raw, block)
+}
+
+#[test]
+fn hegota_devnet_0_vectors_outside_frame_tx() {
+    // Vector 23: outside_frame_tx_approve_halts
+    // Lean: Evm/Instructions/FrameData.frameStep (approve outside frame tx)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5f5f5faa").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status != OK)
+        core::assert(rc.gas_used == 500000)
+        core::assert(evm.world().nonce(PRIV1_ADDRESS) == 1)
+    }
+    // Vector 24: outside_frame_tx_txparam_halts
+    // Lean: Evm/Instructions/FrameData.frameStep (txparam outside frame tx)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5f5f5fb0").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status != OK)
+        core::assert(rc.gas_used == 500000)
+        core::assert(evm.world().nonce(PRIV1_ADDRESS) == 1)
+    }
+    // Vector 25: outside_frame_tx_framedataload_halts
+    // Lean: Evm/Instructions/FrameData.frameStep (framedataload outside frame tx)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5f5f5fb1").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status != OK)
+        core::assert(rc.gas_used == 500000)
+        core::assert(evm.world().nonce(PRIV1_ADDRESS) == 1)
+    }
+    // Vector 26: outside_frame_tx_framedatacopy_halts
+    // Lean: Evm/Instructions/FrameData.frameStep (framedatacopy outside frame tx)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5f5f5fb2").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status != OK)
+        core::assert(rc.gas_used == 500000)
+        core::assert(evm.world().nonce(PRIV1_ADDRESS) == 1)
+    }
+    // Vector 27: outside_frame_tx_frameparam_halts
+    // Lean: Evm/Instructions/FrameData.frameStep (frameparam outside frame tx)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5f5f5fb3").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status != OK)
+        core::assert(rc.gas_used == 500000)
+        core::assert(evm.world().nonce(PRIV1_ADDRESS) == 1)
+    }
+    // Vector 28: outside_frame_tx_hasclaim_halts
+    // Lean: Evm/Instructions/FrameData.frameStep (hasclaim outside frame tx)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5f5f5fb4").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status != OK)
+        core::assert(rc.gas_used == 500000)
+        core::assert(evm.world().nonce(PRIV1_ADDRESS) == 1)
+    }
+}
+
+#[test]
+fn eip8298_vectors_setcodefrom() {
+    // Vector 29: setcodefrom_valid_deferred
+    // Lean: Evm/Instructions/SetCodeFrom.setcodefromStep, State/Tracker.writePendingCode
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60bba75f55303b60015500").unwrap().span())
+        set_acc(mut world, 0xbb, nonce: 0, balance: 0, code: decode_hex("0x607700").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx_8298(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status == OK)
+        core::assert(rc.execution_gas_used == 51610)
+        core::assert(rc.state_gas_used == 2 * STORAGE_SET)
+        core::assert(rc.gas_used == 247450)
+        let exp_code = decode_hex("0x607700").unwrap()
+        core::assert(span_eq(evm.world().code(0x2222), exp_code.span()))
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x1)
+        core::assert(evm.world().storage_load(0x2222, 0x1) == 0xb)
+    }
+    // Vector 30: setcodefrom_invalid_source_pushes_zero
+    // Lean: Evm/Instructions/SetCodeFrom.validSource
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60c3a76002015f5500").unwrap().span())
+        set_acc(mut world, 0xc3, nonce: 0, balance: 0, code: decode_hex("0xef010000000000000000000000000000000000000000bb").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx_8298(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status == OK)
+        core::assert(rc.execution_gas_used == 30211)
+        core::assert(rc.state_gas_used == STORAGE_SET)
+        core::assert(rc.gas_used == 128131)
+        let exp_code = decode_hex("0x60c3a76002015f5500").unwrap()
+        core::assert(span_eq(evm.world().code(0x2222), exp_code.span()))
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x2)
+    }
+    // Vector 31: setcodefrom_static_frame_halts
+    // Lean: Evm/Instructions/SetCodeFrom.setcodefromStep (isStatic)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5f5f5f613333614e20fa6002015f5500").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60bba7").unwrap().span())
+        set_acc(mut world, 0xbb, nonce: 0, balance: 0, code: decode_hex("0x607700").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx_8298(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status == OK)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x2)
+        let exp_code = decode_hex("0x60bba7").unwrap()
+        core::assert(span_eq(evm.world().code(0x3333), exp_code.span()))
+    }
+    // Vector 32: setcodefrom_delegated_context_halts
+    // Lean: Evm/Instructions/SetCodeFrom.runsOwnCode
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5f5f5f613333614e20f46002015f5500").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60bba7").unwrap().span())
+        set_acc(mut world, 0xbb, nonce: 0, balance: 0, code: decode_hex("0x607700").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx_8298(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status == OK)
+        let exp_code = decode_hex("0x5f5f5f5f613333614e20f46002015f5500").unwrap()
+        core::assert(span_eq(evm.world().code(0x2222), exp_code.span()))
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x2)
+    }
+    // Vector 33: setcodefrom_reverted_keeps_original_code
+    // Lean: Evm/Instructions/SetCodeFrom.setcodefromStep, State/Tracker.restoreTxState
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60bba75f5ffd").unwrap().span())
+        set_acc(mut world, 0xbb, nonce: 0, balance: 0, code: decode_hex("0x607700").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx_8298(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status != OK)
+        core::assert(rc.gas_used == 27207)
+        let exp_code = decode_hex("0x60bba75f5ffd").unwrap()
+        core::assert(span_eq(evm.world().code(0x2222), exp_code.span()))
+    }
+}
+
+#[test]
+fn hegota_devnet_0_vectors_ecrecover_eip8151() {
+    // Vector 34: ecrecover_account_without_code_returns_signer
+    // Lean: Evm/Call/MessageCall.checkSignerCode
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    // Inner ECRECOVER private key: 0x0000000000000000000000000000000000000000000000000000000000000002
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: ecrecover_wrapper().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status == OK)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x21)
+        core::assert(evm.world().storage_load(0x2222, 0x1) == 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf)
+    }
+    // Vector 35: ecrecover_account_with_code_returns_empty
+    // Lean: Evm/Call/MessageCall.checkSignerCode
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    // Inner ECRECOVER private key: 0x0000000000000000000000000000000000000000000000000000000000000002
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: ecrecover_wrapper().span())
+        set_acc(mut world, 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf, nonce: 0, balance: 0, code: decode_hex("0x00").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status == OK)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x1)
+        core::assert(evm.world().storage_load(0x2222, 0x1) == 0)
+    }
+    // Vector 36: ecrecover_account_with_delegation_returns_signer
+    // Lean: Evm/Call/MessageCall.checkSignerCode
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    // Inner ECRECOVER private key: 0x0000000000000000000000000000000000000000000000000000000000000002
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: ecrecover_wrapper().span())
+        set_acc(mut world, 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf, nonce: 0, balance: 0, code: decode_hex("0xef0100000000000000000000000000000000000000de1e").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status == OK)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x21)
+        core::assert(evm.world().storage_load(0x2222, 0x1) == 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf)
+    }
+}
+

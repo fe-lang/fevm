@@ -11,9 +11,10 @@ import time
 from arith.run import artifacts, command
 
 ROOT = Path(__file__).resolve().parent.parent
-# The bytes of a boxed child `Frame` (with the stack on the heap).
-FRAME_BOX_SIZE = 928
-USAGE = 'usage: fevm [--fork osaka|amsterdam] <hex-bytecode> [hex-calldata] | fevm serve\n'
+USAGE = 'usage: fevm [--fork osaka|amsterdam|bogota[+EIP|-EIP]...] <hex-bytecode> [hex-calldata] | fevm serve\n'
+BUILT_BOGOTA = 'bogota, bogota-7851+8298, bogota+4758+7906+8250+8253+8272'
+ERR_INVALID_OPCODE = 17
+ERR_UNAVAILABLE = 30
 CASES = [
     ('usage', [], 2, USAGE),
     ('empty', [''], 0, 'empty\n'),
@@ -32,14 +33,29 @@ CASES = [
     ('bad-hex', ['zz'], 3, 'invalid hex bytecode\n'),
     ('odd-hex', ['0'], 4, 'hex bytecode has an odd number of digits\n'),
     ('stack-underflow', ['01'], 10, 'stack_underflow\n'),
-    ('invalid', ['fe'], 17, 'invalid_opcode\n'),
+    ('invalid', ['fe'], ERR_INVALID_OPCODE, 'invalid_opcode\n'),
     ('revert', ['60006000fd'], 19, 'revert 0x\n'),
     # PUSH1 1; PUSH1 2; PUSH1 3; EXCHANGE 0x8e trades the second and third
     # words, so POP leaves 1 on top.
     ('fork-amsterdam', ['--fork', 'amsterdam', '600160026003e88e50'], 0, f'0x{1:064x}\n'),
-    ('fork-osaka', ['--fork', 'osaka', '4b'], 17, 'invalid_opcode\n'),
-    ('fork-default', ['4b'], 17, 'invalid_opcode\n'),
-    ('fork-unknown', ['--fork', 'cancun', '00'], 2, USAGE),
+    # PUSH0 x3; APPROVE (0xaa) is a frame-transaction opcode: invalid before the pins that have EIP-8141 and
+    # unavailable outside a frame transaction at them, which also have Amsterdam's EXCHANGE.
+    ('fork-hegota-devnet-0', ['--fork', 'hegota-devnet-0', '5f5f5faa'], ERR_UNAVAILABLE, 'unavailable\n'),
+    ('fork-hegota-devnet-0-has-amsterdam', ['--fork', 'hegota-devnet-0', '600160026003e88e50'], 0, f'0x{1:064x}\n'),
+    ('fork-bogota-eip8298', ['--fork', 'bogota-eip8298', '5f5f5faa'], ERR_UNAVAILABLE, 'unavailable\n'),
+    ('fork-bogota-provisional', ['--fork', 'bogota-provisional', '5f5f5faa'], ERR_UNAVAILABLE, 'unavailable\n'),
+    ('fork-bogota', ['--fork', 'bogota', '5f5f5faa'], ERR_UNAVAILABLE, 'unavailable\n'),
+    ('fork-bogota-8298', ['--fork', 'bogota-7851+8298', '5f5f5faa'], ERR_UNAVAILABLE, 'unavailable\n'),
+    ('fork-bogota-all-additions', ['--fork', 'bogota+7906+8250+4758+8253+8272', '5f5f5faa'], ERR_UNAVAILABLE, 'unavailable\n'),
+    ('fork-bogota-conflicting', ['--fork', 'bogota+8298', '00'], 2,
+     'EIP-8298 and EIP-7851 both define opcode 0xa7; write bogota-7851+8298\n'),
+    ('fork-bogota-not-built', ['--fork', 'bogota+7906', '00'], 2,
+     f'no built rule set for bogota+7906; built: {BUILT_BOGOTA}\n'),
+    ('fork-amsterdam-no-frame-opcode', ['--fork', 'amsterdam', '5f5f5faa'], ERR_INVALID_OPCODE, 'invalid_opcode\n'),
+    ('fork-osaka', ['--fork', 'osaka', '4b'], ERR_INVALID_OPCODE, 'invalid_opcode\n'),
+    ('fork-default', ['4b'], ERR_INVALID_OPCODE, 'invalid_opcode\n'),
+    ('fork-unknown', ['--fork', 'cancun', '00'], 2,
+     f'unknown fork cancun; built: osaka, amsterdam, {BUILT_BOGOTA}\n'),
     ('fork-without-code', ['--fork', 'amsterdam'], 2, USAGE),
 ]
 
@@ -165,10 +181,13 @@ def main():
         artifacts(calls / 'fevm_calls', calls_archive, calls, object_name='fevm_calls.o')
         # A depth-two CALL chain allocates one box per child, of the frame's
         # size. Fail each in turn; every success must be released.
+        frame_size = int(command([calls / 'fevm_calls', '--frame-size']))
+        if frame_size <= 0:
+            raise AssertionError(f'O{level} invalid child frame size: {frame_size}')
         for failure_at in [0, 1, 2]:
             controlled = calls / f'allocator-{failure_at}'
             command(['cc', '-O2', '-Wall', '-Wextra', '-Werror', f'-DFAIL_AT={failure_at}',
-                     f'-DWATCH_SIZE={FRAME_BOX_SIZE}', '-DSUCCESS_ALLOCS=2',
+                     f'-DWATCH_SIZE={frame_size}', '-DSUCCESS_ALLOCS=2',
                      ROOT / 'native/fixtures/vm_allocator.c', calls / 'fevm_calls.o', '-o', controlled])
             result = subprocess.run([str(controlled)], capture_output=True, timeout=60)
             passed = result.returncode == 0 and not result.stdout and not result.stderr

@@ -1,5 +1,5 @@
 use core::Option
-use ingot::block::Block
+use ingot::block::{BEACON_ROOTS, Block, HISTORY_STORAGE}
 use ingot::evm::Evm
 use ingot::status::{ERR_REVERT, OK}
 use ingot::processor::{Authorization, Receipt, TX_FEE_MARKET, TX_SET_CODE, TxEnv, TxRequest}
@@ -13,9 +13,6 @@ const DELEGATE: u256 = 0xcf896bba480167831b94b3bbf9285b1f211e6963
 const OTHER_SIGNER: u256 = 0x95d1be958d22adf294428c13cc71d89ff320bfd3
 // The signer of `signed(nonce: 0)` with its address cleared.
 const CLEARING_SIGNER: u256 = 0x75069f8c1f49f6d40ab982c1117d6fb1c73f7a78
-// The system contracts a block calls before its transactions.
-const BEACON_ROOTS: u256 = 0x000f3df6d732807ef1319fb7b8bb8522d0beac02
-const HISTORY_STORAGE: u256 = 0x0000f90827f1c53a10cb7a02335b175320002935
 
 fn signed(nonce: u256) -> Authorization {
     Authorization {

@@ -1,15 +1,21 @@
 // A block's changes to the world, with what each value held before the block.
-use core::{MemVec, Option}
+use core::{MemBuffer, MemSpan, MemVec, Option}
+use core::default::Default
 use swisstable::SwissTable
-use ingot::journal::{Change, ChangeKind}
+use ingot::journal::{Change, ChangeKind, Journal}
 use ingot::state::{Field, StorageKey, WorldState, designator}
 use ingot::status::OK
 
+struct SavedCode { offset: usize, len: usize }
+impl Copy for SavedCode {}
+impl Default for SavedCode {
+    fn default() -> Self { SavedCode { offset: 0, len: 0 } }
+}
+
 /// An account a block changed, as it was before the block: whether it
 /// existed, and each of its balance, nonce and code that the block changed.
-/// From Osaka code appears only on an account without code, and only an
-/// EIP-7702 delegation replaces or clears a delegation, so `code` holds the
-/// delegation the account had, or none for no code.
+/// The code field records an empty account or its delegation indicator.
+/// EIP-8298 adoption can replace arbitrary code, which `BlockChanges` saves separately.
 pub struct AccountBefore {
     pub address: u256,
     pub existed: bool,
@@ -54,6 +60,11 @@ pub struct BlockChanges {
     slots: MemVec<SlotBefore>,
     // Block numbers and their hashes before the block.
     block_hashes: MemVec<(u256, u256)>,
+    // EIP-8298: arbitrary pre-block bytecode for accounts whose first code change
+    // in the block was a SETCODEFROM adoption. Stored out-of-line to keep
+    // AccountBefore's layout unchanged.
+    saved_codes: SwissTable<u256, SavedCode>,
+    saved_code: MemBuffer,
 }
 
 impl BlockChanges {
@@ -61,6 +72,7 @@ impl BlockChanges {
         BlockChanges {
             recording: false, positions: SwissTable<u256, usize>::empty(), accounts: MemVec::new(),
             kept: SwissTable<StorageKey, bool>::empty(), slots: MemVec::new(), block_hashes: MemVec::new(),
+            saved_codes: SwissTable<u256, SavedCode>::empty(), saved_code: MemBuffer::empty(),
         }
     }
 
@@ -116,6 +128,19 @@ impl BlockChanges {
         true
     }
 
+    // Keeps arbitrary pre-block code bytes for an account whose first code change
+    // was SETCODEFROM adoption.
+    fn keep_saved_code(mut self, _ address: u256, existed: bool, code: MemSpan) -> bool {
+        let Option::Some(at) = self.record(address, existed) else { return false }
+        if self.accounts[at].code.is_some() || self.saved_codes.contains(address) { return true }
+        let offset = self.saved_code.len()
+        if code.len() != 0 {
+            if !self.saved_code.try_reserve(code.len()) { return false }
+            self.saved_code.extend_from(code)
+        }
+        self.saved_codes.try_insert(address, SavedCode { offset, len: code.len() })
+    }
+
     /// Keeps what `change`, a surviving journal entry of a transaction,
     /// system call or the withdrawals, says its account or slot held when
     /// the run began, unless the block changed it before. `world` is as the
@@ -123,7 +148,8 @@ impl BlockChanges {
     /// for a touched account left empty, which settlement deletes, it keeps
     /// that the account existed and the slots it holds, with their values
     /// at the start from `originals`. False if the changes cannot grow.
-    pub(ingot) fn keep(mut self, _ change: Change, world: WorldState, originals: SwissTable<StorageKey, u256>) -> bool {
+    pub(ingot) fn keep(mut self, _ change: Change, world: WorldState, originals: SwissTable<StorageKey, u256>,
+                       journal: Journal) -> bool {
         let address = change.address
         let kept = match change.kind {
             ChangeKind::Account { field, previous, existed } => match field {
@@ -143,6 +169,9 @@ impl BlockChanges {
                 nonce: Option::None, code: Option::Some(Option::None)),
             ChangeKind::Delegation { previous, existed } => self.keep_account(address, existed,
                 balance: Option::None, nonce: Option::None, code: Option::Some(previous)),
+            ChangeKind::CodeAdopted { prev_offset, prev_len, existed, .. } => self.keep_saved_code(
+                address, existed, code: journal.code_slice(offset: prev_offset, len: prev_len),
+            ),
             _ => true,
         }
         // Settlement deletes a touched account left empty, which existed when
@@ -204,11 +233,16 @@ impl BlockChanges {
             if let Option::Some(balance) = account.balance { core::assert(world.set_balance(address, balance)) }
             if let Option::Some(nonce) = account.nonce { core::assert(world.set_nonce(address, nonce)) }
             match account.code {
-                Option::Some(Option::Some(delegate)) => if world.delegate(address) != Option::Some(delegate) {
+                Option::Some(Option::Some(delegate)) => if world.indicator_word(address) != Option::Some(delegate) {
                     core::assert(world.set_code_unhashed(address, code: designator(delegate)) == OK)
                 },
                 Option::Some(Option::None) => core::assert(world.set_code(address, code: empty) == OK),
-                Option::None => {},
+                Option::None => {
+                    let saved = self.saved_codes.get(address)
+                    if saved.found {
+                        core::assert(world.set_code(address, code: self.saved_code.slice(offset: saved.value.offset, len: saved.value.len)) == OK)
+                    }
+                },
             }
         }
         for (number, hash) in self.block_hashes { core::assert(world.set_block_hash(number, hash)) }

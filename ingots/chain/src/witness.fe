@@ -6,7 +6,8 @@ use fevm::status::ERR_STATE_UNAVAILABLE
 use fevm::trace::Tracer
 use fevm_rlp::Decoder
 use ingot::chain::{
-    ALLOCATION, HostFailure, Import, InvalidBlock, checked_env, decode_block, mismatch, run, write_changes,
+    ALLOCATION, HostFailure, Import, InvalidBlock, checked_env, decode_block, mismatch, run_with_zero_nonce_accounts,
+    write_changes,
 }
 use ingot::header::{Header, HeaderError}
 use ingot::schedule::Schedule
@@ -222,8 +223,14 @@ pub fn validate<T: Tracer>(_ rlp: MemSpan, parent_hash: u256, _ witness: mut Wit
     let nodes = core::mem::replace(mut witness.nodes, Nodes::new())
     let codes = core::mem::replace(mut witness.codes, Nodes::new())
     let headers = core::mem::replace(mut witness.headers, Nodes::new())
+    let parent_fork = Option::Some(schedule.config_at(parent.timestamp).fork)
     let evm = Evm<WitnessState>::over(WitnessState::new(parent, nodes, codes, headers), config)
-    let (evm, ran) = with (rlp) { run(evm, header, env, withdrawals, withdrawals_trie, mut tracer) }
+    let (evm, ran) = with (rlp) {
+        run_with_zero_nonce_accounts(
+            evm, header, env, withdrawals, withdrawals_trie,
+            parent_fork, zero_nonce_accounts: schedule.zero_nonce_accounts(), mut tracer,
+        )
+    }
     let (var world, var state) = evm.into_parts()
     // Every read the source could not answer ends the run as a host
     // failure, never with a verdict.

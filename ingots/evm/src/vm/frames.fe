@@ -3,15 +3,28 @@
 use core::{Box, MemBuffer, MemVec, Option, Result}
 use keccak::Keccak256
 use ingot::fork::Rules
+use ingot::frame::{ECRECOVER_ADDRESS, is_protocol_verifier, is_pure_callee}
 use ingot::source::StateSource
 use ingot::gas::{ACCOUNT_WRITE, NEW_ACCOUNT, STATE_BYTE, StateGas, account_access}
-use ingot::state::{address_word, delegation}
+use ingot::state::{address_word, delegation, execution_delegate}
 use ingot::address::{create_address, create2_address}
 use ingot::transaction::{Checkpoint, Transaction}
 use ingot::trace::{CallEnd, CallStart, Tracer}
 use ingot::types::{BlockEnv, InputData, CallEnv, ExecutionResult, Program, empty_bytes}
 use fevm_precompiles::{FAILURE, SUCCESS, is_precompile}
-use ingot::status::{ERR_CODE_PREFIX, ERR_HOST_ALLOCATION, ERR_OUT_OF_GAS, ERR_PRECOMPILE, ERR_REVERT, ERR_STATIC_WRITE, OK, is_evm_outcome}
+use ingot::status::{
+    ERR_CODE_ADOPTION,
+    ERR_CODE_PREFIX,
+    ERR_HOST_ALLOCATION,
+    ERR_IMPURE_INSTRUCTION,
+    ERR_OUT_OF_GAS,
+    ERR_PRECOMPILE,
+    ERR_PROTOCOL_VERIFIER_CALL,
+    ERR_REVERT,
+    ERR_STATIC_WRITE,
+    OK,
+    is_evm_outcome,
+}
 use super::{Buffers, Vm}
 
 // The root is depth zero; at most 1024 child frames may execute beneath it.
@@ -43,10 +56,12 @@ impl Frame {
         }
     }
 
-    fn start(mut self, gas: u64, reservoir: u64, refill: u64, _ program: own Program, _ calldata: own InputData,
-             _ call: CallEnv, _ block: BlockEnv, _ checkpoint: own Checkpoint, output_offset: u64, output_len: u64,
-             creates: bool) {
-        self.vm.reset(gas, state_gas: StateGas::new(reservoir))
+    fn start(mut self, gas: u64, reservoir: u64, spillable: bool, refill: u64, _ program: own Program,
+             _ calldata: own InputData, _ call: CallEnv, _ block: BlockEnv, _ checkpoint: own Checkpoint,
+             output_offset: u64, output_len: u64, creates: bool, delegated: bool) {
+        self.vm.reset(gas, state_gas: StateGas::child(reservoir, spillable))
+        self.vm.creates = creates
+        self.vm.delegated = delegated
         self.refill = refill
         self.program = program
         self.calldata = calldata
@@ -132,17 +147,35 @@ pub fn begin_create<F: Rules, S: StateSource>(_ state: mut Transaction<S>, sende
 
 /// Run a precompile and express its outcome as a frame result. Invalid input and
 /// insufficient gas are exceptional halts that consume all `gas`; allocation
-/// failure is a host error.
-pub fn run_precompile(address: u256, input: InputData, gas: u64) -> ExecutionResult {
+/// failure is a host error. From Bogota (EIP-8151), ECRECOVER also checks the
+/// recovered signer's raw code and clears its output when the signer holds
+/// non-delegation code.
+pub fn run_precompile<F: Rules, S: StateSource>(address: u256, input: InputData, gas: u64, _ state: mut Transaction<S>) -> ExecutionResult {
     let outcome = if address == 4 { fevm_precompiles::identity(input.bytes(), gas) }
         else { fevm_precompiles::run(address, input, gas) }
     let status = if outcome.status == SUCCESS { OK }
         else if outcome.status == FAILURE { ERR_PRECOMPILE }
         else { ERR_HOST_ALLOCATION }
-    let gas_remaining = if status == OK { gas - outcome.gas_used } else { 0 }
+    var gas_remaining = if status == OK { gas - outcome.gas_used } else { 0 }
+    var output = outcome.output
+    if status == OK && F::RESTRICTED_ECRECOVER && address == ECRECOVER_ADDRESS && output.len() == 32 {
+        var signer: u256 = 0
+        for i in 12..32 { signer = (signer << 8) | output[i] as u256 }
+        let warm = state.account_is_warm(signer)
+        let extra = account_access<F>(warm) + F::CODE_READ
+        if gas_remaining < extra { return status_result(ERR_OUT_OF_GAS) }
+        gas_remaining -= extra
+        var read_status = state.access_account(signer, warm)
+        if read_status == OK { read_status = state.load_code(signer) }
+        if read_status != OK { return status_result(read_status) }
+        let code = state.code(signer)
+        if code.len() != 0 && delegation(code).is_none() {
+            output.clear()
+        }
+    }
     ExecutionResult {
         status,
-        output: outcome.output,
+        output,
         gas_remaining,
         refund_delta: 0,
         output_valid: status == OK,
@@ -198,8 +231,37 @@ impl Vm {
 
     // Deposit successful initcode output: EIP-3541 prefix, the EIP-170 size
     // limit, and 200 gas per byte, or from EIP-8037 the hash of its words and
-    // state gas for its bytes. A rejected deposit is an exceptional halt.
+    // state gas for its bytes. From Bogota (EIP-8298), a pending code hash set
+    // by SETCODEFROM takes precedence without deposit gas, failing if initcode
+    // also returned non-empty data. A rejected deposit is an exceptional halt.
     pub(super) fn deposit_code<F: Rules, S: StateSource>(mut self, address: u256, _ state: mut Transaction<S>) {
+        if F::SETCODEFROM && state.has_pending_code(address) {
+            if self.output.len() != 0 {
+                self.fault(ERR_CODE_ADOPTION)
+                self.output.clear()
+                self.output_valid = false
+                return
+            }
+            let status = state.write_pending_code_of(address)
+            if status != OK {
+                self.fault(status)
+                self.output.clear()
+                self.output_valid = false
+                return
+            }
+            match MemBuffer::try_from_span(state.code(address)) {
+                Option::Some(adopted) => {
+                    self.output = adopted
+                    self.output_valid = true
+                },
+                Option::None => {
+                    self.fault(ERR_HOST_ALLOCATION)
+                    self.output.clear()
+                    self.output_valid = false
+                },
+            }
+            return
+        }
         let len: u64 = self.output.len().downcast_unchecked()
         if len > 0 && self.output[0] == 0xef {
             self.fault(ERR_CODE_PREFIX)
@@ -235,6 +297,12 @@ impl Vm {
         let output_offset = self.pop()
         let output_len = self.pop()
         if !self.ok() { return Option::None }
+        // EIP-8141 pure context: STATICCALL may only target active precompiles
+        // excluding ECRECOVER (checked after pops, before memory/state access).
+        if F::FRAME_TX && state.is_pure() && !is_pure_callee<F>(code_address) {
+            self.fault(ERR_IMPURE_INSTRUCTION)
+            return Option::None
+        }
         // Zero-length ranges ignore their offsets, including oversized words.
         for (offset, len) in [(input_offset, input_len), (output_offset, output_len)] {
             match self.plan_memory(offset, len, copying: false) {
@@ -255,8 +323,9 @@ impl Vm {
             return Option::None
         }
         // EIP-7702: a delegated account runs its delegate's code, whose access is charged too.
+        // EIP-8141: an indicator at a protocol verifier is ignored; direct calls halt.
         let code = state.code(code_address)
-        let delegate = delegation(code)
+        let delegate = if F::FRAME_TX && is_protocol_verifier(code_address) { Option::None } else { execution_delegate<F>(code) }
         var runs_code = code.len() != 0
         if let Option::Some(delegate) = delegate {
             let warm = state.account_is_warm(delegate)
@@ -266,8 +335,10 @@ impl Vm {
                 self.fault(warmed)
                 return Option::None
             }
-            // A delegate that is a precompile runs nothing.
-            runs_code = !is_precompile(delegate) && state.has_code(delegate)
+            // A delegate that is a precompile or protocol verifier runs nothing.
+            runs_code = !is_precompile(delegate)
+                && !(F::FRAME_TX && is_protocol_verifier(delegate))
+                && state.has_code(delegate)
         }
         // A CALL of value to an empty account creates it, for 25,000 gas or
         // from EIP-8037 state gas, which the call's failure refills.
@@ -310,8 +381,16 @@ impl Vm {
         }
         tracer.enter(CallStart { kind: op.downcast_unchecked(), depth: depth + 1, from: sender, to: code_address,
                                  value, gas: child_gas }, input: calldata.bytes())
+        if delegate.is_none() && F::FRAME_TX && is_protocol_verifier(code_address) {
+            let result = status_result(ERR_PROTOCOL_VERIFIER_CALL)
+            tracer.leave(CallEnd { depth: depth + 1, status: result.status, gas: result.gas_remaining },
+                         output: result.output.span())
+            state.revert(checkpoint)
+            self.accept_child<F>(ChildResult { result, offset: out_offset, len: out_len, creates: false, address: code_address, refill })
+            return Option::None
+        }
         if delegate.is_none() && is_precompile(code_address) {
-            let result = run_precompile(address: code_address, input: calldata, gas: child_gas)
+            let result = run_precompile<F>(address: code_address, input: calldata, gas: child_gas, mut state)
             tracer.leave(CallEnd { depth: depth + 1, status: result.status, gas: result.gas_remaining },
                          output: result.output.span())
             if result.status == OK { state.commit(checkpoint) } else { state.revert(checkpoint) }
@@ -355,8 +434,9 @@ impl Vm {
         // EIP-8037: the child takes the whole reservoir.
         let reservoir = self.state_gas.reservoir
         self.state_gas.reservoir = 0
-        frame.get().start(gas: child_gas, reservoir, refill, program, calldata, child_call, block: self.block,
-                          checkpoint, output_offset: out_offset, output_len: out_len, creates: false)
+        frame.get().start(gas: child_gas, reservoir, spillable: self.state_gas.spillable, refill, program, calldata,
+                          child_call, block: self.block, checkpoint, output_offset: out_offset, output_len: out_len,
+                          creates: false, delegated: op == 0xf2 || op == 0xf4)
         Option::Some(frame)
     }
 
@@ -445,8 +525,9 @@ impl Vm {
         }
         let reservoir = self.state_gas.reservoir
         self.state_gas.reservoir = 0
-        frame.get().start(gas: create_gas, reservoir, refill, program, empty_bytes(), child_call, block: self.block,
-                          checkpoint, output_offset: 0, output_len: 0, creates: true)
+        frame.get().start(gas: create_gas, reservoir, spillable: self.state_gas.spillable, refill, program,
+                          empty_bytes(), child_call, block: self.block, checkpoint, output_offset: 0, output_len: 0,
+                          creates: true, delegated: false)
         Option::Some(frame)
     }
 
@@ -475,7 +556,8 @@ impl Vm {
             if !paid { return }
         }
         var status = transfer<F>(mut state, from: me, to: beneficiary, value: balance)
-        if status == OK && state.was_created(me) {
+        // EIP-4758: from BogotaProvisional, SELFDESTRUCT is SENDALL and deletes no account.
+        if status == OK && !F::SELFDESTRUCT_SENDALL && state.was_created(me) {
             // A balance the transfer kept, as one to itself, is burned. The
             // transfer touched the account already.
             if F::SELFDESTRUCT_BURNS && balance != 0 { status = state.set_balance(address: me, value: 0) }

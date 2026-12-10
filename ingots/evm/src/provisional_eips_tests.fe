@@ -1,0 +1,391 @@
+// Stage 3 tests for Fork::BogotaProvisional:
+// - EIP-4758: SELFDESTRUCT as SENDALL (no account deletion even for same-tx created contracts)
+// - EIP-8253: zero-nonce storage account upgrade at BAL index 0 on fork transition block
+// - EIP-8272: recent root contract (RECENT_ROOT_ADDRESS, verbatim RECENT_ROOT_CODE) and VERIFY frame
+use ingot::testing::TEST_COINBASE
+use ingot::testing::helpers::{deploy_stop_system_contracts, make_frame}
+use core::{MemBuffer, MemVec, Option}
+use std::text::decode_hex
+use ingot::address::create_address
+use ingot::block::{Block, mainnet_zero_nonce_accounts}
+use ingot::evm::Evm
+use ingot::fork::{HegotaDevnet0, BogotaProvisional, Fork}
+use ingot::frame::{
+    BEACON_ROOTS_ADDR,
+    BUILDER_DEPOSIT_REQUESTS_ADDR,
+    BUILDER_EXIT_REQUESTS_ADDR,
+    CONSOLIDATION_REQUESTS_ADDR,
+    FRAME_MODE_ASSERT,
+    FRAME_MODE_SENDER,
+    FRAME_MODE_VERIFY,
+    FRAME_STATUS_SUCCESS,
+    FrameTx,
+    HISTORY_STORAGE_ADDR,
+    PQ_BUILDER_REGISTRATION_ADDR,
+    PQ_VALIDATOR_REGISTRATION_ADDR,
+    RECENT_ROOT_ADDRESS,
+    TxFrame,
+    WITHDRAWAL_REQUESTS_ADDR,
+    is_recent_root_verify_frame,
+}
+use ingot::processor::{TX_FEE_MARKET, TxEnv, TxRequest}
+use ingot::state::WorldState
+use ingot::status::{INVALID_VERIFY_FRAME, OK, VALID}
+use ingot::types::{BlockEnv, Config, InputData, default_block_env}
+
+fn block_env(number: u256, slot_number: u256) -> BlockEnv {
+    var block = default_block_env()
+    block.chainid = 1
+    block.number = number
+    block.timestamp = 1000 + number * 12
+    block.gaslimit = 30_000_000
+    block.basefee = 0
+    block.blobbasefee = 1
+    block.coinbase = TEST_COINBASE
+    block.slot_number = slot_number
+    block
+}
+
+#[test]
+fn provisional_eip4758_selfdestruct_sendall_old_and_same_tx_created() {
+    // Lean: `Evm/Instructions/SelfDestruct.lean:139`
+    //   `deletes := fork < .dencun \/ (fork < .provisional /\ originator in state.createdAccounts)`
+    // Child runtime (8 bytes): PUSH1 0x42, PUSH0, SSTORE, PUSH2 0xbbbb, SELFDESTRUCT.
+    // Initcode deploying that 8-byte runtime:
+    //   PUSH8 0x60425f5561bbbbff, PUSH1 0xc0, SHL, PUSH0, MSTORE, PUSH1 8, PUSH0, RETURN
+    //   Bytes: 67 60425f5561bbbbff 60 c0 1b 5f 52 60 08 5f f3 (18 bytes)
+    // Factory contract:
+    //   1) Copies 18-byte initcode to mem[0..18] and CREATEs child with value 100 wei (nonce 1 -> child)
+    //   2) CALLs child with gas 100_000, value 0 (which writes slot 0 = 0x42 and SELFDESTRUCTs to 0xbbbb)
+    //   3) STOP
+    let child_runtime = decode_hex("0x60425f5561bbbbff").unwrap()
+    let factory_code = decode_hex(
+        "0x716760425f5561bbbbff60c01b5f5260085ff360701b5f5260125f6064f05f5f5f5f5f855af1505000",
+    ).unwrap()
+    // Old contract at 0x2222: writes slot 0 = 0x99 and SELFDESTRUCTs to 0xcccc.
+    let old_code = decode_hex("0x60995f5561ccccff").unwrap()
+    let sender: u256 = 0x1000
+    let factory: u256 = 0x2000
+    let old_addr: u256 = 0x2222
+    let bene_new: u256 = 0xbbbb
+    let bene_old: u256 = 0xcccc
+    let child_addr = create_address(sender: factory, nonce: 1)
+
+    // --- Part 1: Bogota STILL deletes same-tx created contract (keeping balance per EIP-8246) ---
+    var w_bog = WorldState::empty()
+    core::assert(w_bog.set_balance(sender, 10_000_000))
+    core::assert(w_bog.set_balance(factory, 1_000))
+    core::assert(w_bog.set_nonce(factory, 1))
+    core::assert(w_bog.set_code(address: factory, code: factory_code.span()) == OK)
+    var evm_bog = Evm::new(w_bog, Config::hegota_devnet_0())
+    var tr = ()
+    let tx_new = TxEnv {
+        kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender, to: factory, creates: false, nonce: 0,
+        gas_limit: 1_000_000, gas_price: 0, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    let rc_bog = evm_bog.transact(TxRequest::new(tx_new, data: InputData::copy_bytes(MemBuffer::empty().span())), block_env(number: 1, slot_number: 1), mut tr)
+    core::assert(rc_bog.invalid == VALID && rc_bog.status == OK)
+    core::assert(evm_bog.world().balance(bene_new) == 100)
+    core::assert(evm_bog.world().balance(child_addr) == 0)
+    core::assert(evm_bog.world().nonce(child_addr) == 0)
+    core::assert(evm_bog.world().code_size(child_addr) == 0)
+    core::assert(evm_bog.world().storage_load(child_addr, 0) == 0)
+
+    // --- Part 2: BogotaProvisional (EIP-4758 SENDALL) keeps same-tx created contract's code, nonce and storage! ---
+    var w_prov = WorldState::empty()
+    core::assert(w_prov.set_balance(sender, 10_000_000))
+    core::assert(w_prov.set_balance(factory, 1_000))
+    core::assert(w_prov.set_nonce(factory, 1))
+    core::assert(w_prov.set_code(address: factory, code: factory_code.span()) == OK)
+    core::assert(w_prov.set_balance(old_addr, 250))
+    core::assert(w_prov.set_nonce(old_addr, 3))
+    core::assert(w_prov.set_code(address: old_addr, code: old_code.span()) == OK)
+    var evm_prov = Evm::new(w_prov, Config::bogota_provisional())
+
+    // Same-tx created contract: transfers 100 to 0xbbbb, emits EIP-7708 log, and KEEPS nonce=1, code, slot 0=0x42!
+    let rc_prov_new = evm_prov.transact(TxRequest::new(tx_new, data: InputData::copy_bytes(MemBuffer::empty().span())), block_env(number: 1, slot_number: 1), mut tr)
+    core::assert(rc_prov_new.invalid == VALID && rc_prov_new.status == OK)
+    core::assert(evm_prov.world().balance(bene_new) == 100)
+    core::assert(evm_prov.world().balance(child_addr) == 0)
+    core::assert(evm_prov.world().nonce(child_addr) == 1)
+    core::assert(evm_prov.world().code_size(child_addr) == child_runtime.len())
+    core::assert(evm_prov.world().storage_load(child_addr, 0) == 0x42)
+
+    // Pre-existing (old) contract: transfers 250 to 0xcccc, KEEPS nonce=3, code, slot 0=0x99!
+    let tx_old = TxEnv {
+        kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender, to: old_addr, creates: false, nonce: 1,
+        gas_limit: 1_000_000, gas_price: 0, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    let rc_prov_old = evm_prov.transact(TxRequest::new(tx_old, data: InputData::copy_bytes(MemBuffer::empty().span())), block_env(number: 1, slot_number: 1), mut tr)
+    core::assert(rc_prov_old.invalid == VALID && rc_prov_old.status == OK)
+    core::assert(evm_prov.world().balance(bene_old) == 250)
+    core::assert(evm_prov.world().balance(old_addr) == 0)
+    core::assert(evm_prov.world().nonce(old_addr) == 3)
+    core::assert(evm_prov.world().code_size(old_addr) == old_code.len())
+    core::assert(evm_prov.world().storage_load(old_addr, 0) == 0x99)
+
+    // --- Part 3: Self-beneficiary on same-tx created contract keeps balance, nonce, code and storage ---
+    // Child runtime: ADDRESS, SELFDESTRUCT (`30 ff`), deployed with value 77.
+    let self_factory = decode_hex(
+        "0x6b6130ff60f01b5f5260025ff360a01b5f52600c5f604df05f5f5f5f5f855af1505000",
+    ).unwrap()
+    let factory2: u256 = 0x2100
+    let child2 = create_address(sender: factory2, nonce: 1)
+    core::assert(evm_prov.world_mut().set_balance(factory2, 500))
+    core::assert(evm_prov.world_mut().set_nonce(factory2, 1))
+    core::assert(evm_prov.world_mut().set_code(address: factory2, code: self_factory.span()) == OK)
+    let tx_self = TxEnv {
+        kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender, to: factory2, creates: false, nonce: 2,
+        gas_limit: 1_000_000, gas_price: 0, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    let rc_self = evm_prov.transact(TxRequest::new(tx_self, data: InputData::copy_bytes(MemBuffer::empty().span())), block_env(number: 1, slot_number: 1), mut tr)
+    core::assert(rc_self.invalid == VALID && rc_self.status == OK)
+    core::assert(evm_prov.world().balance(child2) == 77)
+    core::assert(evm_prov.world().nonce(child2) == 1)
+    core::assert(evm_prov.world().code_size(child2) == 2)
+}
+
+#[test]
+fn provisional_eip8253_zero_nonce_storage_upgrade_bal_and_undo() {
+    // Lean: `Base/ChainConfig.lean:307-335`, `Blocks/Transition.lean:112-116`, `Blocks/SystemCall.lean:326-360`.
+    let mainnet_list = mainnet_zero_nonce_accounts()
+    core::assert(mainnet_list.len() == 28)
+    core::assert(mainnet_list[0] == 0xf468bcbc4a0bfdb06336e773382c5202e674db71)
+    core::assert(mainnet_list[27] == 0xfee7707fa4b8c0a923a0e40399db3e7ce26069c6)
+
+    let acc_a: u256 = 0xaaaa
+    let acc_b: u256 = 0xbbbb
+    let acc_c: u256 = 0xcccc
+    var upgrade_list: MemVec<u256> = MemVec::new()
+    core::assert(upgrade_list.try_push(acc_a).is_ok())
+    core::assert(upgrade_list.try_push(acc_b).is_ok())
+    core::assert(upgrade_list.try_push(acc_c).is_ok())
+
+    var world = WorldState::empty()
+    deploy_stop_system_contracts(mut world)
+    core::assert(world.set_balance(acc_a, 777))
+    core::assert(world.set_code(address: acc_a, code: [0x00 as u8]) == OK)
+    core::assert(world.storage_store(acc_a, slot: 1, value: 0xabcd))
+    // acc_b: zero nonce, zero balance, no code, non-empty storage (the exact EIP-8253 shape).
+    core::assert(world.storage_store(acc_b, slot: 5, value: 0x1234))
+    // acc_c: absent before upgrade.
+
+    // 1. Fork transition block (parent = Bogota, current = BogotaProvisional): bumps all three nonces to 1
+    //    at BAL index 0 while preserving balance, code, and storage; abandon() undoes cleanly!
+    var world_for_abandon = world.try_clone().unwrap()
+    let b_abandon = Block::begin_with_zero_nonce_accounts(
+        Evm::new(world_for_abandon, Config::bogota_provisional()),
+        block_env(number: 1, slot_number: 1),
+        parent_hash: 0x11, parent_beacon_block_root: 0x22,
+        parent_fork: Option::Some(Fork::HegotaDevnet0),
+        zero_nonce_accounts: upgrade_list,
+    )
+    core::assert(b_abandon.world().nonce(acc_a) == 1 && b_abandon.world().balance(acc_a) == 777
+        && b_abandon.world().code_size(acc_a) == 1 && b_abandon.world().storage_load(acc_a, 1) == 0xabcd)
+    core::assert(b_abandon.world().nonce(acc_b) == 1 && b_abandon.world().balance(acc_b) == 0
+        && b_abandon.world().code_size(acc_b) == 0 && b_abandon.world().storage_load(acc_b, 5) == 0x1234)
+    core::assert(!b_abandon.world().deployable(acc_b))
+    core::assert(b_abandon.world().nonce(acc_c) == 1 && b_abandon.world().exists(acc_c))
+
+    let restored_evm = b_abandon.abandon()
+    core::assert(restored_evm.world().nonce(acc_a) == 0 && restored_evm.world().balance(acc_a) == 777
+        && restored_evm.world().storage_load(acc_a, 1) == 0xabcd)
+    core::assert(restored_evm.world().nonce(acc_b) == 0 && restored_evm.world().storage_load(acc_b, 5) == 0x1234)
+    core::assert(!restored_evm.world().exists(acc_c))
+
+    // 2. Finish transition block and check BAL contains index-0 nonce upgrades + system calls!
+    let b_ok = Block::begin_with_zero_nonce_accounts(
+        Evm::new(world.try_clone().unwrap(), Config::bogota_provisional()),
+        block_env(number: 1, slot_number: 1),
+        parent_hash: 0x11, parent_beacon_block_root: 0x22,
+        parent_fork: Option::Some(Fork::HegotaDevnet0),
+        zero_nonce_accounts: upgrade_list,
+    )
+    let (evm_after, res) = b_ok.finish(MemVec::new())
+    let out = res.unwrap()
+    let bal = out.access_list.unwrap()
+    // 3 upgraded accounts + 8 system contracts touched -> at least 11 BAL items!
+    core::assert(bal.items >= 11)
+    core::assert(evm_after.world().nonce(acc_a) == 1 && evm_after.world().nonce(acc_b) == 1
+        && evm_after.world().nonce(acc_c) == 1)
+
+    // 3. Subsequent BogotaProvisional block (parent = BogotaProvisional) does NOT bump!
+    var b_next = Block::begin_with_zero_nonce_accounts(
+        Evm::new(world.try_clone().unwrap(), Config::bogota_provisional()),
+        block_env(number: 2, slot_number: 2),
+        parent_hash: 0x11, parent_beacon_block_root: 0x22,
+        parent_fork: Option::Some(Fork::BogotaProvisional),
+        zero_nonce_accounts: upgrade_list,
+    )
+    core::assert(b_next.world().nonce(acc_a) == 0 && b_next.world().nonce(acc_b) == 0
+        && !b_next.world().exists(acc_c))
+    let _ = b_next.abandon()
+
+    // 4. Bogota block (before BogotaProvisional) does NOT bump!
+    var b_bog = Block::begin_with_zero_nonce_accounts(
+        Evm::new(world, Config::hegota_devnet_0()),
+        block_env(number: 1, slot_number: 1),
+        parent_hash: 0x11, parent_beacon_block_root: 0x22,
+        parent_fork: Option::Some(Fork::Amsterdam),
+        zero_nonce_accounts: upgrade_list,
+    )
+    core::assert(b_bog.world().nonce(acc_a) == 0 && b_bog.world().nonce(acc_b) == 0
+        && !b_bog.world().exists(acc_c))
+    let _ = b_bog.abandon()
+}
+
+#[test]
+fn provisional_eip8272_recent_root_contract_and_verify_frame() {
+    // Lean: `FrameTransactions/Types.lean:75-76` (`RECENT_ROOT_ADDRESS`),
+    // EIP-8272 reference vector (`eip-8272.md:203,392-412`):
+    //   source_address = 0x01, salt = 0, slot = 1, root = 2
+    //   source_id   = 0xb9382d35273c75a50631a3e84d3c75ec9266e2b18c35a627e16cdbf26a18ca85
+    //   entry_hash  = 0x0a0d1254c851be5a133b4c9a9e300f5602fc0f43dbe65aa6a66930d4ca0a51b8
+    //   storage_key = 0x5f027aa1cbe2df279bf6518edd4b44ea5409fd800189ec35224e10ab05e574c3
+    let recent_root_code = decode_hex(
+        "0x346100ba57366040146100c05736604836066100ba5780156100ba5761048081116100ba574b60005b602081013560c01c828110156100ba5780830361200011156100ba577f8f42481679c8e6fefa040974b3c905e0ce3f2e464ba93acdb074a41181617efc60005260488260203760686000207fbdc897da2177d260ff5f4be5d4b2aad43f89c3347a305b584fa5a2546d053daa60005290611fff1660c01b60405260486000205414156100ba5760480182811061002857005b60006000fd5b33600052602060006020376034600c20807f8f42481679c8e6fefa040974b3c905e0ce3f2e464ba93acdb074a41181617efc6040524b606852606052602060206088376068604020817fbdc897da2177d260ff5f4be5d4b2aad43f89c3347a305b584fa5a2546d053daa60a852611fff4b1660d05260c852604860a8205500",
+    ).unwrap()
+    core::assert(recent_root_code.len() == 320)
+
+    let expected_storage_key: u256 = 0x5f027aa1cbe2df279bf6518edd4b44ea5409fd800189ec35224e10ab05e574c3
+    let expected_entry_hash: u256 = 0x0a0d1254c851be5a133b4c9a9e300f5602fc0f43dbe65aa6a66930d4ca0a51b8
+    let valid_tuple = decode_hex(
+        "0xb9382d35273c75a50631a3e84d3c75ec9266e2b18c35a627e16cdbf26a18ca8500000000000000010000000000000000000000000000000000000000000000000000000000000002",
+    ).unwrap()
+    let wrong_root_tuple = decode_hex(
+        "0xb9382d35273c75a50631a3e84d3c75ec9266e2b18c35a627e16cdbf26a18ca8500000000000000010000000000000000000000000000000000000000000000000000000000000003",
+    ).unwrap()
+
+    let sender: u256 = 0x1111
+    let approve_code: [u8; 5] = [0x60, 0x03, 0x5f, 0x5f, 0xaa]
+    var tr = ()
+
+    // 1. Before deployment: VERIFY frame to RECENT_ROOT_ADDRESS with flags=0 hits default verify code and fails!
+    var w_undeployed = WorldState::empty()
+    core::assert(w_undeployed.set_balance(sender, 10_000_000))
+    core::assert(w_undeployed.set_code(address: sender, code: approve_code) == OK)
+    var evm_undep = Evm::new(w_undeployed, Config::bogota_provisional())
+    var f_undep: MemVec<TxFrame> = MemVec::new()
+    let rr_frame = make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(RECENT_ROOT_ADDRESS),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::try_from_span(valid_tuple.span()).unwrap(),
+    )
+    core::assert(is_recent_root_verify_frame<BogotaProvisional>(rr_frame))
+    core::assert(!is_recent_root_verify_frame<HegotaDevnet0>(rr_frame))
+    core::assert(f_undep.try_push(rr_frame).is_ok())
+    core::assert(f_undep.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_undep = evm_undep.transact(TxRequest::frame(FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 0, sender, frames: f_undep,
+        max_fee: 0, max_priority_fee_per_gas: 0, blob_versioned_hashes: MemVec::new(),
+    }), block_env(number: 2, slot_number: 2), mut tr)
+    core::assert(rc_undep.invalid == INVALID_VERIFY_FRAME)
+
+    // 2. Deploy RECENT_ROOT_CODE and execute the 64-byte write operation from 0x01 during slot 1!
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x01, 10_000_000))
+    core::assert(world.set_balance(sender, 10_000_000))
+    core::assert(world.set_code(address: sender, code: approve_code) == OK)
+    core::assert(world.set_code(address: RECENT_ROOT_ADDRESS, code: recent_root_code.span()) == OK)
+    var evm = Evm::new(world, Config::bogota_provisional())
+
+    var write_data = MemBuffer::new(64)
+    write_data.write_word(offset: 0, value: 0)  // salt = 0
+    write_data.write_word(offset: 32, value: 2) // root = 2
+    let write_tx = TxEnv {
+        kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender: 0x01, to: RECENT_ROOT_ADDRESS,
+        creates: false, nonce: 0, gas_limit: 300_000, gas_price: 0, max_priority_fee_per_gas: 0,
+        max_fee_per_blob_gas: 0, value: 0,
+    }
+    let rc_write = evm.transact(
+        TxRequest::new(write_tx, data: InputData::copy_bytes(write_data.span())),
+        block_env(number: 1, slot_number: 1), mut tr,
+    )
+    core::assert(rc_write.invalid == VALID && rc_write.status == OK)
+    // Verify the deployed bytecode wrote the EXACT EIP-8272 reference vector entry_hash at storage_key!
+    core::assert(evm.world().storage_load(RECENT_ROOT_ADDRESS, expected_storage_key) == expected_entry_hash)
+
+    // 3. Same slot (slot_number == 1): MUST reject (`slot < current_slot` fails -> INVALID_VERIFY_FRAME).
+    var f_same: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_same.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(RECENT_ROOT_ADDRESS),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::try_from_span(valid_tuple.span()).unwrap(),
+    )).is_ok())
+    core::assert(f_same.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_same = evm.transact(TxRequest::frame(FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 0, sender, frames: f_same,
+        max_fee: 0, max_priority_fee_per_gas: 0, blob_versioned_hashes: MemVec::new(),
+    }), block_env(number: 1, slot_number: 1), mut tr)
+    core::assert(rc_same.invalid == INVALID_VERIFY_FRAME)
+
+    // 4. Next slot (slot_number == 2, age 1): ACCEPTED!
+    var f_ok: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_ok.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(RECENT_ROOT_ADDRESS),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::try_from_span(valid_tuple.span()).unwrap(),
+    )).is_ok())
+    core::assert(f_ok.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_ok = evm.transact(TxRequest::frame(FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 0, sender, frames: f_ok,
+        max_fee: 0, max_priority_fee_per_gas: 0, blob_versioned_hashes: MemVec::new(),
+    }), block_env(number: 2, slot_number: 2), mut tr)
+    core::assert(rc_ok.invalid == VALID && rc_ok.status == OK)
+    core::assert(rc_ok.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc_ok.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+
+    // 5. Max usable age (slot_number == 8192, age 8191 == RECENT_ROOT_USABLE_WINDOW): ACCEPTED!
+    var f_edge: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_edge.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(RECENT_ROOT_ADDRESS),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::try_from_span(valid_tuple.span()).unwrap(),
+    )).is_ok())
+    core::assert(f_edge.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_edge = evm.transact(TxRequest::frame(FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 1, sender, frames: f_edge,
+        max_fee: 0, max_priority_fee_per_gas: 0, blob_versioned_hashes: MemVec::new(),
+    }), block_env(number: 3, slot_number: 8192), mut tr)
+    core::assert(rc_edge.invalid == VALID && rc_edge.status == OK)
+
+    // 6. Expired age (slot_number == 8193, age 8192 > 8191): REJECTED!
+    var f_exp: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_exp.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(RECENT_ROOT_ADDRESS),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::try_from_span(valid_tuple.span()).unwrap(),
+    )).is_ok())
+    core::assert(f_exp.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_exp = evm.transact(TxRequest::frame(FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 2, sender, frames: f_exp,
+        max_fee: 0, max_priority_fee_per_gas: 0, blob_versioned_hashes: MemVec::new(),
+    }), block_env(number: 4, slot_number: 8193), mut tr)
+    core::assert(rc_exp.invalid == INVALID_VERIFY_FRAME)
+
+    // 7. Wrong root at valid slot (slot_number == 2): REJECTED!
+    var f_wrong: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_wrong.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 0, target: Option::Some(RECENT_ROOT_ADDRESS),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::try_from_span(wrong_root_tuple.span()).unwrap(),
+    )).is_ok())
+    core::assert(f_wrong.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_wrong = evm.transact(TxRequest::frame(FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 2, sender, frames: f_wrong,
+        max_fee: 0, max_priority_fee_per_gas: 0, blob_versioned_hashes: MemVec::new(),
+    }), block_env(number: 2, slot_number: 2), mut tr)
+    core::assert(rc_wrong.invalid == INVALID_VERIFY_FRAME)
+}

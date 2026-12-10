@@ -1,0 +1,784 @@
+// EIP-8141 frame transaction inclusion, frame loop, default VERIFY code,
+// PROOF execution, atomic batches and settlement (matching Lean
+// FrameInclusion.lean and FrameProcess.lean, with EIP-8246 SELFDESTRUCT
+// settlement aligned to EIP-8141).
+use core::{MemBuffer, MemVec, Option, Result}
+use fevm_precompiles::is_precompile
+use ingot::fork::Rules
+use ingot::frame::{
+    APPROVE_EXECUTION,
+    APPROVE_NONE,
+    APPROVE_PAYMENT,
+    APPROVE_SCOPE_MASK,
+    ENTRY_POINT,
+    FRAME_MODE_ASSERT,
+    FRAME_MODE_PROOF,
+    FRAME_MODE_SENDER,
+    FRAME_MODE_VERIFY,
+    FRAME_STATUS_FAILURE,
+    FRAME_STATUS_SKIPPED,
+    FRAME_STATUS_SUCCESS,
+    FrameContext,
+    FrameFees,
+    FrameReceipt,
+    FrameReceiptHeader,
+    FrameTx,
+    FrameValidation,
+    MAX_FRAMES,
+    MAX_NONCE_SEQ,
+    NONCE_MANAGER,
+    PROOF_CLAIM_LEN,
+    SECP256K1_VERIFIER,
+    frame_disbursement,
+    frame_fees,
+    is_protocol_verifier,
+    nonce_slot,
+    prove_with_protocol_verifiers,
+    settle_frame_gas,
+    validate_frame_tx,
+}
+use ingot::gas::{NEW_ACCOUNT, StateGas, account_access}
+use ingot::logs::LogBuffer
+use ingot::processor::{Capacity, Receipt, TxRequest}
+use ingot::source::StateSource
+use ingot::state::address_word
+use ingot::status::{
+    ERR_HOST_ALLOCATION,
+    ERR_REVERT,
+    INVALID_BLOB_GAS,
+    INVALID_CLAIM,
+    INVALID_FEE_CAP,
+    INVALID_GAS_LIMIT,
+    INVALID_NO_PAYER,
+    INVALID_NONCE,
+    INVALID_SENDER_NOT_APPROVED,
+    INVALID_TX_TYPE,
+    INVALID_VERIFY_FRAME,
+    OK,
+    VALID,
+    is_evm_outcome,
+}
+use ingot::trace::{CallEnd, CallStart, Tracer}
+use ingot::transaction::{Checkpoint, Transaction}
+use ingot::types::{BlockEnv, CallEnv, Config, InputData}
+use ingot::vm::{Vm, run_precompile, transfer}
+
+/// Result of frame transaction inclusion checks (`FrameInclusion.lean`).
+pub struct FrameIncluded {
+    pub validation: FrameValidation,
+    pub fees: FrameFees,
+}
+impl Copy for FrameIncluded {}
+
+/// Why frame transaction inclusion stopped: an invalid transaction code, or a
+/// host failure status (such as `ERR_HOST_ALLOCATION` or `ERR_STATE_UNAVAILABLE`).
+pub(ingot) enum FrameInclusionError {
+    Invalid(i32),
+    Host(i32),
+}
+impl Copy for FrameInclusionError {}
+
+fn empty_frame_receipt(invalid: i32, status: i32) -> Receipt {
+    Receipt {
+        invalid,
+        status,
+        gas_used: 0,
+        cumulative_gas_used: 0,
+        gas_refunded: 0,
+        execution_gas_used: 0,
+        state_gas_used: 0,
+        created: Option::None,
+        output: MemBuffer::empty(),
+        logs: LogBuffer::new(),
+        payer: Option::None,
+        frame_receipts: MemVec::new(),
+    }
+}
+
+fn failed_frame_receipt(_ execution_gas: u64) -> FrameReceipt {
+    FrameReceipt { status: FRAME_STATUS_FAILURE, execution_gas, state_gas: 0, logs: LogBuffer::new() }
+}
+
+fn skipped_frame_receipt() -> FrameReceipt {
+    FrameReceipt { status: FRAME_STATUS_SKIPPED, execution_gas: 0, state_gas: 0, logs: LogBuffer::new() }
+}
+
+/// Checks whether a frame transaction may enter a block (`FrameInclusion.lean`).
+/// Order: fork, static rules, block gas/state/blob capacity, fee budget, sender nonce.
+pub(ingot) fn check_frame_inclusion<F: Rules, S: StateSource>(
+    _ tx: mut Transaction<S>,
+    _ frame_opt: Option<FrameTx>,
+    _ block: BlockEnv,
+    _ config: Config,
+    _ available: Capacity,
+) -> Result<FrameInclusionError, FrameIncluded> {
+    if !F::FRAME_TX { return Result::Err(FrameInclusionError::Invalid(INVALID_TX_TYPE)) }
+    let Option::Some(ref frame_tx) = frame_opt else {
+        return Result::Err(FrameInclusionError::Invalid(INVALID_TX_TYPE))
+    }
+    let validation = match validate_frame_tx<F>(frame_tx, chain_id: block.chainid, config) {
+        Result::Ok(v) => v,
+        Result::Err(code) => if code < 0 {
+            return Result::Err(FrameInclusionError::Host(ERR_HOST_ALLOCATION))
+        } else {
+            return Result::Err(FrameInclusionError::Invalid(code))
+        },
+    }
+    let exec_sum = validation.intrinsic.execution + validation.execution_limits
+    let exec_res = if exec_sum > validation.intrinsic.calldata_floor {
+        exec_sum
+    } else {
+        validation.intrinsic.calldata_floor
+    }
+    let state_res = validation.state_limits
+    if exec_res > available.gas as u128 || state_res > available.state_gas as u128 {
+        return Result::Err(FrameInclusionError::Invalid(INVALID_GAS_LIMIT))
+    }
+    if frame_tx.blob_gas() > available.blob_gas {
+        return Result::Err(FrameInclusionError::Invalid(INVALID_BLOB_GAS))
+    }
+    let fees = match frame_fees(frame_tx, max_gas: validation.max_gas, base_fee: block.basefee,
+                                blob_base_fee: block.blobbasefee) {
+        Option::Some(fees) => fees,
+        Option::None => if config.check_base_fee {
+            return Result::Err(FrameInclusionError::Invalid(INVALID_FEE_CAP))
+        } else {
+            FrameFees { max_cost: 0, gas_price: 0 }
+        },
+    }
+    let sender = address_word(frame_tx.sender)
+    if F::KEYED_NONCES && frame_tx.nonce_keys.len() != 0 {
+        let loaded = tx.load_account(NONCE_MANAGER)
+        if loaded != OK { return Result::Err(FrameInclusionError::Host(loaded)) }
+        for i in 0..frame_tx.nonce_keys.len() {
+            let slot = nonce_slot(sender, key: frame_tx.nonce_keys[i])
+            let slot_loaded = tx.load_slot(address: NONCE_MANAGER, slot)
+            if slot_loaded != OK { return Result::Err(FrameInclusionError::Host(slot_loaded)) }
+            let current = tx.storage_load(address: NONCE_MANAGER, slot)
+            if frame_tx.nonce == MAX_NONCE_SEQ {
+                if current != 0 { return Result::Err(FrameInclusionError::Invalid(INVALID_NONCE)) }
+            } else if current != frame_tx.nonce as u256 {
+                return Result::Err(FrameInclusionError::Invalid(INVALID_NONCE))
+            }
+        }
+    } else {
+        let loaded = tx.load_account(sender)
+        if loaded != OK { return Result::Err(FrameInclusionError::Host(loaded)) }
+        if tx.nonce(sender) != frame_tx.nonce as u256 {
+            return Result::Err(FrameInclusionError::Invalid(INVALID_NONCE))
+        }
+    }
+    Result::Ok(FrameIncluded { validation, fees })
+}
+
+// Runs a PROOF frame's claim check (protocol verifier or pure contract verifier).
+// Leaves no warm accesses or state changes; BAL reads stay recorded.
+fn prove_claim<F: Rules, S: StateSource, T: Tracer>(
+    _ tx: mut Transaction<S>,
+    index: usize,
+    target: u256,
+    budget: u64,
+    _ block: BlockEnv,
+    gas_price: u256,
+    _ tracer: mut T,
+) -> Result<i32, bool> {
+    let warm_in_proof = is_precompile(target) || is_protocol_verifier(target)
+    let access = account_access<F>(warm: warm_in_proof)
+    if budget < access { return Result::Ok(false) }
+    let gas = budget - access
+    let (key, message, proof_buf) = match tx.frame_context() {
+        Option::Some(ref ctx) => {
+            let frame = ref ctx.tx.frames[index]
+            let (k, m) = frame.resolve_claim(sig_hash: ctx.sig_hash)
+            let len = frame.data.len()
+            let proof_len = if len >= PROOF_CLAIM_LEN { len - PROOF_CLAIM_LEN } else { 0 }
+            let Option::Some(buf) = MemBuffer::try_from_span(frame.data.slice(offset: PROOF_CLAIM_LEN, len: proof_len)) else {
+                return Result::Err(ERR_HOST_ALLOCATION)
+            }
+            (k, m, buf)
+        },
+        Option::None => return Result::Ok(false),
+    }
+    if is_protocol_verifier(target) {
+        return Result::Ok(prove_with_protocol_verifiers<F>(verifiers: tx.proof_verifiers(), address: target, key, message,
+                                                           proof: proof_buf.span(), gas))
+    }
+    let read_status = tx.record_read(target)
+    if read_status != OK { return Result::Err(read_status) }
+    if is_precompile(target) { return Result::Ok(false) }
+    let loaded = tx.load_account(target)
+    if loaded != OK { return Result::Err(loaded) }
+    if !tx.has_code(target) { return Result::Ok(false) }
+    let code_loaded = tx.load_code(target)
+    if code_loaded != OK { return Result::Err(code_loaded) }
+    if tx.execution_delegate<F>(target).is_some() { return Result::Ok(false) }
+    // Contract verifier input: key (32) || resolved_message (32) || proof.
+    var input_buf = MemBuffer::empty()
+    if !input_buf.try_resize(PROOF_CLAIM_LEN + proof_buf.len()) { return Result::Err(ERR_HOST_ALLOCATION) }
+    input_buf.write_word(offset: 0, value: key)
+    input_buf.write_word(offset: 32, value: message)
+    if proof_buf.len() != 0 {
+        input_buf.slice(offset: PROOF_CLAIM_LEN, len: proof_buf.len()).copy_from(proof_buf.span())
+    }
+    let calldata = InputData::new(input_buf, status: OK)
+    let checkpoint = tx.checkpoint(is_static: true)
+    let call = CallEnv {
+        address: target,
+        caller: ENTRY_POINT,
+        origin: ENTRY_POINT,
+        callvalue: 0,
+        gasprice: gas_price,
+        gas_limit: gas,
+        is_static: true,
+    }
+    var vm = Vm::new()
+    vm.reset(gas, state_gas: StateGas::pool(0))
+    tracer.enter(CallStart { kind: 0xfa, depth: 0, from: ENTRY_POINT, to: target, value: 0, gas },
+                 input: calldata.bytes())
+    vm.run_root<F>(tx.program(target), calldata, call, block, mut tx, mut tracer, creates: false)
+    tracer.leave(CallEnd { depth: 0, status: vm.status, gas: vm.gas_remaining }, output: vm.output.span())
+    // Always revert PROOF frame checkpoint so no warm accesses leak to later frames;
+    // BAL reads are never undone by revert.
+    tx.revert(checkpoint)
+    if !is_evm_outcome(vm.status) { return Result::Err(vm.status) }
+    Result::Ok(vm.status == OK)
+}
+
+// Runs EIP-8141 default VERIFY code for a codeless non-precompile non-verifier target.
+fn run_default_verify<F: Rules, S: StateSource>(
+    _ tx: mut Transaction<S>,
+    target: u256,
+    tx_sender: u256,
+    flags: u8,
+    data_len: usize,
+    sig_hash: u256,
+    max_cost: u256,
+    warm: bool,
+    access: u64,
+    budget: u64,
+    state_budget: u64,
+) -> Result<i32, FrameReceipt> {
+    let scope = flags & APPROVE_SCOPE_MASK
+    if scope == APPROVE_NONE || data_len != 0 {
+        return Result::Ok(failed_frame_receipt(access))
+    }
+    let claimed = match tx.frame_context() {
+        Option::Some(ref ctx) => ctx.has_claim(verifier: SECP256K1_VERIFIER, key: target, message: sig_hash),
+        Option::None => false,
+    }
+    if !claimed {
+        return Result::Ok(failed_frame_receipt(access))
+    }
+    let payment = scope & APPROVE_PAYMENT != APPROVE_NONE
+    let execution = scope & APPROVE_EXECUTION != APPROVE_NONE
+    let refused = (execution && (tx.sender_approved() || target != tx_sender))
+        || (payment && (tx.payer().is_some() || !(tx.sender_approved() || execution)
+            || tx.balance(target) < max_cost))
+    if refused {
+        return Result::Ok(failed_frame_receipt(access))
+    }
+    let approval = if payment {
+        let Option::Some(approval) = tx.frame_payment<F>(sender: tx_sender, state_budget)? else {
+            return Result::Ok(failed_frame_receipt(budget))
+        }
+        Option::Some(approval)
+    } else {
+        Option::None
+    }
+    let cp = tx.checkpoint(is_static: true)
+    var status = tx.access_account(target, warm)
+    if status == OK && execution { status = tx.set_sender_approved() }
+    var state_charge: u64 = 0
+    if status == OK && let Option::Some(approval) = approval {
+        state_charge = approval.state_gas
+        status = tx.approve_payment_for_frame(approval, sender: tx_sender, payer: target, max_cost)
+    }
+    if status != OK {
+        tx.revert(cp)
+        return Result::Err(status)
+    }
+    tx.commit(cp)
+    Result::Ok(FrameReceipt {
+        status: FRAME_STATUS_SUCCESS,
+        execution_gas: access,
+        state_gas: state_charge,
+        logs: LogBuffer::new(),
+    })
+}
+
+// Restore state gas for receipts kept by the checkpoint and clear the rolled-back logs.
+fn rollback_frame_receipts<S: StateSource>(_ tx: mut Transaction<S>, _ receipts: mut MemVec<FrameReceipt>,
+                           first: usize, saved: [u64; MAX_FRAMES]) {
+    for index in 0..receipts.len() {
+        let state_gas = if index < first { saved[index] } else { 0 }
+        let receipt = mut receipts[index]
+        receipt.state_gas = state_gas
+        if index >= first { receipt.logs = LogBuffer::new() }
+        if let Option::Some(mut ctx) = tx.frame_context_mut() {
+            ctx.receipts[index].state_gas = state_gas
+        }
+    }
+}
+
+// Executes one frame at `index` (matching `FrameProcess.lean` `executeFrame`).
+fn execute_frame<F: Rules, S: StateSource, T: Tracer>(
+    _ tx: mut Transaction<S>,
+    index: usize,
+    _ block: BlockEnv,
+    gas_price: u256,
+    _ tracer: mut T,
+) -> Result<i32, FrameReceipt> {
+    let (mode, flags, target, tx_sender, budget, state_budget, value, data_len, sig_hash, max_cost) =
+        match tx.frame_context() {
+            Option::Some(ref ctx) => {
+                let frame = ref ctx.tx.frames[index]
+                let sender = address_word(ctx.tx.sender)
+                (frame.mode, frame.flags, frame.resolve_target(sender), sender, frame.execution_limit,
+                 frame.state_limit, frame.value, frame.data.len(), ctx.sig_hash, ctx.max_cost)
+            },
+            Option::None => return Result::Err(ERR_HOST_ALLOCATION),
+        }
+    if mode == FRAME_MODE_PROOF {
+        let holds = prove_claim<F>(mut tx, index, target, budget, block, gas_price, mut tracer)?
+        return Result::Ok(FrameReceipt {
+            status: if holds { FRAME_STATUS_SUCCESS } else { FRAME_STATUS_FAILURE },
+            execution_gas: budget,
+            state_gas: 0,
+            logs: LogBuffer::new(),
+        })
+    }
+    let warm = tx.account_is_warm(target)
+    let access = account_access<F>(warm)
+    if budget < access {
+        return Result::Ok(failed_frame_receipt(budget))
+    }
+    let read_status = tx.record_read(target)
+    if read_status != OK { return Result::Err(read_status) }
+    let target_loaded = tx.load_account(target)
+    if target_loaded != OK { return Result::Err(target_loaded) }
+    // Default VERIFY code when target has no code (and is neither precompile nor protocol verifier).
+    if mode == FRAME_MODE_VERIFY && !is_precompile(target) && !is_protocol_verifier(target)
+        && !tx.has_code(target)
+    {
+        return run_default_verify<F>(
+            mut tx, target, tx_sender, flags, data_len, sig_hash, max_cost, warm, access, budget, state_budget,
+        )
+    }
+    let origin = if mode == FRAME_MODE_SENDER { tx_sender } else { ENTRY_POINT }
+    if value != 0 {
+        let orig_read = tx.record_read(origin)
+        if orig_read != OK { return Result::Err(orig_read) }
+        let orig_loaded = tx.load_account(origin)
+        if orig_loaded != OK { return Result::Err(orig_loaded) }
+        if tx.balance(origin) < value {
+            return Result::Ok(failed_frame_receipt(access))
+        }
+    }
+    let frame_data = match tx.frame_context() {
+        Option::Some(ref ctx) => InputData::copy_bytes(ctx.tx.frames[index].data.span()),
+        Option::None => return Result::Err(ERR_HOST_ALLOCATION),
+    }
+    if frame_data.status != OK { return Result::Err(frame_data.status) }
+    let is_static_frame = mode == FRAME_MODE_VERIFY || (F::TX_ASSERTIONS && mode == FRAME_MODE_ASSERT)
+    let cp = tx.checkpoint(is_static: is_static_frame)
+    let warm_status = tx.access_account(target, warm)
+    if warm_status != OK {
+        tx.revert(cp)
+        return Result::Err(warm_status)
+    }
+    var gas = budget - access
+    var state_gas = StateGas::pool(state_budget)
+    // Entry charge 1: NEW_ACCOUNT state gas for nonzero value to empty target.
+    if value != 0 && tx.is_empty(target) && !state_gas.charge(mut gas, NEW_ACCOUNT) {
+        tx.revert(cp)
+        return Result::Ok(failed_frame_receipt(budget))
+    }
+    // Entry charge 2: EIP-7702 delegation resolution (ignored at protocol verifiers).
+    let delegate = if is_protocol_verifier(target) {
+        Option::None
+    } else {
+        let code_loaded = tx.load_code(target)
+        if code_loaded != OK {
+            tx.revert(cp)
+            return Result::Err(code_loaded)
+        }
+        tx.execution_delegate<F>(target)
+    }
+    if let Option::Some(del) = delegate {
+        let del_warm = tx.account_is_warm(del)
+        let del_cost = account_access<F>(warm: del_warm)
+        if gas < del_cost {
+            tx.revert(cp)
+            return Result::Ok(failed_frame_receipt(budget))
+        }
+        gas -= del_cost
+        let del_status = tx.access_account(del, warm: del_warm)
+        if del_status != OK {
+            tx.revert(cp)
+            return Result::Err(del_status)
+        }
+    }
+    // Transfer value or touch target (matching processMessage).
+    let moved = if value != 0 { transfer<F>(mut tx, from: origin, to: target, value) } else { tx.touch_unmarked(target) }
+    if moved != OK {
+        tx.revert(cp)
+        return Result::Err(moved)
+    }
+    // Direct call to a protocol verifier halts exceptionally.
+    if delegate.is_none() && is_protocol_verifier(target) {
+        tx.revert(cp)
+        return Result::Ok(failed_frame_receipt(budget))
+    }
+    // Direct call to a precompile.
+    if delegate.is_none() && is_precompile(target) {
+        let res = run_precompile<F>(address: target, input: frame_data, gas, mut tx)
+        if !is_evm_outcome(res.status) {
+            tx.revert(cp)
+            return Result::Err(res.status)
+        }
+        if res.status == OK {
+            tx.commit(cp)
+            return Result::Ok(FrameReceipt {
+                status: FRAME_STATUS_SUCCESS,
+                execution_gas: budget - res.gas_remaining,
+                state_gas: state_budget - state_gas.reservoir,
+                logs: tx.take_logs(),
+            })
+        }
+        tx.revert(cp)
+        return Result::Ok(failed_frame_receipt(budget))
+    }
+    let runs_code = match delegate {
+        Option::Some(del) => !is_precompile(del) && !is_protocol_verifier(del) && tx.has_code(del),
+        Option::None => tx.has_code(target),
+    }
+    if !runs_code {
+        tx.commit(cp)
+        return Result::Ok(FrameReceipt {
+            status: FRAME_STATUS_SUCCESS,
+            execution_gas: budget - gas,
+            state_gas: state_budget - state_gas.reservoir,
+            logs: tx.take_logs(),
+        })
+    }
+    let code_addr = delegate.unwrap_or(default: target)
+    let read = tx.load_code(code_addr)
+    if read != OK {
+        tx.revert(cp)
+        return Result::Err(read)
+    }
+    let call = CallEnv {
+        address: target,
+        caller: origin,
+        origin,
+        callvalue: value,
+        gasprice: gas_price,
+        gas_limit: gas,
+        is_static: is_static_frame,
+    }
+    var vm = Vm::new()
+    vm.reset(gas, state_gas)
+    tracer.enter(CallStart { kind: if is_static_frame { 0xfa } else { 0xf1 }, depth: 0,
+                             from: origin, to: target, value, gas }, input: frame_data.bytes())
+    vm.run_root<F>(tx.program(code_addr), frame_data, call, block, mut tx, mut tracer, creates: false)
+    tracer.leave(CallEnd { depth: 0, status: vm.status, gas: vm.gas_remaining }, output: vm.output.span())
+    if !is_evm_outcome(vm.status) {
+        tx.revert(cp)
+        return Result::Err(vm.status)
+    }
+    if vm.status == OK {
+        tx.commit(cp)
+        Result::Ok(FrameReceipt {
+            status: FRAME_STATUS_SUCCESS,
+            execution_gas: budget - vm.gas_remaining,
+            state_gas: state_budget - vm.state_gas.reservoir,
+            logs: tx.take_logs(),
+        })
+    } else {
+        let gas_left = if vm.status == ERR_REVERT { vm.gas_remaining } else { 0 }
+        tx.revert(cp)
+        Result::Ok(failed_frame_receipt(budget - gas_left))
+    }
+}
+
+fn abort_frame_tx<S: StateSource>(_ tx: mut Transaction<S>, _ batch_cp: own Option<Checkpoint>,
+                  _ prefix_cp: own Option<Checkpoint>, invalid: i32, status: i32) -> Receipt {
+    if let Option::Some(cp) = batch_cp { tx.revert(cp) }
+    if let Option::Some(cp) = prefix_cp { tx.revert(cp) }
+    tx.end(commit: false)
+    empty_frame_receipt(invalid, status)
+}
+
+/// Validates and executes a type 0x06 frame transaction (matching `FrameInclusion.lean`
+/// and `FrameProcess.lean`, plus EIP-8246 `SELFDESTRUCT` settlement via `tx.settle<F>`).
+pub(ingot) fn apply_frame<F: Rules, S: StateSource, T: Tracer>(
+    _ tx: mut Transaction<S>,
+    _ request: TxRequest,
+    _ block: BlockEnv,
+    _ config: Config,
+    _ available: Capacity,
+    _ tracer: mut T,
+    commit: bool,
+) -> Receipt {
+    let included = match check_frame_inclusion<F>(mut tx, request.frame_tx(), block, config, available) {
+        Result::Ok(inc) => inc,
+        Result::Err(FrameInclusionError::Host(status)) => {
+            return empty_frame_receipt(invalid: VALID, status)
+        },
+        Result::Err(FrameInclusionError::Invalid(invalid)) => {
+            return empty_frame_receipt(invalid, status: OK)
+        },
+    }
+    let Option::Some(ref frame_tx) = request.frame_tx() else {
+        return empty_frame_receipt(invalid: INVALID_TX_TYPE, status: OK)
+    }
+    let Option::Some(cloned_tx) = frame_tx.try_clone() else {
+        return empty_frame_receipt(invalid: VALID, status: ERR_HOST_ALLOCATION)
+    }
+    let sender = address_word(frame_tx.sender)
+    let sender_loaded = tx.load_account(sender)
+    if sender_loaded != OK {
+        return empty_frame_receipt(invalid: VALID, status: sender_loaded)
+    }
+    let legacy_nonce = tx.nonce(sender)
+    let num_frames = frame_tx.frames.len()
+    // Initial warm set: {sender, coinbase} U precompiles (destination == sender avoids warming anything extra).
+    tx.begin(sender, destination: sender, coinbase: block.coinbase, config)
+    // Record BAL read of sender from inclusion check (`FrameInclusion.lean:76`).
+    let read_sender = tx.record_read(sender)
+    if read_sender != OK {
+        tx.end(commit: false)
+        return empty_frame_receipt(invalid: VALID, status: read_sender)
+    }
+    // EIP-8250: record BAL reads of keyed nonce slots in NONCE_MANAGER without EIP-2929 warming.
+    if F::KEYED_NONCES && frame_tx.nonce_keys.len() != 0 {
+        for i in 0..frame_tx.nonce_keys.len() {
+            let slot = nonce_slot(sender, key: frame_tx.nonce_keys[i])
+            let rs = tx.record_storage_read(address: NONCE_MANAGER, slot)
+            if rs != OK {
+                tx.end(commit: false)
+                return empty_frame_receipt(invalid: VALID, status: rs)
+            }
+        }
+    }
+    for i in 0..frame_tx.blob_versioned_hashes.len() {
+        if !tx.add_blob_hash(frame_tx.blob_versioned_hashes[i]) {
+            tx.end(commit: false)
+            return empty_frame_receipt(invalid: VALID, status: ERR_HOST_ALLOCATION)
+        }
+    }
+    tx.set_frame_context(FrameContext {
+        tx: cloned_tx,
+        sig_hash: included.validation.sig_hash,
+        legacy_nonce,
+        max_cost: included.fees.max_cost,
+        index: 0,
+        receipts: MemVec::new(),
+        events: LogBuffer::new(),
+    })
+
+    var receipts: MemVec<FrameReceipt> = MemVec::new()
+    var batch_cp: Option<Checkpoint> = Option::None
+    var batch_first: usize = 0
+    var batch_saved_state_gas: [u64; MAX_FRAMES] = [0; MAX_FRAMES]
+    var batch_saved_events: u64 = 0
+    var prefix_cp: Option<Checkpoint> = Option::None
+    var prefix_first: usize = 0
+    var prefix_saved_state_gas: [u64; MAX_FRAMES] = [0; MAX_FRAMES]
+    var skip = false
+
+    for index in 0..num_frames {
+        let mode = frame_tx.frames[index].mode
+        let batched = frame_tx.frames[index].atomic_batch()
+        if batched && batch_cp.is_none() {
+            batch_cp = Option::Some(tx.checkpoint(is_static: false))
+            batch_first = index
+            for j in 0..receipts.len() { batch_saved_state_gas[j] = receipts[j].state_gas }
+            batch_saved_events = match tx.frame_context() {
+                Option::Some(ref ctx) => ctx.events.len(),
+                Option::None => 0,
+            }
+        }
+        if skip {
+            let skipped = skipped_frame_receipt()
+            let header = FrameReceiptHeader { status: FRAME_STATUS_SKIPPED, execution_gas: 0, state_gas: 0 }
+            if receipts.try_push(skipped).is_err() {
+                return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: VALID, status: ERR_HOST_ALLOCATION)
+            }
+            var pushed = true
+            match tx.frame_context_mut() {
+                Option::Some(mut ctx) => { pushed = ctx.receipts.try_push(header).is_ok() },
+                Option::None => {},
+            }
+            if !pushed {
+                return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: VALID, status: ERR_HOST_ALLOCATION)
+            }
+            if !batched { skip = false }
+            continue
+        }
+        if mode == FRAME_MODE_SENDER && !tx.sender_approved() {
+            return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: INVALID_SENDER_NOT_APPROVED, status: OK)
+        }
+        tx.clear_transient()
+        match tx.frame_context_mut() {
+            Option::Some(mut ctx) => { ctx.index = index },
+            Option::None => {},
+        }
+        let receipt = match execute_frame<F>(mut tx, index, block, gas_price: included.fees.gas_price, mut tracer) {
+            Result::Ok(r) => r,
+            Result::Err(err) => return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: VALID, status: err),
+        }
+        if mode == FRAME_MODE_PROOF && receipt.status == FRAME_STATUS_FAILURE {
+            return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: INVALID_CLAIM, status: OK)
+        }
+        if mode == FRAME_MODE_VERIFY && receipt.status == FRAME_STATUS_FAILURE {
+            return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: INVALID_VERIFY_FRAME, status: OK)
+        }
+        // Apply cross-frame SSTORE state-gas refills to earlier receipts.
+        let refunds = tx.frame_refunds()
+        for j in 0..receipts.len() {
+            if j < MAX_FRAMES && refunds[j] != 0 {
+                let r = mut receipts[j]
+                r.state_gas = if r.state_gas >= refunds[j] { r.state_gas - refunds[j] } else { 0 }
+                match tx.frame_context_mut() {
+                    Option::Some(mut ctx) => {
+                        let h = mut ctx.receipts[j]
+                        h.state_gas = r.state_gas
+                    },
+                    Option::None => {},
+                }
+            }
+        }
+        tx.reset_frame_refunds()
+        let header = FrameReceiptHeader {
+            status: receipt.status, execution_gas: receipt.execution_gas, state_gas: receipt.state_gas,
+        }
+        if receipts.try_push(receipt).is_err() {
+            return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: VALID, status: ERR_HOST_ALLOCATION)
+        }
+        var pushed = true
+        match tx.frame_context_mut() {
+            Option::Some(mut ctx) => {
+                pushed = ctx.receipts.try_push(header).is_ok()
+                if pushed && F::TX_ASSERTIONS && receipts[receipts.len() - 1].logs.len() != 0 {
+                    pushed = ctx.events.extend_from(receipts[receipts.len() - 1].logs)
+                }
+            },
+            Option::None => {},
+        }
+        if !pushed {
+            return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: VALID, status: ERR_HOST_ALLOCATION)
+        }
+        // EIP-7906: a failed ASSERT frame reverts the execution body to prefixEnd and skips the rest.
+        if F::TX_ASSERTIONS && mode == FRAME_MODE_ASSERT && header.status == FRAME_STATUS_FAILURE {
+            if let Option::Some(cp) = prefix_cp.take() {
+                tx.revert(cp)
+                tx.reset_frame_refunds()
+                rollback_frame_receipts(mut tx, mut receipts, first: prefix_first, saved: prefix_saved_state_gas)
+            }
+            for _rem in (index + 1)..num_frames {
+                if receipts.try_push(skipped_frame_receipt()).is_err() {
+                    return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: VALID, status: ERR_HOST_ALLOCATION)
+                }
+            }
+            break
+        }
+        // Atomic batch commit or rollback.
+        if batch_cp.is_some() {
+            let ends = !batched
+            if header.status == FRAME_STATUS_FAILURE {
+                let cp = batch_cp.take().unwrap()
+                tx.revert(cp)
+                tx.reset_frame_refunds()
+                match tx.frame_context_mut() {
+                    Option::Some(mut ctx) => { ctx.events.truncate(batch_saved_events) },
+                    Option::None => {},
+                }
+                rollback_frame_receipts(mut tx, mut receipts, first: batch_first, saved: batch_saved_state_gas)
+                if !ends { skip = true }
+            } else if ends {
+                tx.commit(batch_cp.take().unwrap())
+            }
+        }
+        // EIP-7906: the validation prefix ends with the first frame after which a payer is set.
+        if F::TX_ASSERTIONS && prefix_cp.is_none() && tx.payer().is_some() {
+            prefix_cp = Option::Some(tx.checkpoint(is_static: false))
+            prefix_first = index + 1
+            for j in 0..receipts.len() { prefix_saved_state_gas[j] = receipts[j].state_gas }
+        }
+    }
+
+    if let Option::Some(cp) = prefix_cp.take() { tx.commit(cp) }
+
+    let Option::Some(payer) = tx.payer() else {
+        return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: INVALID_NO_PAYER, status: OK)
+    }
+
+    var unused: u128 = 0
+    var state_gas_sum: u128 = 0
+    for i in 0..num_frames {
+        let f = ref frame_tx.frames[i]
+        let r = ref receipts[i]
+        unused += (f.execution_limit - r.execution_gas) as u128 + (f.state_limit - r.state_gas) as u128
+        state_gas_sum += r.state_gas as u128
+    }
+    let pos_refund: u128 = if tx.refund() > 0 { tx.refund().downcast_unchecked() } else { 0 }
+    let settlement = settle_frame_gas(
+        standard_gas_limit: included.validation.standard_gas_limit,
+        calldata_floor: included.validation.intrinsic.calldata_floor,
+        unused,
+        refund: pos_refund,
+        state_gas: state_gas_sum,
+    )
+    let split = frame_disbursement(
+        frame_tx,
+        max_cost: included.fees.max_cost,
+        gas_used: settlement.gas_used,
+        base_fee: block.basefee,
+        blob_base_fee: block.blobbasefee,
+    )
+    var paid = tx.credit(address: payer, amount: split.payer_refund)
+    if paid == OK { paid = tx.load_account(block.coinbase) }
+    if paid == OK {
+        paid = tx.credit(address: address_word(block.coinbase), amount: split.priority_fee)
+    }
+    if paid != OK {
+        return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: VALID, status: paid)
+    }
+
+    // Concatenate per-frame logs in order for block bloom and deposit collection.
+    var all_logs = LogBuffer::new()
+    for i in 0..receipts.len() {
+        if !all_logs.extend_from(receipts[i].logs) {
+            return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: VALID, status: ERR_HOST_ALLOCATION)
+        }
+    }
+
+    if commit {
+        if !tx.record_changes<F>() {
+            return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: VALID, status: ERR_HOST_ALLOCATION)
+        }
+        // Deliberate proposal-aligned settlement: clears same-tx created SELFDESTRUCT
+        // accounts (keeping balance per EIP-8246) and removes empty touched accounts.
+        tx.settle<F>()
+        tx.end(commit: true)
+    } else {
+        tx.end(commit: false)
+    }
+
+    let gas_used: u64 = settlement.gas_used.downcast_unchecked()
+    Receipt {
+        invalid: VALID,
+        status: OK,
+        gas_used,
+        cumulative_gas_used: gas_used,
+        gas_refunded: settlement.gas_refunded.downcast_unchecked(),
+        execution_gas_used: settlement.execution_gas.downcast_unchecked(),
+        state_gas_used: settlement.state_gas.downcast_unchecked(),
+        created: Option::None,
+        output: MemBuffer::empty(),
+        logs: all_logs,
+        payer: Option::Some(payer),
+        frame_receipts: receipts,
+    }
+}

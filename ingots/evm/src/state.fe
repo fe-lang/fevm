@@ -3,6 +3,7 @@ use core::default::Default
 use swisstable::{Lookup, SwissKey, SwissTable, hash_u256}
 use ingot::constants::MAX_U256
 use keccak::{ByteSource, keccak256_word}
+use ingot::fork::Rules
 use ingot::source::AccountState
 use ingot::status::{ERR_BALANCE_OVERFLOW, ERR_HOST_ALLOCATION, OK}
 use ingot::types::{Program, jumpdest_map_len, mark_jumpdests}
@@ -78,21 +79,61 @@ impl Copy for Written {}
 // EVM account operands use only their low 160 bits.
 pub fn address_word(_ word: u256) -> u256 { word & 0xffffffffffffffffffffffffffffffffffffffff }
 
-/// The EIP-7702 delegation designator `0xef0100 || delegate`.
-pub fn designator(_ delegate: u256) -> [u8; 23] {
-    var code: [u8; 23] = [0; 23]
-    code[0] = 0xef
-    code[1] = 0x01
+/// Bit 160 of an indicator word, which is set for the marker `0xef0101` (EIP-7851), the indicator
+/// that disables its account's ECDSA key. The low 160 bits of the word are the delegate.
+pub const ECDSA_DISABLED_BIT: u256 = 1 << 160
+
+// EIP-7851, Specification: the enabled and disabled delegation indicators.
+pub const DELEGATION_LEN: usize = 23
+pub const DELEGATION_PREFIX_ENABLED: [u8; 3] = [0xef, 0x01, 0x00]
+pub const DELEGATION_PREFIX_DISABLED: [u8; 3] = [0xef, 0x01, 0x01]
+
+fn has_delegation_prefix(_ code: MemSpan, _ prefix: [u8; 3]) -> bool {
+    code[0] == prefix[0] && code[1] == prefix[1] && code[2] == prefix[2]
+}
+
+/// The delegation indicator of an indicator word: `0xef0100 || delegate` (EIP-7702), or
+/// `0xef0101 || delegate` (EIP-7851) when the word has `ECDSA_DISABLED_BIT`.
+pub fn designator(_ delegate: u256) -> [u8; DELEGATION_LEN] {
+    var code: [u8; DELEGATION_LEN] = [0; DELEGATION_LEN]
+    let prefix = if delegate & ECDSA_DISABLED_BIT != 0 { DELEGATION_PREFIX_DISABLED } else { DELEGATION_PREFIX_ENABLED }
+    for i in 0..prefix.len() { code[i] = prefix[i] }
     for i in 0..20 { code[3 + i] = (delegate >> ((19 - i) * 8) as u256).downcast_truncate() }
     code
 }
 
 /// The account an EIP-7702 delegation designator delegates to, if `code` is one.
 pub fn delegation(_ code: MemSpan) -> Option<u256> {
-    if code.len() != 23 || code[0] != 0xef || code[1] != 0x01 || code[2] != 0 { return Option::None }
+    if code.len() != DELEGATION_LEN || !has_delegation_prefix(code, DELEGATION_PREFIX_ENABLED) { return Option::None }
     var delegate: u256 = 0
-    for i in 3..23 { delegate = (delegate << 8) | code[i] as u256 }
+    for i in DELEGATION_PREFIX_ENABLED.len()..DELEGATION_LEN { delegate = (delegate << 8) | code[i] as u256 }
     Option::Some(delegate)
+}
+
+/// The indicator word of `code` if it is a delegation indicator of either marker, `0xef0100 || delegate`
+/// or `0xef0101 || delegate`, and none for any other code. The word has `ECDSA_DISABLED_BIT` for the second.
+pub fn indicator(_ code: MemSpan) -> Option<u256> {
+    if code.len() != DELEGATION_LEN { return Option::None }
+    let disabled = has_delegation_prefix(code, DELEGATION_PREFIX_DISABLED)
+    if !disabled && !has_delegation_prefix(code, DELEGATION_PREFIX_ENABLED) { return Option::None }
+    var word: u256 = 0
+    for i in DELEGATION_PREFIX_ENABLED.len()..DELEGATION_LEN { word = (word << 8) | code[i] as u256 }
+    if disabled { word |= ECDSA_DISABLED_BIT }
+    Option::Some(word)
+}
+
+/// The account that `code` delegates to when it runs, if it is a delegation indicator under `F`: from
+/// EIP-7851 an indicator of either marker, before it only `0xef0100 || delegate`. The sender check,
+/// EIP-7702 authorizations and ECRECOVER use `delegation`, which recognizes `0xef0100 || delegate`.
+pub fn execution_delegate<F: Rules>(_ code: MemSpan) -> Option<u256> {
+    if F::SETSELFDELEGATE {
+        match indicator(code) {
+            Option::Some(word) => Option::Some(address_word(word)),
+            Option::None => Option::None,
+        }
+    } else {
+        delegation(code)
+    }
 }
 
 pub struct StorageKey { pub address: u256, pub slot: u256 }
@@ -469,6 +510,17 @@ impl WorldState {
         self.accounts[lookup.value].code_hash = hash
         hash
     }
+    /// The account's raw code hash, returning EMPTY_CODE_HASH for absent or codeless accounts.
+    pub fn raw_code_hash(mut self, _ address: u256) -> u256 {
+        let lookup = self.index.get(address_word(address))
+        if !lookup.found { return EMPTY_CODE_HASH }
+        let account = self.accounts[lookup.value]
+        if account.flags & HAS_CODE == 0 { return EMPTY_CODE_HASH }
+        if account.code_hash != 0 || account.code_len == 0 { return account.code_hash }
+        let hash = keccak256_word(self.code.slice(offset: account.code_offset + 64, len: account.code_len))
+        self.accounts[lookup.value].code_hash = hash
+        hash
+    }
     // The arena offset and length of an account's code. One without code has
     // no arena record to address.
     fn code_extent(self, _ address: u256) -> (usize, usize) {
@@ -485,6 +537,8 @@ impl WorldState {
     /// The account an EIP-7702 delegation designator delegates to, if that is
     /// the account's code.
     pub fn delegate(self, _ address: u256) -> Option<u256> { delegation(self.code(address)) }
+    /// The indicator word of the account's code, if it is an indicator of either marker (EIP-7851).
+    pub fn indicator_word(self, _ address: u256) -> Option<u256> { indicator(self.code(address)) }
     /// The account's code, with the JUMPDEST bitmap computed when the code was set.
     pub fn program(self, _ address: u256) -> Program {
         let (offset, len) = self.code_extent(address)
@@ -783,7 +837,8 @@ fn loaded_accounts_keep_what_the_world_has_not_read() {
     core::assert(state.add_loaded(0xaa, Option::Some(code)) && state.add_loaded(0xbb, Option::Some(stored)))
     core::assert(state.add_loaded(0xcc, Option::None) && !state.exists(0xcc) && state.loaded().len() == 3)
     // Code that is not read is still code.
-    core::assert(!state.is_empty(0xaa) && !state.deployable(0xaa) && state.code_hash(0xaa) == 0x1234)
+    core::assert(!state.is_empty(0xaa) && !state.deployable(0xaa) && state.code_hash(0xaa) == 0x1234
+        && state.raw_code_hash(0xaa) == 0x1234 && state.raw_code_hash(0xbb) == EMPTY_CODE_HASH)
     core::assert(state.has_code(0xaa) && !state.code_known(0xaa) && state.sender(0xaa).has_code)
     var read = MemBuffer::empty()
     core::assert(read.try_reserve(2))

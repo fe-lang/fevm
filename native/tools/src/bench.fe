@@ -1,8 +1,9 @@
 use core::{MemBuffer, MemSpan, MemVec, Option}
 use core::abi::DynString
 use core::fixed::{Fixed, SWad, UFixed, Wad}
+use fevm::{Fork, fork_selection}
 use ingot::{named, parse_u64, succeed}
-use ingot::conformance::{Indexes, TX_GAS_LIMIT_CAP, encode, fixture_files, fork_named}
+use ingot::conformance::{Indexes, TX_GAS_LIMIT_CAP, encode, fixture_files, same_network}
 use json::{Number, Value, parse}
 use std::env::{Arg, Args}
 use std::fs::Fs
@@ -24,8 +25,7 @@ pub struct Options {
     out: MemBuffer,
     level: u8,
     fork: MemBuffer,
-    // The fork whose rules the engines run, by the conformance runner's index.
-    rules: usize,
+    rules: Fork,
     // CPU nanoseconds of transactions per timed run.
     target: i64,
     repeat: u64,
@@ -43,7 +43,8 @@ impl Options {
         var out = format!("native/out/bench")
         var level: u8 = 2
         var fork = format!("London")
-        var rules: usize = 0
+        var rules: Option<Fork> = Option::None
+        var fixture_pin: Option<Fork> = Option::None
         var target: i64 = 300000000
         var repeat: u64 = 3
         var select: MemVec<Arg> = MemVec::new()
@@ -81,11 +82,13 @@ impl Options {
                 out = format!(value)
             } else if name == "--fork" {
                 fork = format!(value)
-            } else if name == "--rules" {
-                match fork_named(value) {
-                    Option::Some(index) => rules = index,
-                    Option::None => return Result::Err(format!("bad option: ", name, " ", value)),
+                fixture_pin = if fork_selection::is_bogota(value.span()) {
+                    Option::Some(fork_selection::parse(value.span())?)
+                } else {
+                    Option::None
                 }
+            } else if name == "--rules" {
+                rules = Option::Some(fork_selection::parse(value.span())?)
             } else if name == "--level" && (value == "0" || value == "1" || value == "2") {
                 level = value.span()[0] - b'0'
             } else if name == "--target" {
@@ -119,7 +122,7 @@ impl Options {
                     out,
                     level,
                     fork,
-                    rules,
+                    rules: rules.unwrap_or(default: fixture_pin.unwrap_or(default: Fork::Osaka)),
                     target,
                     repeat,
                     select,
@@ -352,7 +355,7 @@ uses (fs: mut Fs, proc: mut Spawn, out: mut Stdout)
     }
     engines.push(Engine { name: "fevm", path: fevm })
     // revm 33.1 has no EIP-8037, so it runs no Amsterdam.
-    if !options.fevm_only && options.rules == 0 {
+    if !options.fevm_only && !options.rules.since(Fork::Amsterdam) {
         let revm = match options.revm {
             Option::Some(ref path) => named(path, fs.canonicalize(path))?,
             Option::None => {
@@ -376,7 +379,7 @@ uses (fs: mut Fs, proc: mut Spawn, out: mut Stdout)
         }
         engines.push(Engine { name: "revm", path: revm })
     }
-    if !options.fevm_only && let Option::Some(ref path) = options.evmone {
+    if !options.fevm_only && !options.rules.frame_tx() && let Option::Some(ref path) = options.evmone {
         engines.push(Engine { name: "evmone", path: named(path, fs.canonicalize(path))? })
     }
     // The sums of the logarithms of FeVM's time over each other engine's, and
@@ -396,67 +399,74 @@ uses (fs: mut Fs, proc: mut Spawn, out: mut Stdout)
         for ref member in doc.members() {
             let test = ref member.value
             let posts = ref test["post"]
-            if !posts.has(options.fork.span()) {
-                continue
-            }
-            for ref post in posts.member(options.fork.span()).items() {
-                let case = label(member.key.span(), test, post)
-                var selected = options.select.is_empty()
-                for ref part in options.select {
-                    selected = selected || case.span().index_of(part.span()).is_some()
-                }
-                if !selected {
-                    continue
-                }
-                // Benchmarks exceed EIP-7825's cap, so under Osaka the host
-                // lifts it. From Amsterdam gas past the cap is state gas, and
-                // every engine keeps it.
-                let cap = if options.rules == 0 { 18446744073709551615 } else { TX_GAS_LIMIT_CAP }
-                let payload = named(case, encode(test, Indexes::of(post), fork: options.rules, cap))?
-                var outcomes: MemVec<Outcome> = MemVec::new()
-                for ref engine in engines {
-                    outcomes.push(outcome(engine.path.span(), payload, statuses: engine.name == "fevm")?)
-                }
-                var row = Value::object()
-                row.set("case", Value::string(case))
-                if outcomes[0].invalid {
-                    row.set("status", Value::Null)
-                    row.set("gas_used", Value::Null)
-                } else {
-                    row.set("status", Value::string(outcomes[0].status))
-                    row.set("gas_used", Value::number(outcomes[0].gas_used))
-                }
-                var times: MemVec<Fixed<2>> = MemVec::new()
-                for ref engine in engines {
-                    let time = transaction_micros(engine.path.span(), payload, target: options.target, repeat: options.repeat)?
-                    row.set(format!(engine.name, "_us"), decimal(time))
-                    let setup = setup_micros(engine.path.span(), payload, target: options.target, repeat: options.repeat)?
-                    row.set(format!(engine.name, "_setup_us"), decimal(setup))
-                    times.push(time)
-                }
-                for k in 1..engines.len() {
-                    if times[0] <= Fixed::zero() || times[k] <= Fixed::zero() {
-                        return Result::Err(format!(case, ": a time is not positive"))
+            for ref network in posts.members() {
+                if !same_network(options.fork.span(), network.key.span()) { continue }
+                for ref post in network.value.items() {
+                    let case = label(member.key.span(), test, post)
+                    var selected = options.select.is_empty()
+                    for ref part in options.select {
+                        selected = selected || case.span().index_of(part.span()).is_some()
                     }
-                    let ratio = Wad::from_ratio(times[0].to_unsigned().raw(), times[k].to_unsigned().raw())
-                    logs[k - 1] = logs[k - 1] + ratio.ln()
-                    row.set(format!("fevm/", engines[k].name), decimal(thousandths(ratio)))
-                }
-                count += 1
-                var matched = outcomes[0].logs_hash == post["logs"].as_string().unwrap()
-                for ref result in outcomes {
-                    matched = matched && result.same(outcomes[0])
-                }
-                row.set("match", Value::Bool(matched))
-                if !matched {
-                    var reported = Value::object()
-                    for k in 0..engines.len() {
-                        reported.set(engines[k].name, outcomes[k].value())
+                    if !selected {
+                        continue
                     }
-                    row.set("outcomes", reported)
-                    row.set("expected_logs", Value::string(post["logs"].as_string().unwrap()))
+                    // Benchmarks exceed EIP-7825's cap, so under Osaka the host
+                    // lifts it. From Amsterdam gas past the cap is state gas, and
+                    // every engine keeps it.
+                    let cap = if options.rules.since(Fork::Amsterdam) { TX_GAS_LIMIT_CAP } else { 18446744073709551615 }
+                    let schedule = if options.rules.frame_tx() {
+                        MemBuffer::from_span(network.key.span())
+                    } else if options.rules.since(Fork::Amsterdam) {
+                        format!("Amsterdam")
+                    } else {
+                        format!("Osaka")
+                    }
+                    let payload = named(case, encode(test, Indexes::of(post), fork: options.rules.wire_byte(), network: schedule.span(), cap))?
+                    var outcomes: MemVec<Outcome> = MemVec::new()
+                    for ref engine in engines {
+                        outcomes.push(outcome(engine.path.span(), payload, statuses: engine.name == "fevm")?)
+                    }
+                    var row = Value::object()
+                    row.set("case", Value::string(case))
+                    if outcomes[0].invalid {
+                        row.set("status", Value::Null)
+                        row.set("gas_used", Value::Null)
+                    } else {
+                        row.set("status", Value::string(outcomes[0].status))
+                        row.set("gas_used", Value::number(outcomes[0].gas_used))
+                    }
+                    var times: MemVec<Fixed<2>> = MemVec::new()
+                    for ref engine in engines {
+                        let time = transaction_micros(engine.path.span(), payload, target: options.target, repeat: options.repeat)?
+                        row.set(format!(engine.name, "_us"), decimal(time))
+                        let setup = setup_micros(engine.path.span(), payload, target: options.target, repeat: options.repeat)?
+                        row.set(format!(engine.name, "_setup_us"), decimal(setup))
+                        times.push(time)
+                    }
+                    for k in 1..engines.len() {
+                        if times[0] <= Fixed::zero() || times[k] <= Fixed::zero() {
+                            return Result::Err(format!(case, ": a time is not positive"))
+                        }
+                        let ratio = Wad::from_ratio(times[0].to_unsigned().raw(), times[k].to_unsigned().raw())
+                        logs[k - 1] = logs[k - 1] + ratio.ln()
+                        row.set(format!("fevm/", engines[k].name), decimal(thousandths(ratio)))
+                    }
+                    count += 1
+                    var matched = outcomes[0].logs_hash == post["logs"].as_string().unwrap()
+                    for ref result in outcomes {
+                        matched = matched && result.same(outcomes[0])
+                    }
+                    row.set("match", Value::Bool(matched))
+                    if !matched {
+                        var reported = Value::object()
+                        for k in 0..engines.len() {
+                            reported.set(engines[k].name, outcomes[k].value())
+                        }
+                        row.set("outcomes", reported)
+                        row.set("expected_logs", Value::string(post["logs"].as_string().unwrap()))
+                    }
+                    println!(row)
                 }
-                println!(row)
             }
         }
     }

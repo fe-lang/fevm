@@ -2,7 +2,19 @@ use std::env::Args
 use std::io::{Stdin, Stdout}
 pub use status::{ERR_REVERT, OK}
 pub use hex::{self, parse_hex_program}
-pub use fork::{Amsterdam, Fork, Osaka, Rules}
+pub use fork::{Amsterdam, BogotaEip8298, BogotaProvisional, Fork, HegotaDevnet0, Osaka, Rules}
+pub use fork_selection::{self}
+pub use fork::{
+    ClaimSet, Eip4758At3dd83967, Eip7851At2531ce09, Eip7906At25ac2920, Eip8141AtD44d2fd4,
+    Eip8151At8194528a, Eip8250At247fb3ff, Eip8253At0cc66cb8, Eip8272At5e32ce9a,
+    Eip8298At06f4e92e, Eip8298At43032fdb, Eip8483At430e1563, Proposal, With, address_claims,
+}
+pub use frame::{
+    self, AccountDiff, AcceptedClaim, FrameContext, FrameDecodeError, FrameReceipt, FrameReceiptHeader, FrameTx,
+    KEYED_NONCE_ACCESS_COST, MAX_NONCE_KEYS, MAX_NONCE_SEQ, NONCE_MANAGER, ProofVerifiers, RECENT_ROOT_ADDRESS,
+    SlotDiff, TransactionDiff, TxFrame, nonce_keys_hash, nonce_slot,
+}
+pub use testing::{self, frame_builder, FrameTxBuilder}
 pub use logs::{Bloom, LogBuffer, LogEntry}
 pub use state::{StorageKey, WorldState}
 pub use source::{AccountState, SourceError, StateSource, WorldSource}
@@ -23,7 +35,7 @@ pub use types::{
 pub use vm::{self, Buffers, execute}
 pub use processor::{self, Authorization, Capacity, Receipt, TxEnv, TxRequest, Withdrawal}
 pub use evm::Evm
-pub use block::{Block, BlockError, BlockOutput}
+pub use block::{Block, BlockError, BlockOutput, mainnet_zero_nonce_accounts}
 pub use access::BlockAccessList
 pub use changes::{AccountBefore, BlockChanges, SlotBefore}
 

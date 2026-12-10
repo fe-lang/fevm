@@ -1,0 +1,227 @@
+// EIP-7851 as whole transactions: an account that EIP-7702 delegated and that calls SETSELFDELEGATE
+// through its delegate's code, and what its ECDSA-disabled indicator `0xef0101 || delegate` changes
+// from the next transaction on. Execution treats the indicator as `0xef0100 || delegate`: a call to the
+// account runs the delegate's code. The sender check (EIP-3607), the EIP-7702 authorization and the
+// EIP-8151 ECRECOVER restriction accept `0xef0100` only, by `isValidDelegation` in the Lean reference
+// (`Transactions/Inclusion.lean:273`, `Transactions/Authorization.lean:91` and `:200`,
+// `Evm/Call/MessageCall.lean:104` and `:170`).
+use ingot::testing::helpers::same_delegation
+use ingot::testing::helpers::{disabled}
+use core::Option
+use std::text::decode_hex
+use ingot::evm::Evm
+use ingot::fork::HegotaDevnet0
+use ingot::processor::{Authorization, Receipt, TX_LEGACY, TX_SET_CODE, TxEnv, TxRequest}
+use ingot::state::{ECDSA_DISABLED_BIT, WorldState, designator}
+use ingot::status::{ERR_REVERT, INVALID_SENDER_CODE, OK, VALID}
+use ingot::types::{BlockEnv, Config, default_block_env, empty_bytes}
+
+// The signer of `signed`, an authorization fixture of the execution specs for any chain.
+const SIGNER: u256 = 0xc0f6dc9e5836f54caadbf59cc69346c508e1992b
+const AUTHORIZED: u256 = 0xcf896bba480167831b94b3bbf9285b1f211e6963
+// The account that ECRECOVER of the test signature returns (private key 2).
+const ECRECOVERED: u256 = 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf
+// The delegate with the code that counts its calls in slot 0 and then calls SETSELFDELEGATE with its own address.
+const COUNTER: u256 = 0xd0
+// The transaction sender, an account without code.
+const SENDER: u256 = 0x1000
+
+// PUSH0, SLOAD, PUSH1 1, ADD, PUSH0, SSTORE (slot 0 counts), PUSH1 0xd0, SETSELFDELEGATE, STOP.
+const COUNTING_DELEGATE: [u8; 11] = [0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x60, 0xd0, 0xa7, 0x00]
+
+fn block() -> BlockEnv {
+    var block = default_block_env()
+    block.gaslimit = 30_000_000
+    block.chainid = 1
+    block
+}
+
+fn world() -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_balance(SENDER, 1_000_000_000))
+    core::assert(world.set_code(address: COUNTER, code: COUNTING_DELEGATE) == OK)
+    world
+}
+
+fn holds(_ world: WorldState, _ account: u256, _ expected: [u8; 23]) -> bool {
+    let code = world.code(account)
+    same_delegation(code, expected)
+}
+
+fn call(_ evm: mut Evm, nonce: u256, to: u256) -> Receipt {
+    let env = TxEnv {
+        kind: TX_LEGACY, chain_id: Option::Some(1), sender: SENDER, to, creates: false, nonce,
+        gas_limit: 1_000_000, gas_price: 1, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    var tracer = ()
+    evm.transact(TxRequest::new(env, data: empty_bytes()), block(), mut tracer)
+}
+
+// A transaction whose sender is `sender`, which `validate` judges.
+fn from(_ sender: u256) -> TxRequest {
+    let env = TxEnv {
+        kind: TX_LEGACY, chain_id: Option::Some(1), sender, to: 0xdd, creates: false, nonce: 0,
+        gas_limit: 100_000, gas_price: 1, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    TxRequest::new(env, data: empty_bytes())
+}
+
+// An authorization of the execution specs, signed for any chain by the key of SIGNER (nonce 0).
+fn signed() -> Authorization {
+    Authorization {
+        chain_id: 0, address: AUTHORIZED, nonce: 0, y_parity: 0,
+        r: 0xf598b61e7af84cd79d8330c99045cbe716f6760544ae632e46f9bac2ac6aa7af,
+        s: 0x21e950d1fe577941382f20c8dccd0d299ab829bee97a995b2803a5fb3f762711,
+    }
+}
+
+fn set_code(_ evm: mut Evm, nonce: u256) -> Receipt {
+    let env = TxEnv {
+        kind: TX_SET_CODE, chain_id: Option::Some(1), sender: SENDER, to: 0xdd, creates: false, nonce,
+        gas_limit: 300_000, gas_price: 1, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    var request = TxRequest::new(env, data: empty_bytes())
+    core::assert(request.add_authorization(signed()))
+    var tracer = ()
+    evm.transact(request, block(), mut tracer)
+}
+
+#[test]
+fn a_delegated_account_disables_its_ecdsa_key_through_its_delegates_code() {
+    // Pre-state: SIGNER holds the EIP-7702 indicator of COUNTER. Derivation:
+    //  1. A transaction to SIGNER runs COUNTER's code in SIGNER (slot 0 becomes 1), whose
+    //     SETSELFDELEGATE finds an indicator, records `0xef0101 || COUNTER`, pushes 1, and the end of the
+    //     transaction's top-level frame writes it. The next transactions see SIGNER as ECDSA-disabled.
+    //  2. A transaction sent by SIGNER is refused as `senderNotEoa` (INVALID_SENDER_CODE). Before 1, it
+    //     was valid: the indicator is `0xef0100`.
+    //  3. A set-code transaction that carries an authorization signed by SIGNER skips it: the code stays,
+    //     the nonce stays 0.
+    //  4. A call to SIGNER still runs the delegate's code: the count in slot 0 becomes 2.
+    var world = world()
+    core::assert(world.set_code(address: SIGNER, code: designator(COUNTER)) == OK)
+    core::assert(world.set_balance(SIGNER, 1_000_000_000))
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    core::assert(evm.validate(from(SIGNER), block()).unwrap() == VALID)
+
+    let first = call(mut evm, nonce: 0, to: SIGNER)
+    core::assert(first.invalid == VALID && first.status == OK)
+    core::assert(evm.world().storage_load(SIGNER, 0) == 1)
+    core::assert(holds(evm.world(), SIGNER, disabled(COUNTER)) && evm.world().nonce(SIGNER) == 0)
+    // 2.
+    core::assert(evm.validate(from(SIGNER), block()).unwrap() == INVALID_SENDER_CODE)
+    // 3.
+    let skipped = set_code(mut evm, nonce: 1)
+    core::assert(skipped.invalid == VALID && skipped.status == OK)
+    core::assert(holds(evm.world(), SIGNER, disabled(COUNTER)) && evm.world().nonce(SIGNER) == 0)
+    // 4. A call still runs the delegate's code.
+    let after = call(mut evm, nonce: 2, to: SIGNER)
+    core::assert(after.invalid == VALID && after.status == OK)
+    core::assert(evm.world().storage_load(SIGNER, 0) == 2)
+}
+
+#[test]
+fn a_call_to_an_ecdsa_disabled_account_runs_its_delegates_code() {
+    // The indicator `0xef0101 || COUNTER` is a delegation in execution: each call runs COUNTER's code in
+    // the account, which counts and records `0xef0101 || COUNTER` again, which is no change. Two calls count 2.
+    var world = world()
+    core::assert(world.set_code(address: SIGNER, code: disabled(COUNTER)) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    let first = call(mut evm, nonce: 0, to: SIGNER)
+    core::assert(first.invalid == VALID && first.status == OK)
+    core::assert(evm.world().storage_load(SIGNER, 0) == 1 && holds(evm.world(), SIGNER, disabled(COUNTER)))
+    let second = call(mut evm, nonce: 1, to: SIGNER)
+    core::assert(second.invalid == VALID && evm.world().storage_load(SIGNER, 0) == 2)
+}
+
+#[test]
+fn an_authorization_signed_by_an_enabled_key_applies() {
+    // Control of the test above: the same set-code transaction with SIGNER holding `0xef0100 || COUNTER`
+    // applies its authorization (EIP-7702 takes the code to be empty or an indicator of `0xef0100`): the
+    // account is delegated to AUTHORIZED and its nonce becomes 1.
+    var world = world()
+    core::assert(world.set_code(address: SIGNER, code: designator(COUNTER)) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    let applied = set_code(mut evm, nonce: 0)
+    core::assert(applied.invalid == VALID && applied.status == OK)
+    core::assert(holds(evm.world(), SIGNER, designator(AUTHORIZED)) && evm.world().nonce(SIGNER) == 1)
+}
+
+#[test]
+fn the_delegate_may_redelegate_an_ecdsa_disabled_account() {
+    // SIGNER holds `0xef0101 || 0xd1`, the delegate 0xd1 holds PUSH1 0xe2, SETSELFDELEGATE, POP,
+    // PUSH1 1, PUSH0, SSTORE (slot 0 = 1), STOP, and 0xe2 holds PUSH1 2, PUSH1 1, SSTORE (slot 1 = 2),
+    // STOP. The first call records `0xef0101 || 0xe2` and the second runs 0xe2's code.
+    var world = world()
+    core::assert(world.set_code(address: 0xd1, code: [0x60 as u8, 0xe2, 0xa7, 0x50, 0x60, 0x01, 0x5f, 0x55, 0x00]) == OK)
+    core::assert(world.set_code(address: 0xe2, code: [0x60 as u8, 0x02, 0x60, 0x01, 0x55, 0x00]) == OK)
+    core::assert(world.set_code(address: SIGNER, code: disabled(0xd1)) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    let first = call(mut evm, nonce: 0, to: SIGNER)
+    core::assert(first.invalid == VALID && first.status == OK)
+    core::assert(evm.world().storage_load(SIGNER, 0) == 1 && evm.world().storage_load(SIGNER, 1) == 0)
+    core::assert(holds(evm.world(), SIGNER, disabled(0xe2)))
+    let second = call(mut evm, nonce: 1, to: SIGNER)
+    core::assert(second.invalid == VALID && second.status == OK)
+    core::assert(evm.world().storage_load(SIGNER, 1) == 2)
+    core::assert(holds(evm.world(), SIGNER, disabled(0xe2)))
+}
+
+#[test]
+fn the_zero_address_pushes_zero_and_leaves_the_indicator() {
+    // The delegate PUSH0, SETSELFDELEGATE, PUSH1 5, SSTORE, STOP records the result, 0, in slot 5
+    // of the account, which held 9. The indicator stays `0xef0100`.
+    var world = world()
+    core::assert(world.set_code(address: 0xd2, code: [0x5f as u8, 0xa7, 0x60, 0x05, 0x55, 0x00]) == OK)
+    core::assert(world.set_code(address: SIGNER, code: designator(0xd2)) == OK)
+    core::assert(world.storage_store(SIGNER, 5, 9))
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    let receipt = call(mut evm, nonce: 0, to: SIGNER)
+    core::assert(receipt.invalid == VALID && receipt.status == OK)
+    core::assert(evm.world().storage_load(SIGNER, 5) == 0)
+    core::assert(holds(evm.world(), SIGNER, designator(0xd2)))
+}
+
+#[test]
+fn a_reverted_transaction_leaves_the_indicator() {
+    // The delegate PUSH1 0xe1, SETSELFDELEGATE, PUSH0, PUSH0, REVERT: the top-level frame fails, so
+    // its pending code is dropped and nothing is written.
+    var world = world()
+    core::assert(world.set_code(address: 0xd3, code: [0x60 as u8, 0xe1, 0xa7, 0x5f, 0x5f, 0xfd]) == OK)
+    core::assert(world.set_code(address: SIGNER, code: designator(0xd3)) == OK)
+    core::assert(world.set_balance(SIGNER, 1_000_000_000))
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    let receipt = call(mut evm, nonce: 0, to: SIGNER)
+    core::assert(receipt.invalid == VALID && receipt.status == ERR_REVERT)
+    core::assert(holds(evm.world(), SIGNER, designator(0xd3)))
+    core::assert(evm.validate(from(SIGNER), block()).unwrap() == VALID)
+}
+
+// The contract 0x2222 of the ECRECOVER vectors: it calls ECRECOVER with a signature of key 2, stores
+// RETURNDATASIZE + 1 in slot 0 and the first word of the output (memory at 0x80) in slot 1.
+
+fn ecrecover_world() -> WorldState {
+    var world = world()
+    core::assert(world.set_code(address: 0x2222, code: decode_hex("0x7f11111111111111111111111111111111111111111111111111111111111111115f52601b6020527f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817986040527f048dde0f04ca8869bc51d63cae1f27205b9a2de0bd64c2880523b53a6ecaff006060526020608060805f6001612710fa503d6001015f5560805160015500").unwrap().span()) == OK)
+    world
+}
+
+#[test]
+fn ecrecover_returns_nothing_for_an_ecdsa_disabled_signer_and_the_signer_for_an_enabled_one() {
+    // EIP-8151 at 8194528a: ECRECOVER keeps the recovered address only if its raw code is empty or an indicator of
+    // `isValidDelegation`, which is `0xef0100` only. The signer is ECRECOVERED, delegated to COUNTER.
+    //  1. With `0xef0100 || COUNTER` the output is the signer: slot 0 holds 0x21 (RETURNDATASIZE 32, plus 1), slot 1 the address.
+    //  2. A transaction to ECRECOVERED runs COUNTER's code in it, which disables its key; ECRECOVER then returns no
+    //     output: slot 0 holds 1 and slot 1 the word of memory that nothing wrote, 0.
+    var world = ecrecover_world()
+    core::assert(world.set_code(address: ECRECOVERED, code: designator(COUNTER)) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    let before = call(mut evm, nonce: 0, to: 0x2222)
+    core::assert(before.invalid == VALID && before.status == OK)
+    core::assert(evm.world().storage_load(0x2222, 0) == 0x21 && evm.world().storage_load(0x2222, 1) == ECRECOVERED)
+    let disables = call(mut evm, nonce: 1, to: ECRECOVERED)
+    core::assert(disables.invalid == VALID && disables.status == OK)
+    core::assert(holds(evm.world(), ECRECOVERED, disabled(COUNTER)))
+    let after = call(mut evm, nonce: 2, to: 0x2222)
+    core::assert(after.invalid == VALID && after.status == OK)
+    core::assert(evm.world().storage_load(0x2222, 0) == 1 && evm.world().storage_load(0x2222, 1) == 0)
+}

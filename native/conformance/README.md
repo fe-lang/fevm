@@ -19,7 +19,8 @@ native/out/tools/fevm_tools conformance --fe native/out/toolchain/bin/fe \
 
 `--fe` builds the driver; `--executable` reuses an already built one instead.
 `--fork` limits the run to the forks or networks named after it (`Osaka`,
-`Amsterdam`, and for blockchain tests the networks below, such as `BPO1` or
+`Amsterdam`, a built [Bogota rule set](../../README.md#bogota-proposals),
+and for blockchain tests the networks below, such as `BPO1` or
 `OsakaToBPO1AtTime15k`).
 `--select` limits the run to fixture paths containing any of the substrings
 that follow it, `--level` picks the driver's optimization level (default O2),

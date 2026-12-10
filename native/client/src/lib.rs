@@ -55,6 +55,9 @@ pub enum Fork {
     #[default]
     Osaka = 0,
     Amsterdam = 1,
+    HegotaDevnet0 = 2,
+    BogotaEip8298 = 3,
+    BogotaProvisional = 4,
 }
 
 /// Host settings: the fork, limits and checks. `Config::osaka()` and

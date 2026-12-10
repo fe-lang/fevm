@@ -49,7 +49,7 @@ Fields are big endian. `word` is 32 bytes, `address` 20, `u64` 8, `count` 4,
 
 | command | request fields | response fields |
 |---|---|---|
-| 1 configure | fork byte (0 Osaka, 1 Amsterdam), max_code_size u64, max_initcode_size u64, tx_gas_limit_cap u64, checks byte (bit 0 chain ID, 1 nonce, 2 base fee, 3 EIP-3607) | |
+| 1 configure | fork byte (0 Osaka, 1 Amsterdam, 2 HegotaDevnet0, 3 BogotaEip8298, 4 BogotaProvisional), max_code_size u64, max_initcode_size u64, tx_gas_limit_cap u64, checks byte (bit 0 chain ID, 1 nonce, 2 base fee, 3 EIP-3607) | |
 | 2 set block | coinbase address, number word, timestamp word, prevrandao word, gas_limit word, base_fee word, blob_base_fee word, chain_id word, slot_number word | |
 | 3 set balance | address, value word | |
 | 4 set nonce | address, value word | |

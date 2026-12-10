@@ -43,6 +43,10 @@ that runs until its gas is gone does about 16.7 million gas of work. revm
 the transfer (EIP-7708), which the London fixture's logs hash does not
 have.
 
+`--rules` also accepts the [built Bogota rule sets](../../README.md#bogota-proposals).
+A Bogota value in `--fork` selects fixtures for that pin and defaults the
+benchmark to its rules. FeVM runs these cases on its own.
+
 The timed work is transaction validation, execution and the result's state
 changes. evmone analyzes code for jump destinations on every call; FeVM and
 revm analyze it when the code enters their state, which the setup covers.

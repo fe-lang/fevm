@@ -1,0 +1,369 @@
+// Stage 4 compiled-contract tests at Fork::BogotaProvisional (EIP-7906):
+//
+// 1. Verbatim Sonatina runtime bytecode from the task brief
+//    (matching the Sonatina test file crates/codegen/test_files/evm/tx_trace.sntn):
+//      0x60a06040525f6001b65f35806018b66040608060209293b76005555f5260a05ff3
+//    Byte-by-byte disassembly (33 bytes):
+//      0x00: PUSH1 0xa0; PUSH1 0x40; MSTORE        (init free-mem ptr, 3+3+12=18 gas)
+//      0x05: PUSH0; PUSH1 0x01; TXTRACE            (slots_len, 2+3+100=105 gas)
+//      0x09: PUSH0; CALLDATALOAD                   (ev_idx, 2+3=5 gas)
+//      0x0b: DUP1; PUSH1 0x18; TXTRACE             (ev_len, 3+3+100=106 gas)
+//      0x0f: PUSH1 0x40; PUSH1 0x80; PUSH1 0x20    (offset=0x40, start=0x80, size=0x20, 9 gas)
+//      0x15: SWAP3; SWAP4                          (arrange stack -> [slots_len, ev_len, 0x20, 0x40, 0x80, ev_idx], 6 gas)
+//      0x17: EVENTDATACOPY                         (copy 32 bytes from ev[0x40..0x60] to mem[0x80..0xa0], 3+3+6=12 gas)
+//      0x18: PUSH1 0x05; SSTORE                    (3 gas; SSTORE at 0x1a halts ERR_STATIC_WRITE in ASSERT!)
+//      0x1b: PUSH0; MSTORE; PUSH1 0xa0; PUSH0; RETURN (unreachable in static ASSERT)
+//    Total EVM gas consumed before pc=0x18: 18 + 105 + 5 + 106 + 9 + 6 + 12 = 261.
+//    Because an ASSERT frame executes statically (`FrameProcess.lean:130`), the trailing
+//    SSTORE at 0x1a halts with ERR_STATIC_WRITE after both TXTRACE calls and EVENTDATACOPY
+//    succeed, triggering EIP-7906 execution-body rollback to prefixEnd.
+//
+// 2. Fe `TraceCheck` fixture note:
+//    In the Fe fixture crates/fe/tests/fixtures/cli_output/frame_tx/tx_trace_check.fe,
+//    no compiled EVM bytecode snapshot exists beside the fixture (only Sonatina IR at
+//    crates/codegen/tests/fixtures/sonatina_ir_bogota/tx_trace_check.snap, and running that
+//    worktree's Fe compiler is out of bounds). Below we include a clearly labeled hand-assembled
+//    contract matching `TraceCheck`'s exact ABI (`eventCount()` 0x71be524a and `eventWord(uint256)` 0x3be835a5).
+use fevm::testing::TEST_COINBASE as COINBASE
+use ingot::test_support::{
+    frame_block as provisional_block,
+}
+use fevm::frame::ENTRY_POINT
+use fevm::gas::STORAGE_SET
+use fevm::frame::{FRAME_STATUS_FAILURE, FRAME_STATUS_SUCCESS}
+use core::{MemBuffer, MemSlice, MemSpan, Option}
+use std::text::decode_hex
+use fevm::{BlockEnv, Config, Evm, Fork, FrameTxBuilder, InputData, Receipt, TxEnv, TxRequest, WorldState, default_block_env}
+use fevm::processor::TX_FEE_MARKET
+use fevm::status::{ERR_UNAVAILABLE, OK, VALID}
+use fevm::trace::{CallEnd, CallStart, Step, Trace, Tracer}
+use ingot::artifacts::{
+    SOLC_ASSERTION_YUL_KECCAK256, SOLC_ASSERTION_YUL_LEN,
+    SOLC_TRACE_CHECK_KECCAK256, SOLC_TRACE_CHECK_LEN, solc_assertion_yul, solc_trace_check, sonatina_assertion_runtime,
+}
+use ingot::transaction::decode_transaction_at
+use keccak::keccak256_word
+
+const SENDER: u256 = 0x1111
+const WORKER: u256 = 0x2222
+const CHECKER: u256 = 0x3333
+const SENDER_BALANCE: u256 = 1_000_000_000
+
+// Records the exact stack and gas observed at pc=0x18 (immediately after EVENTDATACOPY)
+// and whether pc=0x17 / pc=0x1a executed in the ASSERT frame.
+struct SonatinaProbe {
+    pub saw_evcopy: bool,
+    pub saw_after_evcopy: bool,
+    pub saw_sstore: bool,
+    pub stack_slots_len: u256,
+    pub stack_ev_len: u256,
+    pub gas_at_0x18: u64,
+}
+
+impl SonatinaProbe {
+    fn new() -> Self {
+        Self {
+            saw_evcopy: false, saw_after_evcopy: false, saw_sstore: false,
+            stack_slots_len: 0, stack_ev_len: 0, gas_at_0x18: 0,
+        }
+    }
+}
+
+impl Tracer for SonatinaProbe {
+    fn step(mut self, _ step: Step, stack: MemSlice<u256>) {
+        if step.pc == 0x17 && step.op == 0xb7 { self.saw_evcopy = true }
+        if step.pc == 0x18 && step.op == 0x60 && stack.len() == 2 {
+            self.saw_after_evcopy = true
+            self.stack_slots_len = stack[0]
+            self.stack_ev_len = stack[1]
+            self.gas_at_0x18 = step.gas
+        }
+        if step.pc == 0x1a && step.op == 0x55 { self.saw_sstore = true }
+    }
+    fn enter(mut self, _ call: CallStart, input: MemSpan) {}
+    fn leave(mut self, _ call: CallEnd, output: MemSpan) {}
+}
+
+#[test]
+fn provisional_sonatina_compiled_txtrace_and_eventdatacopy_in_assert_frame() {
+    let sonatina_code = sonatina_assertion_runtime()
+    core::assert(sonatina_code.len() == 33)
+
+    // Raw 7-field frame transaction (Lean `FrameTransactions/Codec.lean`):
+    //   chain_id=1, nonce_keys=[], nonce=0, sender=0x1111
+    //   frame 0: VERIFY, flags=3, target=none, limits=[50000, 0], value=0, data=empty
+    //   frame 1: SENDER, flags=0, target=0x2222, limits=[100000, 200000], value=0, data=empty
+    //   frame 2: ASSERT, flags=0, target=0x3333, limits=[50000, 0], value=0, data=0x00*32 (ev_idx=0)
+    //   fees=[100_000_000, 2], blobs=[]
+    let raw_tx = decode_hex(
+        "0x06f89001c080940000000000000000000000000000000000001111f86eca010380c482c350808080e20280940000000000000000000000000000000000002222c8830186a083030d408080f83e0480940000000000000000000000000000000000003333c482c3508080a00000000000000000000000000000000000000000000000000000000000000000c68405f5e10002c0",
+    ).unwrap()
+
+    // Case 1: Worker emits a 96-byte event -> both TXTRACE and EVENTDATACOPY succeed,
+    // stack at pc=0x18 is [1, 96] with exact gas delta 261 (47000 - 261 = 46739),
+    // then SSTORE at pc=0x1a halts ERR_STATIC_WRITE and rolls back Frame 1!
+    // Hand-derived gas (`FrameGas.lean`, `FrameProcess.lean`):
+    //   intrinsic = 12000 + 3*475 + 4*(8 + 32) = 13585; floor = 13425 + 64*34 = 15601
+    //   F0 = (1, 107, 0); F1 = (1, 16271, 0 unrolled); F2 = (0, 50000, 0)
+    //   gas_used = 13585 + 107 + 16271 + 50000 = 79963
+    //   payer net debit = 12 * 79963 = 959556 -> post balance = 999040444; coinbase = 159926.
+    {
+        var world = WorldState::empty()
+        core::assert(world.set_balance(SENDER, SENDER_BALANCE))
+        core::assert(world.set_code(address: SENDER, code: decode_hex("0x60035f5faa").unwrap().span()) == OK)
+        core::assert(world.set_code(address: WORKER, code: decode_hex("0x60425f5563deadbeef60405260605fa000").unwrap().span()) == OK)
+        core::assert(world.set_code(address: CHECKER, code: sonatina_code.span()) == OK)
+
+        let (request, _hash) = decode_transaction_at(fork: Fork::BogotaProvisional, raw_tx.span()).unwrap()
+        var evm = Evm::new(world, Config::bogota_provisional())
+        var probe = SonatinaProbe::new()
+        let rc = evm.transact(request, provisional_block(), mut probe)
+        core::assert(rc.invalid == VALID && rc.status == OK)
+        core::assert(rc.payer == Option::Some(SENDER))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[0].execution_gas == 107 && rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[1].execution_gas == 16271 && rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE && rc.frame_receipts[2].execution_gas == 50000 && rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 79963 && rc.state_gas_used == 0 && rc.gas_used == 79963)
+        core::assert(rc.logs.len() == 0)
+        // Probe proves TXTRACE(1,0)==1, TXTRACE(0x18,0)==96, EVENTDATACOPY succeeded (exact 261 gas), then hit SSTORE!
+        core::assert(probe.saw_evcopy && probe.saw_after_evcopy && probe.saw_sstore)
+        core::assert(probe.stack_slots_len == 1 && probe.stack_ev_len == 96)
+        core::assert(probe.gas_at_0x18 == 47000 - 261)
+        // Post-state: prefix kept, body rolled back!
+        core::assert(evm.world().nonce(SENDER) == 1)
+        core::assert(evm.world().balance(SENDER) == 999_040_444)
+        core::assert(evm.world().balance(COINBASE) == 159_926)
+        core::assert(evm.world().storage_load(WORKER, 0) == 0)
+    }
+
+    // Case 2: Worker emits only a 64-byte event (< 0x40 + 0x20 = 96 bytes) ->
+    // Sonatina bytecode halts earlier at pc=0x17 (EVENTDATACOPY ERR_UNAVAILABLE) and never reaches pc=0x18!
+    // Hand-derived gas: F1 = 16003 -> gas_used = 13585 + 107 + 16003 + 50000 = 79695.
+    {
+        var world = WorldState::empty()
+        core::assert(world.set_balance(SENDER, SENDER_BALANCE))
+        core::assert(world.set_code(address: SENDER, code: decode_hex("0x60035f5faa").unwrap().span()) == OK)
+        core::assert(world.set_code(address: WORKER, code: decode_hex("0x60425f5560405fa000").unwrap().span()) == OK)
+        core::assert(world.set_code(address: CHECKER, code: sonatina_code.span()) == OK)
+
+        let (request, _hash) = decode_transaction_at(fork: Fork::BogotaProvisional, raw_tx.span()).unwrap()
+        var evm = Evm::new(world, Config::bogota_provisional())
+        var probe = SonatinaProbe::new()
+        let rc = evm.transact(request, provisional_block(), mut probe)
+        core::assert(rc.invalid == VALID && rc.status == OK)
+        core::assert(rc.frame_receipts[1].execution_gas == 16003 && rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE && rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.gas_used == 79695)
+        core::assert(probe.saw_evcopy && !probe.saw_after_evcopy && !probe.saw_sstore)
+        core::assert(evm.world().storage_load(WORKER, 0) == 0)
+    }
+
+    // Case 3: Running the Sonatina bytecode in an ordinary Type-2 tx halts at TXTRACE (ERR_UNAVAILABLE).
+    {
+        var world = WorldState::empty()
+        core::assert(world.set_balance(0x1000, 1_000_000_000))
+        core::assert(world.set_code(address: CHECKER, code: sonatina_code.span()) == OK)
+        var evm = Evm::new(world, Config::bogota_provisional())
+        let env = TxEnv {
+            kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender: 0x1000, to: CHECKER, creates: false, nonce: 0,
+            gas_limit: 100_000, gas_price: 10, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+        }
+        var tr = ()
+        let rc = evm.transact(
+            TxRequest::new(env, data: InputData::copy_bytes(decode_hex("0x00").unwrap().span())),
+            provisional_block(), mut tr,
+        )
+        core::assert(rc.invalid == VALID && rc.status == ERR_UNAVAILABLE)
+    }
+}
+
+#[test]
+fn provisional_hand_assembled_trace_check_abi_in_assert_frame() {
+    // Hand-assembled contract matching the ABI of Fe's `TraceCheck` fixture
+    // (`eventCount()` selector 0x71be524a -> TXTRACE(0x11, 0), `eventWord(uint256)` selector
+    // 0x3be835a5 -> EVENTDATACOPY(idx, 0, 0, 32)), because no compiled EVM bytecode snapshot
+    // exists beside tx_trace_check.fe in the Fe repository.
+    let trace_check_code = decode_hex(
+        "0x5f3560e01c806371be524a14601b57633be835a5146026575f5ffd5b5f6011b65f5260205ff35b60205f5f600435b760205ff3",
+    ).unwrap()
+    core::assert(trace_check_code.len() == 51)
+
+    // Worker writes slot 0 = 0x42 and logs 32-byte word 0x12345678.
+    let worker_code = decode_hex("0x60425f5563123456785f5260205fa000").unwrap()
+
+    // Raw 7-field frame tx calling BOTH `eventCount()` (Frame 2) and `eventWord(0)` (Frame 3):
+    //   frame 0: VERIFY, flags=3, target=none, limits=[50000, 0], value=0, data=empty (11B)
+    //   frame 1: SENDER, flags=0, target=0x2222, limits=[100000, 200000], value=0, data=empty (35B)
+    //   frame 2: ASSERT, flags=0, target=0x3333, limits=[50000, 0], value=0, data=0x71be524a (35B: 1+1+21+5+1+5=34 -> e2)
+    //   frame 3: ASSERT, flags=0, target=0x3333, limits=[50000, 0], value=0, data=0x3be835a5 || uint256(0) (36B data: a4 ..., total 1+1+21+5+1+37=66=0x42 -> f842, 68B)
+    //   frames payload = 11 + 35 + 35 + 68 = 149 = 0x95 -> f895 (151B)
+    //   outer payload = 1+1+1+21+151+7+1 = 183 = 0xb7 -> f8b7
+    let raw_tx = decode_hex(
+        "0x06f8b701c080940000000000000000000000000000000000001111f895ca010380c482c350808080e20280940000000000000000000000000000000000002222c8830186a083030d408080e20480940000000000000000000000000000000000003333c482c35080808471be524af8420480940000000000000000000000000000000000003333c482c3508080a43be835a50000000000000000000000000000000000000000000000000000000000000000c68405f5e10002c0",
+    ).unwrap()
+
+    var world = WorldState::empty()
+    core::assert(world.set_balance(SENDER, SENDER_BALANCE))
+    core::assert(world.set_code(address: SENDER, code: decode_hex("0x60035f5faa").unwrap().span()) == OK)
+    core::assert(world.set_code(address: WORKER, code: worker_code.span()) == OK)
+    core::assert(world.set_code(address: CHECKER, code: trace_check_code.span()) == OK)
+
+    let (request, _hash) = decode_transaction_at(fork: Fork::BogotaProvisional, raw_tx.span()).unwrap()
+    var evm = Evm::new(world, Config::bogota_provisional())
+    var trace = Trace::new(steps: false, calls: true)
+    let rc = evm.transact(request, provisional_block(), mut trace)
+    core::assert(rc.invalid == VALID && rc.status == OK)
+    core::assert(rc.frame_receipts.len() == 4)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    // Frame 2 (`eventCount()`): cold access 3000 + 152 instructions = 3152; returns uint256(1).
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[2].execution_gas == 3152)
+    // Frame 3 (`eventWord(0)`): warm access 100 (warmed by Frame 2!) + 80 instructions = 180; returns uint256(0x12345678).
+    core::assert(rc.frame_receipts[3].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[3].execution_gas == 180)
+    // Trace call events: 0/1 = F0, 2/3 = F1, 4/5 = F2, 6/7 = F3.
+    core::assert(trace.call_count() == 8)
+    core::assert(trace.call_data(5).read_word(0) == 1)
+    core::assert(trace.call_data(7).read_word(0) == 0x12345678)
+    core::assert(evm.world().storage_load(WORKER, 0) == 0x42)
+}
+
+// The assertion sample of the classic Solidity draft compiler (solc, EVM version Bogota; the Yul object
+// assertion.yul, `solc_assertion_yul` in `ingot::artifacts`, 51 bytes, the same optimised or not) in two
+// ASSERT frames. Its entries are eventCount() 0x71be2e4a, which returns TXTRACE(0x11, 0), the number of
+// events of the transaction, and eventWord(uint256) 0x3be85fa5, which returns the first 32 bytes of the
+// data of the event with the given index (EVENTDATACOPY(index, 0, 0, 32)). Any other selector reverts.
+//
+// The transaction is made by `FrameTxBuilder` and run as built (`TxRequest::frame`; the Bogota encoding
+// does not carry the ASSERT mode). Chain 1, nonce 0, sender 0x1111 with the code 60035f5faa
+// (PUSH1 3, PUSH0, PUSH0, APPROVE), fee budget 100000000, priority fee 2, base fee 10:
+//   frame 0 VERIFY  no target (the sender), flags 3, limit 50000, no data
+//   frame 1 SENDER  target 0x2222, limits 100000 and 200000, no data. The worker's code 60425f5563123456785f
+//                   5260205fa000 is SSTORE(0, 0x42), MSTORE(0, 0x12345678), LOG0(0, 32)
+//   frame 2 ASSERT  target 0x3333, limit 50000, data 0x71be2e4a
+//   frame 3 ASSERT  target 0x3333, limit 50000, data 0x3be85fa5 || uint256(0)
+//
+// Expected from the rules (EIP-8141, EIP-7906 and the gas schedule of fevm), derived before the first run:
+//  - The worker logs one 32 byte event, so eventCount() returns 1 and eventWord(0) returns 0x12345678.
+//    Both ASSERT frames execute statically and succeed, and the transaction is valid. The worker's slot
+//    0 is 0x42 and stays: an ASSERT frame that succeeds rolls nothing back.
+//  - Frame 0: the sender is warm, 100, plus PUSH1 3 + PUSH0 2 + PUSH0 2 + APPROVE 0 = 7: 107.
+//  - Frame 1: the worker is cold, 3000 (the fork is Amsterdam or later). Instructions: PUSH1 3, PUSH0 2,
+//    SSTORE 2100 + 10000, PUSH4 3, PUSH0 2, MSTORE 3 + 3 (memory to one word), PUSH1 3, PUSH0 2, LOG0
+//    375 + 8 * 32 = 631: 12752. So 15752. A new slot charges 97920 state gas.
+//  - Frame 2, eventCount(): the checker is cold, 3000. Path 0000-000e 0028-0032 of the listing: PUSH0 2,
+//    CALLDATALOAD 3, PUSH1 3, SHR 3, DUP1 3, PUSH4 3, EQ 3, PUSH1 3, JUMPI 10 (taken), JUMPDEST 1,
+//    PUSH0 2, PUSH1 3, TXTRACE 100, PUSH0 2, MSTORE 3 + 3, PUSH1 3, PUSH0 2, RETURN 0: 152. So 3152.
+//  - Frame 3, eventWord(0): the checker is warm now, 100. Path 0000-0017 001b-0027: the 33 of the first
+//    nine instructions, PUSH4 3, EQ 3, PUSH1 3, JUMPI 10 (taken), JUMPDEST 1, PUSH1 3, PUSH0 2, DUP1 3,
+//    PUSH1 3, CALLDATALOAD 3, EVENTDATACOPY 3 + 3 (memory to one word) + 3 (one word copied), PUSH1 3,
+//    PUSH0 2, RETURN 0: 81. So 181.
+//  - Gas used: the intrinsic gas 12000 + 4 * 475 + 4 * (16 + 48 + 8) tokens = 14188: the two data fields (4 nonzero
+//    bytes: 4 + 12; 36 bytes of which 4 nonzero: 36 + 12) and, from EIP-8250, the priced nonce calldata
+//    rlp(nonce_keys) || rlp(nonce) = 0xc0 0x80 (two nonzero bytes: 2 + 6). Plus 107 + 15752 + 3152 + 181 = 19192,
+//    plus 97920 of state gas: 131300. The execution part is 33380. The calldata floor, 13900 + 64 * 42, is
+//    lower.
+//  - Payment: the sender pays 12 per unit (base fee 10, priority fee 2) and the coinbase gets 2. Its
+//    balance is 10^9 - 131300 * 12 = 998424400 and the coinbase's 262600; its nonce is 1.
+#[test]
+fn provisional_solc_compiled_assertion_in_assert_frames() {
+    let checker = solc_assertion_yul()
+    core::assert(checker.len() == SOLC_ASSERTION_YUL_LEN)
+    core::assert(keccak256_word(checker.span()) == SOLC_ASSERTION_YUL_KECCAK256)
+
+    let (evm, rc, trace) = run_assert_checker(checker.span(), with_payer: false)
+    core::assert(rc.invalid == VALID && rc.status == OK)
+    core::assert(rc.payer == Option::Some(SENDER))
+    core::assert(rc.frame_receipts.len() == 4)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[0].execution_gas == 107)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[1].execution_gas == 15752)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[2].execution_gas == 3152)
+    core::assert(rc.frame_receipts[3].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[3].execution_gas == 181)
+    core::assert(rc.frame_receipts[0].state_gas == 0 && rc.frame_receipts[1].state_gas == STORAGE_SET)
+    core::assert(rc.frame_receipts[2].state_gas == 0 && rc.frame_receipts[3].state_gas == 0)
+    core::assert(rc.gas_used == 131300 && rc.state_gas_used == STORAGE_SET && rc.execution_gas_used == 33380)
+    core::assert(evm.world().nonce(SENDER) == 1)
+    core::assert(evm.world().balance(SENDER) == 998_424_400)
+    core::assert(evm.world().balance(COINBASE) == 262_600)
+    core::assert(evm.world().storage_load(WORKER, 0) == 0x42)
+    // Calls: 0/1 VERIFY, 2/3 SENDER (the worker), 4/5 eventCount(), 6/7 eventWord(0). The two ASSERT
+    // frames are static calls from the entry point 0xaa and return one word each.
+    core::assert(trace.call_count() == 8)
+    core::assert(trace.call(4).enter && trace.call(4).kind == 0xfa && trace.call(4).from == ENTRY_POINT)
+    core::assert(trace.call(5).status == OK && trace.call_data(5).len() == 32)
+    core::assert(trace.call_data(5).read_word(0) == 1)
+    core::assert(trace.call(5).gas == 50_000 - 3152)
+    core::assert(trace.call(6).enter && trace.call(6).kind == 0xfa && trace.call(6).from == ENTRY_POINT)
+    core::assert(trace.call(7).status == OK && trace.call_data(7).len() == 32)
+    core::assert(trace.call_data(7).read_word(0) == 0x12345678)
+    core::assert(trace.call(7).gas == 50_000 - 181)
+}
+
+fn run_assert_checker(_ checker: MemSpan, with_payer: bool) -> (Evm, Receipt, Trace) {
+    var world = WorldState::empty()
+    core::assert(world.set_balance(SENDER, SENDER_BALANCE))
+    core::assert(world.set_code(address: SENDER, code: decode_hex("0x60035f5faa").unwrap().span()) == OK)
+    core::assert(world.set_code(address: WORKER, code: decode_hex("0x60425f5563123456785f5260205fa000").unwrap().span()) == OK)
+    core::assert(world.set_code(address: CHECKER, code: checker) == OK)
+
+    let count_data = decode_hex("0x71be2e4a").unwrap()
+    let word_data = decode_hex("0x3be85fa50000000000000000000000000000000000000000000000000000000000000000").unwrap()
+    var b = FrameTxBuilder::new(chain_id: 1, sender: SENDER, nonce: 0, max_fee: 100_000_000,
+                                max_priority_fee_per_gas: 2)
+    let _ = b.verify(target: Option::None, scope: 3, limit: 50_000, data: MemBuffer::empty())
+    let _ = b.sender(target: Option::Some(WORKER), limit: 100_000, state_limit: 200_000, value: 0,
+                     data: MemBuffer::empty())
+    let _ = b.assert_frame(target: Option::Some(CHECKER), limit: 50_000,
+                           data: MemBuffer::try_from_span(count_data.span()).unwrap())
+    let _ = b.assert_frame(target: Option::Some(CHECKER), limit: 50_000,
+                           data: MemBuffer::try_from_span(word_data.span()).unwrap())
+
+    if with_payer {
+        let payer_data = decode_hex("0x173e3139").unwrap()
+        let _ = b.assert_frame(target: Option::Some(CHECKER), limit: 50_000,
+                               data: MemBuffer::try_from_span(payer_data.span()).unwrap())
+    }
+
+    var evm = Evm::new(world, Config::bogota_provisional())
+    var trace = Trace::new(steps: false, calls: true)
+    let rc = evm.transact(TxRequest::frame(b.into_tx()), provisional_block(), mut trace)
+    (evm, rc, trace)
+}
+
+#[test]
+fn provisional_solidity_assertion_without_assembly_reads_events_and_payer_in_assert_frames() {
+    let checker = solc_trace_check()
+    core::assert(checker.len() == SOLC_TRACE_CHECK_LEN)
+    core::assert(keccak256_word(checker.span()) == SOLC_TRACE_CHECK_KECCAK256)
+
+    let (evm, rc, trace) = run_assert_checker(checker.span(), with_payer: true)
+    core::assert(rc.invalid == VALID && rc.status == OK)
+    core::assert(rc.payer == Option::Some(SENDER))
+    core::assert(rc.frame_receipts.len() == 5)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[0].execution_gas == 107)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[1].execution_gas == 15752)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[2].execution_gas == 3296)
+    core::assert(rc.frame_receipts[3].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[3].execution_gas == 539)
+    core::assert(rc.frame_receipts[4].status == FRAME_STATUS_SUCCESS && rc.frame_receipts[4].execution_gas == 365)
+    core::assert(rc.frame_receipts[1].state_gas == STORAGE_SET)
+    core::assert(rc.frame_receipts[2].state_gas == 0 && rc.frame_receipts[3].state_gas == 0 && rc.frame_receipts[4].state_gas == 0)
+    core::assert(rc.gas_used == 132706 && rc.state_gas_used == STORAGE_SET && rc.execution_gas_used == 34786)
+    core::assert(evm.world().nonce(SENDER) == 1)
+    core::assert(evm.world().balance(SENDER) == 998_407_528)
+    core::assert(evm.world().balance(COINBASE) == 265_412)
+    core::assert(evm.world().storage_load(WORKER, 0) == 0x42)
+    // Calls: 0/1 VERIFY, 2/3 SENDER (the worker), 4/5 eventCount(), 6/7 eventWord(0), 8/9 gasPayer(). The three ASSERT
+    // frames are static calls from the entry point 0xaa and return one word each.
+    core::assert(trace.call_count() == 10)
+    core::assert(trace.call(4).enter && trace.call(4).kind == 0xfa && trace.call(4).from == ENTRY_POINT)
+    core::assert(trace.call(5).status == OK && trace.call_data(5).len() == 32)
+    core::assert(trace.call_data(5).read_word(0) == 1)
+    core::assert(trace.call(5).gas == 50_000 - 3296)
+    core::assert(trace.call(6).enter && trace.call(6).kind == 0xfa && trace.call(6).from == ENTRY_POINT)
+    core::assert(trace.call(7).status == OK && trace.call_data(7).len() == 32)
+    core::assert(trace.call_data(7).read_word(0) == 0x12345678)
+    core::assert(trace.call(7).gas == 50_000 - 539)
+    core::assert(trace.call(8).enter && trace.call(8).kind == 0xfa && trace.call(8).from == ENTRY_POINT)
+    core::assert(trace.call(9).status == OK && trace.call_data(9).len() == 32)
+    core::assert(trace.call_data(9).read_word(0) == SENDER)
+    core::assert(trace.call(9).gas == 50_000 - 365)
+}

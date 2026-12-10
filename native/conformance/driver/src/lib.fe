@@ -167,11 +167,7 @@ pub fn host_error<D: Display>(_ reason: D) -> i32 uses (out: mut Stdout) {
 }
 
 fn read_fork(_ reader: mut Reader) -> Option<Fork> {
-    match reader.word(bytes: 1) {
-        0 => Option::Some(Fork::Osaka),
-        1 => Option::Some(Fork::Amsterdam),
-        _ => Option::None,
-    }
+    Fork::from_wire_byte(reader.word(bytes: 1).downcast_truncate())
 }
 
 // The pre-state accounts; false if the world cannot hold them.
@@ -365,4 +361,39 @@ pub fn main() -> i32 uses (args: Args, input: mut Stdin, out: mut Stdout) {
         return 0
     }
     0
+}
+
+// The fork a case's first byte selects.
+fn fork_of(_ byte: u8) -> Option<Fork> {
+    var data = MemBuffer::new(1)
+    data[0] = byte
+    var reader = Reader { data, position: 0 }
+    read_fork(mut reader)
+}
+
+// 0 is Osaka, 1 Amsterdam, 2 `HegotaDevnet0`, 3 `BogotaEip8298` and 4 `BogotaProvisional`; no other byte
+// is a fork.
+#[test]
+fn the_fork_byte_selects_the_fork() {
+    core::assert(match fork_of(0) {
+        Option::Some(Fork::Osaka) => true,
+        _ => false,
+    })
+    core::assert(match fork_of(1) {
+        Option::Some(Fork::Amsterdam) => true,
+        _ => false,
+    })
+    core::assert(match fork_of(2) {
+        Option::Some(Fork::HegotaDevnet0) => true,
+        _ => false,
+    })
+    core::assert(match fork_of(3) {
+        Option::Some(Fork::BogotaEip8298) => true,
+        _ => false,
+    })
+    core::assert(match fork_of(4) {
+        Option::Some(Fork::BogotaProvisional) => true,
+        _ => false,
+    })
+    core::assert(fork_of(5).is_none())
 }

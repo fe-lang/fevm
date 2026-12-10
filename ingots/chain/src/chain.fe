@@ -2,7 +2,8 @@
 // steps of it that validating one from a witness shares.
 use core::{MemSpan, MemVec, Option, Result}
 use fevm::{
-    Block, BlockChanges, BlockEnv, BlockError, BlockOutput, Config, Evm, Receipt, StateSource, Withdrawal, WorldState,
+    Block, BlockChanges, BlockEnv, BlockError, BlockOutput, Config, Evm, Fork, Receipt, StateSource, Withdrawal,
+    WorldState,
 }
 use fevm::status::{ERR_HOST_ALLOCATION, VALID, is_evm_outcome}
 use fevm::trace::Tracer
@@ -11,7 +12,7 @@ use ingot::header::{Header, HeaderError}
 use ingot::receipt::encode_receipt
 use ingot::schedule::Schedule
 use ingot::state_trie::{NodeSource, Nodes, StateTrie, world_account}
-use ingot::transaction::{TxError, decode_transaction}
+use ingot::transaction::{TxError, decode_transaction_at}
 use ingot::trie::Trie
 
 // EIP-7934: the longest block RLP, 10 MiB less a 2 MiB margin.
@@ -201,8 +202,29 @@ pub struct Ran {
 pub fn run<S: StateSource, T: Tracer>(_ evm: own Evm<S>, _ header: Header, _ env: BlockEnv,
                                      _ withdrawals: own MemVec<Withdrawal>, _ withdrawals_trie: own Trie,
                                      _ tracer: mut T) -> (Evm<S>, Result<Import, Ran>) uses (rlp: MemSpan) {
-    var block = Block<S>::begin(evm, env, parent_hash: header.parent_hash,
-                                parent_beacon_block_root: header.parent_beacon_block_root)
+    run_with_zero_nonce_accounts(
+        evm, header, env, withdrawals, withdrawals_trie,
+        parent_fork: Option::None, zero_nonce_accounts: MemVec::new(), mut tracer,
+    )
+}
+
+/// As `run`, additionally passing `parent_fork` and `zero_nonce_accounts` for
+/// the EIP-8253 fork-transition upgrade (`Block::begin_with_zero_nonce_accounts`).
+pub fn run_with_zero_nonce_accounts<S: StateSource, T: Tracer>(
+    _ evm: own Evm<S>,
+    _ header: Header,
+    _ env: BlockEnv,
+    _ withdrawals: own MemVec<Withdrawal>,
+    _ withdrawals_trie: own Trie,
+    parent_fork: Option<Fork>,
+    zero_nonce_accounts: MemVec<u256>,
+    _ tracer: mut T,
+) -> (Evm<S>, Result<Import, Ran>) uses (rlp: MemSpan) {
+    var block = Block<S>::begin_with_zero_nonce_accounts(
+        evm, env, parent_hash: header.parent_hash,
+        parent_beacon_block_root: header.parent_beacon_block_root,
+        parent_fork, zero_nonce_accounts,
+    )
     var transactions_trie = Trie::new()
     var receipts_trie = Trie::new()
     var receipts: MemVec<Receipt> = MemVec::new()
@@ -224,7 +246,7 @@ pub fn run<S: StateSource, T: Tracer>(_ evm: own Evm<S>, _ header: Header, _ env
         let tx = next_transaction(mut transactions)
         transactions_trie.item().raw(tx)
         let decoded = if typed && tx.len() != 0 && tx[0] >= 0xc0 { Result::Err(TxError::Malformed) }
-            else { decode_transaction(tx) }
+            else { decode_transaction_at(fork: block.fork(), tx) }
         fault = match decoded {
             Result::Err(TxError::Allocation) => Option::Some(Import::Failed(ALLOCATION)),
             Result::Err(error) => Option::Some(Import::Invalid(InvalidBlock::Undecodable(index, error))),
@@ -329,7 +351,11 @@ impl Chain {
     // gives it back: `self.evm` is a hole until then.
     fn execute<T: Tracer>(mut self, _ header: Header, _ env: BlockEnv, _ withdrawals: own MemVec<Withdrawal>,
                           _ withdrawals_trie: own Trie, _ tracer: mut T) -> Import uses (rlp: MemSpan) {
-        let (evm, ran) = run(self.evm, header, env, withdrawals, withdrawals_trie, mut tracer)
+        let parent_fork = Option::Some(self.schedule.config_at(self.head.timestamp).fork)
+        let (evm, ran) = run_with_zero_nonce_accounts(
+            self.evm, header, env, withdrawals, withdrawals_trie,
+            parent_fork, zero_nonce_accounts: self.schedule.zero_nonce_accounts(), mut tracer,
+        )
         self.evm = evm
         let ran = match ran {
             Result::Ok(ran) => ran,

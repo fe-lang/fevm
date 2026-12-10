@@ -16,7 +16,7 @@ use fevm_chain::{
     HostFailure, Header, Import, Lack, NodeChanges, NodeError, NodePath, NodeSource, Nodes, Schedule, StateTrie,
     TrieFault, Validated, Verdict, checked_env, decode_block, mismatch, write_changes,
 }
-use fevm_chain::run as run_block
+use fevm_chain::run_with_zero_nonce_accounts as run_block
 use fevm_conformance::Reader
 use fevm_conformance::blocks::{header_rlp, read_bytes, read_chain, write_head, write_import}
 use ingot::stateless::{disagreement, verdict_name}
@@ -447,11 +447,17 @@ fn validate_over<S: StateSource>(_ rlp: MemSpan, _ parent: Header, _ store: own 
         Result::Ok(env) => env,
         Result::Err(import) => return (rejected(import, fault: Option::None), store, Option::None),
     }
+    let parent_fork = Option::Some(schedule.config_at(parent.timestamp).fork)
     let trie = StateTrie<Store>::partial(root: parent.state_root, store)
     let reading = Reading<S> { trie, rest, fault: Option::None }
     let evm = Evm<Reading<S>>::over(reading, config)
     var tracer = ()
-    let (evm, ran) = with (rlp) { run_block(evm, header, env, withdrawals, withdrawals_trie, mut tracer) }
+    let (evm, ran) = with (rlp) {
+        run_block(
+            evm, header, env, withdrawals, withdrawals_trie,
+            parent_fork, zero_nonce_accounts: schedule.zero_nonce_accounts(), mut tracer,
+        )
+    }
     let (var world, reading) = evm.into_parts()
     let fault = reading.fault
     let read = reading.into_trie()

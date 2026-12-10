@@ -21,6 +21,16 @@ pub const ERR_PRECOMPILE: i32 = 25
 pub const ERR_ADDRESS_COLLISION: i32 = 27
 // EIP-8024: DUPN, SWAPN or EXCHANGE with an immediate byte outside its range.
 pub const ERR_INVALID_IMMEDIATE: i32 = 28
+// EIP-8141: opcode or callee forbidden in the pure context of a proof frame.
+pub const ERR_IMPURE_INSTRUCTION: i32 = 30
+// EIP-8141: frame opcode outside a frame transaction, or undefined parameter or index.
+pub const ERR_UNAVAILABLE: i32 = 31
+// EIP-8298: SETCODEFROM in a system contract or delegated context, or creation adoption with return data.
+pub const ERR_CODE_ADOPTION: i32 = 32
+// EIP-8141: direct non-proof message call to a protocol verifier.
+pub const ERR_PROTOCOL_VERIFIER_CALL: i32 = 33
+// EIP-7851: SETSELFDELEGATE where the raw code of the current account is no delegation indicator.
+pub const ERR_SELF_DELEGATE_WITHOUT_DELEGATION: i32 = 34
 
 // Host failures. They abort the transaction and leave the pre-state; EVM code
 // never sees them.
@@ -36,6 +46,9 @@ pub fn exceptional(_ status: i32) -> bool {
         || status == ERR_RETURN_DATA_OOB || status == ERR_STATIC_WRITE
         || status == ERR_OUT_OF_GAS || status == ERR_CODE_PREFIX || status == ERR_PRECOMPILE
         || status == ERR_ADDRESS_COLLISION || status == ERR_INVALID_IMMEDIATE
+        || status == ERR_IMPURE_INSTRUCTION || status == ERR_UNAVAILABLE
+        || status == ERR_CODE_ADOPTION || status == ERR_PROTOCOL_VERIFIER_CALL
+        || status == ERR_SELF_DELEGATE_WITHOUT_DELEGATION
 }
 
 /// Outcomes defined by the EVM: success, revert and exceptional halts. Every
@@ -44,7 +57,7 @@ pub fn is_evm_outcome(_ status: i32) -> bool {
     status == OK || status == ERR_REVERT || exceptional(status)
 }
 
-pub fn status_name(_ status: i32) -> String<20> {
+pub fn status_name(_ status: i32) -> String<24> {
     match status {
         OK => "success",
         ERR_REVERT => "revert",
@@ -59,6 +72,11 @@ pub fn status_name(_ status: i32) -> String<20> {
         ERR_PRECOMPILE => "precompile_failure",
         ERR_ADDRESS_COLLISION => "address_collision",
         ERR_INVALID_IMMEDIATE => "invalid_immediate",
+        ERR_IMPURE_INSTRUCTION => "impure_instruction",
+        ERR_UNAVAILABLE => "unavailable",
+        ERR_CODE_ADOPTION => "code_adoption",
+        ERR_PROTOCOL_VERIFIER_CALL => "protocol_verifier_call",
+        ERR_SELF_DELEGATE_WITHOUT_DELEGATION => "not_delegated",
         ERR_HOST_ALLOCATION => "host_allocation",
         ERR_BALANCE_OVERFLOW => "balance_overflow",
         ERR_STATE_UNAVAILABLE => "state_unavailable",
@@ -90,6 +108,15 @@ pub const INVALID_CHAIN_ID: i32 = 17
 pub const INVALID_NO_AUTHORIZATIONS: i32 = 18
 // The block has less blob gas left than the transaction's blobs use.
 pub const INVALID_BLOB_GAS: i32 = 19
+// EIP-8141: frame transaction validity errors.
+pub const INVALID_FRAME_COUNT: i32 = 20
+pub const INVALID_FRAME: i32 = 21
+pub const INVALID_CLAIM: i32 = 22
+pub const INVALID_VERIFY_FRAME: i32 = 23
+pub const INVALID_SENDER_NOT_APPROVED: i32 = 24
+pub const INVALID_NO_PAYER: i32 = 25
+// EIP-8250: keyed nonce count or strict ordering error.
+pub const INVALID_NONCE_KEYS: i32 = 26
 
 pub fn invalid_name(_ invalid: i32) -> String<20> {
     match invalid {
@@ -113,6 +140,13 @@ pub fn invalid_name(_ invalid: i32) -> String<20> {
         INVALID_CHAIN_ID => "chain_id",
         INVALID_NO_AUTHORIZATIONS => "no_authorizations",
         INVALID_BLOB_GAS => "blob_gas",
+        INVALID_FRAME_COUNT => "frame_count",
+        INVALID_FRAME => "frame",
+        INVALID_CLAIM => "claim",
+        INVALID_VERIFY_FRAME => "verify_frame",
+        INVALID_SENDER_NOT_APPROVED => "sender_not_approved",
+        INVALID_NO_PAYER => "no_payer",
+        INVALID_NONCE_KEYS => "nonce_keys",
         _ => "unknown",
     }
 }

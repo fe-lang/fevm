@@ -1,5 +1,13 @@
-use core::{MemVec, Option}
+use core::{MemBuffer, MemSpan, MemVec, Option}
+use core::default::Default
 use ingot::state::Field
+
+/// EIP-8298: a pending code adoption waiting for top-level frame or creation exit.
+pub struct PendingCodeEntry { pub offset: usize, pub len: usize, pub hash: u256 }
+impl Copy for PendingCodeEntry {}
+impl Default for PendingCodeEntry {
+    fn default() -> Self { PendingCodeEntry { offset: 0, len: 0, hash: 0 } }
+}
 
 /// A mark on an address, one bit of its entry in the marks table. Undo
 /// clears the warm, touched and doomed marks a frame set; creation and read
@@ -57,6 +65,25 @@ pub enum ChangeKind {
     /// An EIP-7702 delegation, which replaced the delegation to `previous`,
     /// or no code.
     Delegation { pub previous: Option<u256>, pub existed: bool },
+    /// EIP-8298: code written by SETCODEFROM adoption, replacing arbitrary
+    /// previous bytes saved in the journal's code buffer.
+    CodeAdopted {
+        pub prev_offset: usize,
+        pub prev_len: usize,
+        pub prev_hash: u256,
+        pub existed: bool,
+        pub prev_adopted: bool,
+    },
+    /// EIP-8298: pending code map update recorded by SETCODEFROM.
+    PendingCode { pub had_previous: bool, pub prev_offset: usize, pub prev_len: usize, pub prev_hash: u256 },
+    /// EIP-8141: sender execution approval set by APPROVE.
+    FrameApprovedExecution,
+    /// EIP-8141: payer set by APPROVE.
+    FrameApprovedPayer,
+    /// EIP-8141: slot state-gas owner changed by SSTORE in a frame transaction.
+    SlotOwner { pub slot: u256, pub had_previous: bool, pub previous: usize },
+    /// EIP-8141: cross-frame SSTORE state-gas refund accrued for an earlier frame.
+    FrameRefund { pub frame: usize, pub previous: u64 },
 }
 impl Copy for ChangeKind {}
 
@@ -71,6 +98,7 @@ impl Change {
             ChangeKind::Storage { existed, .. } => !existed,
             ChangeKind::Code { existed } => !existed,
             ChangeKind::Delegation { existed, .. } => !existed,
+            ChangeKind::CodeAdopted { existed, .. } => !existed,
             _ => false,
         }
     }
@@ -79,8 +107,8 @@ impl Change {
     pub fn touches(self) -> bool {
         match self.kind {
             ChangeKind::Account { .. } | ChangeKind::Sender { .. } | ChangeKind::Contract { .. }
-                | ChangeKind::Code { .. } | ChangeKind::Delegation { .. } | ChangeKind::Mark(Mark::Touched)
-                | ChangeKind::Touch => true,
+                | ChangeKind::Code { .. } | ChangeKind::Delegation { .. } | ChangeKind::CodeAdopted { .. }
+                | ChangeKind::Mark(Mark::Touched) | ChangeKind::Touch => true,
             _ => false,
         }
     }
@@ -88,10 +116,10 @@ impl Change {
 
 // A growable list of changes. Undo only reads and pops changes, so it cannot
 // fail to allocate while unwinding a failed frame.
-pub struct Journal { changes: MemVec<Change> }
+pub struct Journal { changes: MemVec<Change>, saved_code: MemBuffer }
 
 impl Journal {
-    pub fn new() -> Self { Self { changes: MemVec::new() } }
+    pub fn new() -> Self { Self { changes: MemVec::new(), saved_code: MemBuffer::empty() } }
 
     pub fn len(self) -> usize { self.changes.len() }
 
@@ -102,5 +130,21 @@ impl Journal {
 
     pub fn pop(mut self) -> Change { self.changes.pop().unwrap() }
 
-    pub fn clear(mut self) { self.changes.clear() }
+    /// Appends `code` to the journal's saved code buffer and returns its offset.
+    pub fn save_code(mut self, _ code: MemSpan) -> Option<usize> {
+        let offset = self.saved_code.len()
+        if code.len() == 0 { return Option::Some(offset) }
+        if !self.saved_code.try_reserve(code.len()) { return Option::None }
+        self.saved_code.extend_from(code)
+        Option::Some(offset)
+    }
+
+    pub fn code_slice(self, offset: usize, len: usize) -> ref MemSpan {
+        self.saved_code.slice(offset, len)
+    }
+
+    pub fn clear(mut self) {
+        self.changes.clear()
+        self.saved_code.truncate(0)
+    }
 }

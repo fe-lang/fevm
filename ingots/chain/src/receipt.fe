@@ -1,37 +1,63 @@
 // The consensus encoding of a receipt, which the receipts trie holds.
-use core::{MemBuffer, Option}
-use fevm::{Bloom, ERR_REVERT, LogBuffer, OK, Receipt}
+use fevm::frame::{FRAME_STATUS_FAILURE, FRAME_STATUS_SKIPPED, FRAME_STATUS_SUCCESS}
+use core::{MemBuffer, MemVec, Option}
+use fevm::{Bloom, ERR_REVERT, FrameReceipt, LogBuffer, OK, Receipt}
+use fevm::processor::TX_FRAME
 use fevm::status::VALID
 use fevm_rlp::Encoder
 use ingot::trie::Trie
 
+fn encode_logs(_ rlp: mut Encoder, _ logs_buf: LogBuffer) {
+    let logs = rlp.begin()
+    var index: u64 = 0
+    while index < logs_buf.len() {
+        let entry = logs_buf.entry(index)
+        let log = rlp.begin()
+        rlp.fixed(entry.address, len: 20)
+        let topics = rlp.begin()
+        for topic in 0..entry.topic_count.downcast_truncate() { rlp.fixed(entry.topics[topic], len: 32) }
+        rlp.end(topics)
+        rlp.bytes(logs_buf.payload(index))
+        rlp.end(log)
+        index += 1
+    }
+    rlp.end(logs)
+}
+
 /// Puts the receipt of a transaction of type `kind`: `rlp([status,
-/// cumulative_gas_used, logs_bloom, logs])`, with status 1 for a successful
-/// message and 0 otherwise, each log `[address, [topic, ...], data]`; after
-/// the type for a typed transaction (EIP-2718).
+/// cumulative_gas_used, logs_bloom, logs])` for ordinary transactions, or for
+/// EIP-8141 type 6 frame transactions `0x06 || rlp([cumulative_gas_used,
+/// payer, [[status, [exec_gas, state_gas], logs], ...]])` (no bloom field).
 pub fn encode_receipt(_ rlp: mut Encoder, _ receipt: Receipt, kind: u8) {
     // A type, below 0x80, is its own RLP.
     if kind != 0 { rlp.uint(kind as u256) }
+    if kind == TX_FRAME {
+        let list = rlp.begin()
+        rlp.uint(receipt.cumulative_gas_used as u256)
+        rlp.fixed(receipt.payer.unwrap_or(default: 0), len: 20)
+        let frames = rlp.begin()
+        for i in 0..receipt.frame_receipts.len() {
+            let frame = ref receipt.frame_receipts[i]
+            let item = rlp.begin()
+            rlp.uint(frame.status as u256)
+            let gas = rlp.begin()
+            rlp.uint(frame.execution_gas as u256)
+            rlp.uint(frame.state_gas as u256)
+            rlp.end(gas)
+            encode_logs(mut rlp, frame.logs)
+            rlp.end(item)
+        }
+        rlp.end(frames)
+        rlp.end(list)
+        return
+    }
     let list = rlp.begin()
     rlp.uint(if receipt.status == OK { 1 } else { 0 })
     rlp.uint(receipt.cumulative_gas_used as u256)
     var bloom = Bloom::new()
     bloom.add_logs(receipt.logs)
     rlp.words(bloom.words)
-    let logs = rlp.begin()
-    var index: u64 = 0
-    while index < receipt.logs.len() {
-        let entry = receipt.logs.entry(index)
-        let log = rlp.begin()
-        rlp.fixed(entry.address, len: 20)
-        let topics = rlp.begin()
-        for topic in 0..entry.topic_count.downcast_truncate() { rlp.fixed(entry.topics[topic], len: 32) }
-        rlp.end(topics)
-        rlp.bytes(receipt.logs.payload(index))
-        rlp.end(log)
-        index += 1
-    }
-    rlp.end(logs)
+    encode_logs(mut rlp, receipt.logs)
     rlp.end(list)
 }
 
@@ -40,6 +66,7 @@ fn receipt(status: i32, cumulative_gas_used: u64, logs: own LogBuffer) -> Receip
     Receipt {
         invalid: VALID, status, gas_used: 0, cumulative_gas_used, gas_refunded: 0, execution_gas_used: 0,
         state_gas_used: 0, created: Option::None, output: MemBuffer::empty(), logs,
+        payer: Option::None, frame_receipts: MemVec::new(),
     }
 }
 
@@ -114,4 +141,40 @@ fn receipts_root_crosses_index_boundaries() {
         }
         core::assert(receipts.root().unwrap() == roots[test])
     }
+}
+
+#[test]
+fn bogota_frame_receipt_encodes_three_fields_without_bloom() {
+    // Hand-derived from EthLib Blocks/Receipt.lean `Receipt.toItem` and `FrameReceipt` Codec:
+    //   0x06 || RLP([cumulative_gas_used=0x032359 (205657), payer=0x1111,
+    //                [[1, [107, 0], []], [0, [3000, 0], []], [2, [0, 0], []]]])
+    var frame_receipts: MemVec<FrameReceipt> = MemVec::new()
+    core::assert(frame_receipts.try_push(FrameReceipt {
+        status: FRAME_STATUS_SUCCESS, execution_gas: 107, state_gas: 0, logs: LogBuffer::new(),
+    }).is_ok())
+    core::assert(frame_receipts.try_push(FrameReceipt {
+        status: FRAME_STATUS_FAILURE, execution_gas: 3000, state_gas: 0, logs: LogBuffer::new(),
+    }).is_ok())
+    core::assert(frame_receipts.try_push(FrameReceipt {
+        status: FRAME_STATUS_SKIPPED, execution_gas: 0, state_gas: 0, logs: LogBuffer::new(),
+    }).is_ok())
+    let r = Receipt {
+        invalid: VALID, status: OK, gas_used: 205_657, cumulative_gas_used: 205_657, gas_refunded: 0,
+        execution_gas_used: 22_057, state_gas_used: 183_600, created: Option::None, output: MemBuffer::empty(),
+        logs: LogBuffer::new(), payer: Option::Some(0x1111), frame_receipts,
+    }
+    var enc = Encoder::new()
+    encode_receipt(mut enc, r, kind: TX_FRAME)
+    let encoded = enc.finish().unwrap()
+    let expected: [u8; 48] = [
+        0x06, 0xee,
+        0x83, 0x03, 0x23, 0x59,
+        0x94, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+        0xd4,
+        0xc5, 0x01, 0xc2, 0x6b, 0x80, 0xc0,
+        0xc7, 0x80, 0xc4, 0x82, 0x0b, 0xb8, 0x80, 0xc0,
+        0xc5, 0x02, 0xc2, 0x80, 0x80, 0xc0,
+    ]
+    core::assert(encoded.len() == 48)
+    for i in 0..48 { core::assert(encoded[i] == expected[i]) }
 }

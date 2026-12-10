@@ -1,0 +1,12 @@
+// Compiled test contracts and the checks for their recorded lengths and hashes.
+use core::{MemBuffer, MemSpan}
+use keccak::keccak256_word
+
+pub use pq_wallet::*
+pub use samples::*
+
+pub(ingot) fn checked_code(_ hex: MemSpan, length: usize, hash: u256) -> MemBuffer {
+    core::assert(hex.len() == length)
+    core::assert(keccak256_word(hex) == hash)
+    MemBuffer::try_from_span(hex).unwrap()
+}

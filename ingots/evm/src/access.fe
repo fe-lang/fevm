@@ -2,9 +2,9 @@
 use core::{MemBuffer, MemSpan, MemVec, Option}
 use core::ops::Ord
 use fevm_rlp::Encoder
-use keccak::Keccak256
+use keccak::{Keccak256, keccak256_word}
 use swisstable::SwissTable
-use ingot::state::{StorageKey, delegation}
+use ingot::state::{EMPTY_CODE_HASH, StorageKey, designator}
 
 // EIP-7928: the gas of a block's gas limit that each of the list's accounts
 // and storage keys takes.
@@ -19,9 +19,18 @@ impl Copy for WordChange {}
 struct SlotChange { address: u256, slot: u256, index: u32, value: u256, start: u256, dropped: bool }
 impl Copy for SlotChange {}
 
-// Code after `index`: `len` bytes at `offset` of the recorder's code. Before
-// it the account had the delegation `start`, or no code.
-struct CodeChange { address: u256, index: u32, offset: usize, len: usize, start: Option<u256>, dropped: bool }
+// Code after `index`: `len` bytes at `offset` of the recorder's code, or an
+// adopted code hash (EIP-8298) when `adopted` is Some. `start_hash` is the
+// account's code hash before `index`.
+struct CodeChange {
+    address: u256,
+    index: u32,
+    offset: usize,
+    len: usize,
+    start_hash: u256,
+    adopted: Option<u256>,
+    dropped: bool,
+}
 impl Copy for CodeChange {}
 
 impl Ord for WordChange {
@@ -218,19 +227,57 @@ impl AccessRecorder {
     /// Notes the code `post` of an account that had the delegation `pre`, or
     /// no code.
     pub fn code(mut self, _ address: u256, pre: Option<u256>, post: MemSpan) {
+        let pre_hash = match pre {
+            Option::Some(delegate) => keccak256_word(designator(delegate)),
+            Option::None => EMPTY_CODE_HASH,
+        }
+        let post_hash = if post.len() == 0 { EMPTY_CODE_HASH } else { keccak256_word(post) }
+        self.code_with_hash(address, pre_hash, post, post_hash, adopted: false)
+    }
+
+    /// Notes a code change from `pre_hash` to `post_hash` (`post` bytes).
+    /// When `adopted` is true (EIP-8298), encodes `[index, b"", post_hash]`.
+    pub fn code_with_hash(mut self, _ address: u256, pre_hash: u256, post: MemSpan, post_hash: u256, adopted: bool) {
         for position in self.at_index.codes..self.scope.codes {
             let change = self.codes[position]
             if change.address == address && !change.dropped {
-                let restored = if post.len() == 0 { change.start.is_none() } else { delegation(post) == change.start && change.start.is_some() }
-                let Option::Some(offset) = self.keep_code(post) else { return }
-                self.codes[position] = CodeChange { address, index: change.index, offset, len: post.len(), start: change.start, dropped: restored }
+                let restored = post_hash == change.start_hash
+                if !restored && pre_hash == post_hash { return }
+                if restored {
+                    self.codes[position] = CodeChange {
+                        address, index: change.index, offset: 0, len: 0, start_hash: change.start_hash,
+                        adopted: Option::None, dropped: true,
+                    }
+                    return
+                }
+                if adopted {
+                    self.codes[position] = CodeChange {
+                        address, index: change.index, offset: 0, len: 0, start_hash: change.start_hash,
+                        adopted: Option::Some(post_hash), dropped: false,
+                    }
+                } else {
+                    let Option::Some(offset) = self.keep_code(post) else { return }
+                    self.codes[position] = CodeChange {
+                        address, index: change.index, offset, len: post.len(), start_hash: change.start_hash,
+                        adopted: Option::None, dropped: false,
+                    }
+                }
                 return
             }
         }
-        let same = if post.len() == 0 { pre.is_none() } else { pre.is_some() && delegation(post) == pre }
-        if same { return }
-        let Option::Some(offset) = self.keep_code(post) else { return }
-        let change = CodeChange { address, index: self.index, offset, len: post.len(), start: pre, dropped: false }
+        if pre_hash == post_hash { return }
+        let change = if adopted {
+            CodeChange {
+                address, index: self.index, offset: 0, len: 0, start_hash: pre_hash,
+                adopted: Option::Some(post_hash), dropped: false,
+            }
+        } else {
+            let Option::Some(offset) = self.keep_code(post) else { return }
+            CodeChange {
+                address, index: self.index, offset, len: post.len(), start_hash: pre_hash,
+                adopted: Option::None, dropped: false,
+            }
+        }
         if self.codes.try_push(change).is_err() { self.failed = true }
     }
 
@@ -335,7 +382,13 @@ impl AccessRecorder {
                 if change.dropped { continue }
                 let item = rlp.begin()
                 rlp.uint(change.index as u256)
-                rlp.bytes(self.code.slice(offset: change.offset, len: change.len))
+                match change.adopted {
+                    Option::Some(code_hash) => {
+                        rlp.bytes(self.code.slice(offset: 0, len: 0))
+                        rlp.fixed(code_hash, len: 32)
+                    },
+                    Option::None => rlp.bytes(self.code.slice(offset: change.offset, len: change.len)),
+                }
                 rlp.end(item)
             }
             rlp.end(codes)
