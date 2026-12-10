@@ -36,19 +36,24 @@ use ingot::frame::{
     FRAME_STATUS_SKIPPED,
     FRAME_STATUS_SUCCESS,
     FRAME_TX_TYPE,
+    FrameContext,
     FrameDecodeError,
     FrameTx,
     LEANSPHINCS_VERIFIER,
     P256_VERIFIER,
     SECP256K1_VERIFIER,
+    SET_DELEGATE_DATA_LENGTH,
+    SET_DELEGATE_SELECTOR,
     TxFrame,
     frame_disbursement,
     frame_fees,
     frame_intrinsic_gas,
     validate_frame_tx,
 }
-use ingot::gas::{NEW_ACCOUNT, STORAGE_SET}
-use ingot::processor::{GAS_PER_BLOB, TX_FRAME, TxRequest}
+use ingot::frame_processor::execute_frame
+use ingot::gas::{AUTH_BASE, NEW_ACCOUNT, STORAGE_SET}
+use ingot::logs::LogBuffer
+use ingot::processor::{GAS_PER_BLOB, TX_FRAME, TX_LEGACY, TxEnv, TxRequest}
 use ingot::state::{ECDSA_DISABLED_BIT, WorldState, address_word, designator}
 use ingot::status::{
     INVALID_BLOB_COUNT,
@@ -64,6 +69,7 @@ use ingot::status::{
     INVALID_NO_PAYER,
     INVALID_NONCE,
     INVALID_NONCE_LIMIT,
+    INVALID_SENDER_CODE,
     INVALID_SENDER_NOT_APPROVED,
     INVALID_TX_TYPE,
     INVALID_VERIFY_FRAME,
@@ -71,7 +77,9 @@ use ingot::status::{
     VALID,
 }
 use ingot::trace::Trace
-use ingot::types::{Config, default_block_env}
+use ingot::transaction::Transaction
+use ingot::types::{Config, default_block_env, empty_bytes}
+use ingot::vm::Buffers
 
 fn proof_frame_data(key: u256, message: u256, proof: MemBuffer) -> MemBuffer {
     var data = MemBuffer::empty()
@@ -1823,4 +1831,387 @@ fn frame_tx_atomic_batch_of_three_frames_failing_at_first_does_not_leak_checkpoi
     core::assert(receipt.frame_receipts[2].status == FRAME_STATUS_SKIPPED)
     core::assert(receipt.frame_receipts[3].status == FRAME_STATUS_SKIPPED)
     core::assert(evm.world().storage_load(address: 0x3333, slot: 0) == 0)
+}
+
+fn set_delegate_data(_ delegate: u256) -> MemBuffer {
+    var data = MemBuffer::new(SET_DELEGATE_DATA_LENGTH)
+    for i in 0..4 {
+        data[i] = SET_DELEGATE_SELECTOR[i]
+    }
+    for i in 0..20 {
+        data[4 + i] = (delegate >> ((19 - i) * 8) as u256).downcast_truncate()
+    }
+    data
+}
+
+fn signed_default_delegate_tx(_ frames: own MemVec<TxFrame>, max_fee: u256) -> FrameTx {
+    var tx = make_tx(sender: PRIV1_ADDRESS, nonce: 0, frames, max_fee, max_priority: 0)
+    let sig_hash = tx.sig_hash<HegotaDevnet0>().unwrap()
+    let f0 = mut tx.frames[0]
+    f0.data = proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: sign_secp256k1_priv1(sig_hash))
+    tx
+}
+
+fn has_disabled_delegate(_ world: WorldState, _ account: u256, _ delegate: u256) -> bool {
+    let expected = designator(delegate | ECDSA_DISABLED_BIT)
+    let code = world.code(account)
+    if code.len() != 23 { return false }
+    for i in 0..23 {
+        if code[i] != expected[i] { return false }
+    }
+    true
+}
+
+#[test]
+fn frame_tx_default_code_set_delegate_valid_and_follow_up_frame() {
+    // Existing codeless EOA (PRIV1_ADDRESS) sets an ECDSA-disabled delegation via default code
+    // (0xca5eb5e1 || delegate) and the next SENDER frame immediately executes the delegate's code.
+    let delegate: u256 = 0xd7
+    var world = WorldState::empty()
+    core::assert(world.set_balance(PRIV1_ADDRESS, 10_000_000_000))
+    // Delegate 0xd7: PUSH1 0x77, PUSH0, SSTORE, STOP.
+    core::assert(world.set_code(address: delegate, code: [0x60 as u8, 0x77, 0x5f, 0x55, 0x00]) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+        execution_limit: 3_100, state_limit: 0, value: 0,
+        data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 100, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+        execution_limit: 9_100, state_limit: AUTH_BASE, value: 0,
+        data: set_delegate_data(delegate),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+        execution_limit: 50_000, state_limit: STORAGE_SET, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+
+    let tx = signed_default_delegate_tx(frames, max_fee: 10_000_000)
+    let receipt = run_frame_tx(mut evm, tx, base_fee: 1)
+    core::assert(receipt.invalid == VALID && receipt.status == OK)
+    core::assert(receipt.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(receipt.frame_receipts[2].execution_gas == 9_100)
+    core::assert(receipt.frame_receipts[2].state_gas == AUTH_BASE)
+    core::assert(receipt.frame_receipts[2].logs.len() == 0)
+    // Frame 3 resolves the new delegation: warm sender (100) + cold delegate (3000)
+    // + PUSH1(3) + PUSH0(2) + cold SSTORE(12100) = 15205. Paying cold delegate confirms
+    // the set-delegate operation did not access or warm `delegate`.
+    core::assert(receipt.frame_receipts[3].status == FRAME_STATUS_SUCCESS)
+    core::assert(receipt.frame_receipts[3].execution_gas == 15_205)
+    core::assert(receipt.frame_receipts[3].state_gas == STORAGE_SET)
+    core::assert(has_disabled_delegate(evm.world(), PRIV1_ADDRESS, delegate))
+    core::assert(evm.world().storage_load(PRIV1_ADDRESS, 0) == 0x77)
+    core::assert(evm.world().nonce(PRIV1_ADDRESS) == 1)
+
+    // ECDSA origination is now disabled for PRIV1_ADDRESS.
+    let legacy = TxEnv {
+        kind: TX_LEGACY, chain_id: Option::Some(1), sender: PRIV1_ADDRESS, to: 0x2222, creates: false,
+        nonce: 1, gas_limit: 100_000, gas_price: 1, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    var block = default_block_env()
+    block.chainid = 1
+    block.gaslimit = 30_000_000
+    core::assert(evm.validate(TxRequest::new(legacy, data: empty_bytes()), block) == INVALID_SENDER_CODE)
+}
+
+#[test]
+fn frame_tx_default_code_set_delegate_nonexistent_sender_and_atomic_batch() {
+    let delegate: u256 = 0xd8
+    let sponsor: u256 = 0x5555
+    // 1. Non-existent tx.sender: execution-only VERIFY first, then set-delegate pays
+    // NEW_ACCOUNT + AUTH_BASE, then sponsor VERIFY approves payment with 0 state gas.
+    var world = WorldState::empty()
+    core::assert(world.set_balance(sponsor, 10_000_000_000))
+    // Sponsor code: PUSH1 1, PUSH0, PUSH0, APPROVE.
+    core::assert(world.set_code(address: sponsor, code: [0x60 as u8, 0x01, 0x5f, 0x5f, 0xaa]) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+        execution_limit: 3_100, state_limit: 0, value: 0,
+        data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 2, target: Option::None,
+        execution_limit: 100, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+        execution_limit: 9_100, state_limit: NEW_ACCOUNT + AUTH_BASE, value: 0,
+        data: set_delegate_data(delegate),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 1, target: Option::Some(sponsor),
+        execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx = signed_default_delegate_tx(frames, max_fee: 10_000_000)
+    let r = run_frame_tx(mut evm, tx, base_fee: 1)
+    core::assert(r.invalid == VALID && r.status == OK && r.payer == Option::Some(sponsor))
+    core::assert(r.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(r.frame_receipts[2].execution_gas == 9_100)
+    core::assert(r.frame_receipts[2].state_gas == NEW_ACCOUNT + AUTH_BASE)
+    core::assert(r.frame_receipts[3].status == FRAME_STATUS_SUCCESS && r.frame_receipts[3].state_gas == 0)
+    core::assert(has_disabled_delegate(evm.world(), PRIV1_ADDRESS, delegate))
+    core::assert(evm.world().nonce(PRIV1_ADDRESS) == 1)
+
+    // Non-existent tx.sender with 1 state gas too few halts exceptionally, consuming all execution gas.
+    var world_low = WorldState::empty()
+    core::assert(world_low.set_balance(sponsor, 10_000_000_000))
+    core::assert(world_low.set_code(address: sponsor, code: [0x60 as u8, 0x01, 0x5f, 0x5f, 0xaa]) == OK)
+    var evm_low = Evm::new(world_low, Config::hegota_devnet_0())
+    var f_low: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_low.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+        execution_limit: 3_100, state_limit: 0, value: 0,
+        data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+    )).is_ok())
+    core::assert(f_low.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 2, target: Option::None,
+        execution_limit: 100, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f_low.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+        execution_limit: 15_000, state_limit: NEW_ACCOUNT + AUTH_BASE - 1, value: 0,
+        data: set_delegate_data(delegate),
+    )).is_ok())
+    core::assert(f_low.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 1, target: Option::Some(sponsor),
+        execution_limit: 10_000, state_limit: NEW_ACCOUNT, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let r_low = run_frame_tx(mut evm_low, signed_default_delegate_tx(f_low, max_fee: 10_000_000), base_fee: 1)
+    core::assert(r_low.invalid == VALID && r_low.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+    core::assert(r_low.frame_receipts[2].execution_gas == 15_000 && r_low.frame_receipts[2].state_gas == 0)
+    core::assert(evm_low.world().code_size(PRIV1_ADDRESS) == 0)
+
+    // 2. Atomic batch (EIP-8141 Example 1c): set-delegate with ATOMIC_BATCH_FLAG followed by setup.
+    // Delegate 0xd8: PUSH0, CALLDATALOAD, PUSH1 248, SHR, PUSH1 1, EQ, PUSH1 14, JUMPI, PUSH0, PUSH0, REVERT,
+    //                JUMPDEST(14), PUSH1 0x99, PUSH0, SSTORE, STOP.
+    let setup_code: [u8; 20] = [
+        0x5f, 0x35, 0x60, 0xf8, 0x1c, 0x60, 0x01, 0x14, 0x60, 0x0e, 0x57,
+        0x5f, 0x5f, 0xfd,
+        0x5b, 0x60, 0x99, 0x5f, 0x55, 0x00,
+    ]
+    for succeed in [true, false] {
+        var bw = WorldState::empty()
+        core::assert(bw.set_balance(PRIV1_ADDRESS, 10_000_000_000))
+        core::assert(bw.set_code(address: delegate, code: setup_code) == OK)
+        var bevm = Evm::new(bw, Config::hegota_devnet_0())
+        var bf: MemVec<TxFrame> = MemVec::new()
+        core::assert(bf.try_push(make_frame(
+            mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+            execution_limit: 3_100, state_limit: 0, value: 0,
+            data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+        )).is_ok())
+        core::assert(bf.try_push(make_frame(
+            mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+            execution_limit: 100, state_limit: 0, value: 0, data: MemBuffer::empty(),
+        )).is_ok())
+        core::assert(bf.try_push(make_frame(
+            mode: FRAME_MODE_SENDER, flags: FLAG_ATOMIC_BATCH, target: Option::None,
+            execution_limit: 9_100, state_limit: AUTH_BASE, value: 0,
+            data: set_delegate_data(delegate),
+        )).is_ok())
+        core::assert(bf.try_push(make_frame(
+            mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+            execution_limit: 50_000, state_limit: STORAGE_SET, value: 0,
+            data: buf_from([if succeed { 1 as u8 } else { 0 as u8 }]),
+        )).is_ok())
+        let br = run_frame_tx(mut bevm, signed_default_delegate_tx(bf, max_fee: 10_000_000), base_fee: 1)
+        core::assert(br.invalid == VALID && br.status == OK)
+        if succeed {
+            core::assert(br.frame_receipts[2].status == FRAME_STATUS_SUCCESS && br.frame_receipts[2].state_gas == AUTH_BASE)
+            core::assert(br.frame_receipts[3].status == FRAME_STATUS_SUCCESS)
+            core::assert(has_disabled_delegate(bevm.world(), PRIV1_ADDRESS, delegate))
+            core::assert(bevm.world().storage_load(PRIV1_ADDRESS, 0) == 0x99)
+        } else {
+            core::assert(br.frame_receipts[3].status == FRAME_STATUS_FAILURE)
+            core::assert(br.frame_receipts[2].state_gas == 0)
+            core::assert(bevm.world().code_size(PRIV1_ADDRESS) == 0)
+            core::assert(bevm.world().storage_load(PRIV1_ADDRESS, 0) == 0)
+        }
+    }
+}
+
+#[test]
+fn frame_tx_default_code_set_delegate_reverts_halts_and_fallthrough() {
+    let delegate: u256 = 0xd9
+
+    // 1. Step 1 reverts (wrong data lengths and zero delegate) keep remaining gas: execution_gas == 100.
+    let bad_lengths: [usize; 4] = [4, 23, 25, 36]
+    for bad_len in bad_lengths {
+        var data = MemBuffer::new(bad_len)
+        for i in 0..4 { data[i] = SET_DELEGATE_SELECTOR[i] }
+        if bad_len > 4 { data[bad_len - 1] = 0xd9 }
+        var world = WorldState::empty()
+        core::assert(world.set_balance(PRIV1_ADDRESS, 10_000_000_000))
+        var evm = Evm::new(world, Config::hegota_devnet_0())
+        var frames: MemVec<TxFrame> = MemVec::new()
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+            execution_limit: 3_100, state_limit: 0, value: 0,
+            data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+        )).is_ok())
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+            execution_limit: 100, state_limit: 0, value: 0, data: MemBuffer::empty(),
+        )).is_ok())
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+            execution_limit: 20_000, state_limit: AUTH_BASE, value: 0, data,
+        )).is_ok())
+        let r = run_frame_tx(mut evm, signed_default_delegate_tx(frames, max_fee: 10_000_000), base_fee: 1)
+        core::assert(r.invalid == VALID && r.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(r.frame_receipts[2].execution_gas == 100 && r.frame_receipts[2].state_gas == 0)
+        core::assert(evm.world().code_size(PRIV1_ADDRESS) == 0)
+    }
+    // Zero delegate address.
+    {
+        var world = WorldState::empty()
+        core::assert(world.set_balance(PRIV1_ADDRESS, 10_000_000_000))
+        var evm = Evm::new(world, Config::hegota_devnet_0())
+        var frames: MemVec<TxFrame> = MemVec::new()
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+            execution_limit: 3_100, state_limit: 0, value: 0,
+            data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+        )).is_ok())
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+            execution_limit: 100, state_limit: 0, value: 0, data: MemBuffer::empty(),
+        )).is_ok())
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+            execution_limit: 20_000, state_limit: AUTH_BASE, value: 0,
+            data: set_delegate_data(0),
+        )).is_ok())
+        let r = run_frame_tx(mut evm, signed_default_delegate_tx(frames, max_fee: 10_000_000), base_fee: 1)
+        core::assert(r.invalid == VALID && r.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(r.frame_receipts[2].execution_gas == 100 && r.frame_receipts[2].state_gas == 0)
+        core::assert(evm.world().code_size(PRIV1_ADDRESS) == 0)
+    }
+
+    // 2. Step 2 revert: missing secp256k1 claim reverts keeping gas (tested directly via execute_frame
+    // with sender already approved and no matching secp256k1 PROOF frame).
+    {
+        var world = WorldState::empty()
+        core::assert(world.set_balance(PRIV1_ADDRESS, 10_000_000_000))
+        var frames: MemVec<TxFrame> = MemVec::new()
+        // Proof for wrong key (0x2222) and proof for wrong message (1 != sig_hash): neither satisfies Step 2.
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+            execution_limit: 3_100, state_limit: 0, value: 0,
+            data: proof_frame_data(key: 0x2222, message: 0, proof: MemBuffer::new(65)),
+        )).is_ok())
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+            execution_limit: 3_100, state_limit: 0, value: 0,
+            data: proof_frame_data(key: PRIV1_ADDRESS, message: 1, proof: MemBuffer::new(65)),
+        )).is_ok())
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+            execution_limit: 20_000, state_limit: AUTH_BASE, value: 0,
+            data: set_delegate_data(delegate),
+        )).is_ok())
+        let tx_obj = make_tx(sender: PRIV1_ADDRESS, nonce: 0, frames, max_fee: 0, max_priority: 0)
+        let sig_hash = tx_obj.sig_hash<HegotaDevnet0>().unwrap()
+        var tx = Transaction::new(world, sender: PRIV1_ADDRESS, destination: PRIV1_ADDRESS, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+        tx.set_frame_context(FrameContext {
+            tx: tx_obj, sig_hash, legacy_nonce: 0, max_cost: 0, index: 2,
+            receipts: MemVec::new(), events: LogBuffer::new(),
+        })
+        core::assert(tx.set_sender_approved() == OK)
+        var tracer = ()
+        let res = execute_frame<HegotaDevnet0>(mut tx, index: 2, default_block_env(), gas_price: 0, mut tracer).unwrap()
+        core::assert(res.status == FRAME_STATUS_FAILURE && res.execution_gas == 100 && res.state_gas == 0)
+        core::assert(tx.code_size(PRIV1_ADDRESS) == 0)
+        tx.finish(commit: false, gas_spent: 0)
+    }
+
+    // 3. Step 4 halts: insufficient execution gas (9099) or insufficient state gas (AUTH_BASE - 1)
+    // consume the full frame execution limit.
+    for (exec_lim, state_lim) in [(9_099 as u64, AUTH_BASE), (20_000 as u64, AUTH_BASE - 1)] {
+        var world = WorldState::empty()
+        core::assert(world.set_balance(PRIV1_ADDRESS, 10_000_000_000))
+        var evm = Evm::new(world, Config::hegota_devnet_0())
+        var frames: MemVec<TxFrame> = MemVec::new()
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+            execution_limit: 3_100, state_limit: 0, value: 0,
+            data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+        )).is_ok())
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+            execution_limit: 100, state_limit: 0, value: 0, data: MemBuffer::empty(),
+        )).is_ok())
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+            execution_limit: exec_lim, state_limit: state_lim, value: 0,
+            data: set_delegate_data(delegate),
+        )).is_ok())
+        let r = run_frame_tx(mut evm, signed_default_delegate_tx(frames, max_fee: 10_000_000), base_fee: 1)
+        core::assert(r.invalid == VALID && r.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(r.frame_receipts[2].execution_gas == exec_lim && r.frame_receipts[2].state_gas == 0)
+        core::assert(evm.world().code_size(PRIV1_ADDRESS) == 0)
+    }
+
+    // 4. Non-matching default-code frames succeed as empty code without setting a delegation:
+    //    DEFAULT mode to sender, SENDER mode to other codeless account, SENDER mode with other data.
+    {
+        var world = WorldState::empty()
+        core::assert(world.set_balance(PRIV1_ADDRESS, 10_000_000_000))
+        var evm = Evm::new(world, Config::hegota_devnet_0())
+        var frames: MemVec<TxFrame> = MemVec::new()
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+            execution_limit: 3_100, state_limit: 0, value: 0,
+            data: proof_frame_data(key: PRIV1_ADDRESS, message: 0, proof: MemBuffer::new(65)),
+        )).is_ok())
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+            execution_limit: 100, state_limit: 0, value: 0, data: MemBuffer::empty(),
+        )).is_ok())
+        // Frame 2: DEFAULT mode to sender with set_delegate_data -> empty code success.
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::None,
+            execution_limit: 20_000, state_limit: AUTH_BASE, value: 0,
+            data: set_delegate_data(delegate),
+        )).is_ok())
+        // Frame 3: SENDER mode to another codeless target 0x9999 with set_delegate_data -> empty code success.
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x9999),
+            execution_limit: 20_000, state_limit: AUTH_BASE, value: 0,
+            data: set_delegate_data(delegate),
+        )).is_ok())
+        // Frame 4: SENDER mode to sender with 3-byte prefix -> empty code success.
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+            execution_limit: 20_000, state_limit: AUTH_BASE, value: 0,
+            data: buf_from([0xca as u8, 0x5e, 0xb5]),
+        )).is_ok())
+        // Frame 5: SENDER mode to sender with nonzero value self-transfer and set_delegate_data -> succeeds.
+        core::assert(frames.try_push(make_frame(
+            mode: FRAME_MODE_SENDER, flags: 0, target: Option::None,
+            execution_limit: 9_100, state_limit: AUTH_BASE, value: 50,
+            data: set_delegate_data(delegate),
+        )).is_ok())
+        let r = run_frame_tx(mut evm, signed_default_delegate_tx(frames, max_fee: 10_000_000), base_fee: 1)
+        core::assert(r.invalid == VALID && r.status == OK)
+        core::assert(r.frame_receipts[2].status == FRAME_STATUS_SUCCESS && r.frame_receipts[2].execution_gas == 100 && r.frame_receipts[2].state_gas == 0)
+        core::assert(r.frame_receipts[3].status == FRAME_STATUS_SUCCESS && r.frame_receipts[3].execution_gas == 3_000 && r.frame_receipts[3].state_gas == 0)
+        core::assert(r.frame_receipts[4].status == FRAME_STATUS_SUCCESS && r.frame_receipts[4].execution_gas == 100 && r.frame_receipts[4].state_gas == 0)
+        core::assert(r.frame_receipts[5].status == FRAME_STATUS_SUCCESS && r.frame_receipts[5].execution_gas == 9_100 && r.frame_receipts[5].state_gas == AUTH_BASE)
+        core::assert(r.frame_receipts[5].logs.len() == 0)
+        core::assert(evm.world().code_size(0x9999) == 0)
+        core::assert(has_disabled_delegate(evm.world(), PRIV1_ADDRESS, delegate))
+    }
 }

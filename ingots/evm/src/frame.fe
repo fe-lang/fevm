@@ -39,6 +39,9 @@ pub const PROOF_CLAIM_LEN: usize = 64
 // EIP-8141, Protocol Verifiers: secp256k1 and secp256r1 proof sizes.
 pub const SECP256K1_PROOF_LEN: usize = 65
 pub const P256_PROOF_LEN: usize = 128
+// EIP-8141 at 3e077bf4, Default code set-delegate operation: keccak256("setDelegate(address)")[0..4] || delegate.
+pub const SET_DELEGATE_SELECTOR: [u8; 4] = [0xca, 0x5e, 0xb5, 0xe1]
+pub const SET_DELEGATE_DATA_LENGTH: usize = 24
 
 // EIP-8250 keyed nonce constants (`FrameTransactions/Types.lean:59-68`, `FrameGas.lean:42`).
 pub const NONCE_MANAGER: u256 = 0x8250968c12e01a19d6f667b9b2f3b3a4d0e51cb7

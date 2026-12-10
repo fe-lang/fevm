@@ -2,7 +2,7 @@
 // PROOF execution, atomic batches and settlement (matching Lean
 // FrameInclusion.lean and FrameProcess.lean, with EIP-8246 SELFDESTRUCT
 // settlement aligned to EIP-8141).
-use core::{MemBuffer, MemVec, Option, Result}
+use core::{MemBuffer, MemSpan, MemVec, Option, Result}
 use fevm_precompiles::is_precompile
 use ingot::fork::Rules
 use ingot::frame::{
@@ -29,6 +29,8 @@ use ingot::frame::{
     NONCE_MANAGER,
     PROOF_CLAIM_LEN,
     SECP256K1_VERIFIER,
+    SET_DELEGATE_DATA_LENGTH,
+    SET_DELEGATE_SELECTOR,
     frame_disbursement,
     frame_fees,
     is_protocol_verifier,
@@ -37,11 +39,11 @@ use ingot::frame::{
     settle_frame_gas,
     validate_frame_tx,
 }
-use ingot::gas::{NEW_ACCOUNT, StateGas, account_access}
+use ingot::gas::{AUTH_BASE, NEW_ACCOUNT, StateGas, account_access}
 use ingot::logs::LogBuffer
 use ingot::processor::{Capacity, Receipt, TxRequest}
 use ingot::source::StateSource
-use ingot::state::address_word
+use ingot::state::{ECDSA_DISABLED_BIT, address_word}
 use ingot::status::{
     ERR_HOST_ALLOCATION,
     ERR_REVERT,
@@ -306,6 +308,81 @@ fn run_default_verify<F: Rules, S: StateSource>(
     })
 }
 
+fn has_set_delegate_selector(_ data: MemSpan) -> bool {
+    data.len() >= 4
+        && data[0] == SET_DELEGATE_SELECTOR[0]
+        && data[1] == SET_DELEGATE_SELECTOR[1]
+        && data[2] == SET_DELEGATE_SELECTOR[2]
+        && data[3] == SET_DELEGATE_SELECTOR[3]
+}
+
+// Runs EIP-8141 default-code set-delegate operation (3e077bf4) for a codeless tx.sender
+// in a SENDER frame whose data begins with SET_DELEGATE_SELECTOR (0xca5eb5e1).
+fn run_default_set_delegate<F: Rules, S: StateSource>(
+    _ tx: mut Transaction<S>,
+    _ cp: own Checkpoint,
+    tx_sender: u256,
+    _ data: MemSpan,
+    sig_hash: u256,
+    budget: u64,
+    gas: u64,
+    state_budget: u64,
+    state_gas: StateGas,
+) -> Result<i32, FrameReceipt> {
+    var gas = gas
+    var state_gas = state_gas
+    // Step 1: wrong length or zero delegate reverts, keeping remaining execution gas.
+    if data.len() != SET_DELEGATE_DATA_LENGTH {
+        tx.revert(cp)
+        return Result::Ok(failed_frame_receipt(budget - gas))
+    }
+    var delegate: u256 = 0
+    for i in 4..SET_DELEGATE_DATA_LENGTH {
+        delegate = (delegate << 8) | data[i] as u256
+    }
+    if delegate == 0 {
+        tx.revert(cp)
+        return Result::Ok(failed_frame_receipt(budget - gas))
+    }
+    // Step 2: transaction must prove (SECP256K1_VERIFIER, tx.sender, sig_hash); otherwise revert.
+    let claimed = match tx.frame_context() {
+        Option::Some(ref ctx) => ctx.has_claim(verifier: SECP256K1_VERIFIER, key: tx_sender, message: sig_hash),
+        Option::None => false,
+    }
+    if !claimed {
+        tx.revert(cp)
+        return Result::Ok(failed_frame_receipt(budget - gas))
+    }
+    // Step 3: if tx.sender does not exist (EIP-8037), charge NEW_ACCOUNT from state_gas_left.
+    if tx.is_empty(tx_sender) && !state_gas.charge(mut gas, NEW_ACCOUNT) {
+        tx.revert(cp)
+        return Result::Ok(failed_frame_receipt(budget))
+    }
+    // Step 4: charge SETSELFDELEGATE_WRITE_GAS from gas_left and AUTH_BASE from state_gas_left.
+    if gas < F::SETSELFDELEGATE_WRITE_GAS {
+        tx.revert(cp)
+        return Result::Ok(failed_frame_receipt(budget))
+    }
+    gas -= F::SETSELFDELEGATE_WRITE_GAS
+    if !state_gas.charge(mut gas, AUTH_BASE) {
+        tx.revert(cp)
+        return Result::Ok(failed_frame_receipt(budget))
+    }
+    // Step 5: write 0xef0101 || delegate without accessing delegate; end cleanly with no logs.
+    let written = tx.delegate_code(address: tx_sender, delegate: delegate | ECDSA_DISABLED_BIT)
+    if written != OK {
+        tx.revert(cp)
+        return Result::Err(written)
+    }
+    tx.commit(cp)
+    Result::Ok(FrameReceipt {
+        status: FRAME_STATUS_SUCCESS,
+        execution_gas: budget - gas,
+        state_gas: state_budget - state_gas.reservoir,
+        logs: tx.take_logs(),
+    })
+}
+
 // Restore state gas for receipts kept by the checkpoint and clear the rolled-back logs.
 fn rollback_frame_receipts<S: StateSource>(_ tx: mut Transaction<S>, _ receipts: mut MemVec<FrameReceipt>,
                            first: usize, saved: [u64; MAX_FRAMES]) {
@@ -321,7 +398,7 @@ fn rollback_frame_receipts<S: StateSource>(_ tx: mut Transaction<S>, _ receipts:
 }
 
 // Executes one frame at `index` (matching `FrameProcess.lean` `executeFrame`).
-fn execute_frame<F: Rules, S: StateSource, T: Tracer>(
+pub(ingot) fn execute_frame<F: Rules, S: StateSource, T: Tracer>(
     _ tx: mut Transaction<S>,
     index: usize,
     _ block: BlockEnv,
@@ -447,6 +524,15 @@ fn execute_frame<F: Rules, S: StateSource, T: Tracer>(
         }
         tx.revert(cp)
         return Result::Ok(failed_frame_receipt(budget))
+    }
+    // EIP-8141 at 3e077bf4: default-code set-delegate operation for codeless tx.sender.
+    if F::SETSELFDELEGATE && mode == FRAME_MODE_SENDER && target == tx_sender
+        && delegate.is_none() && tx.code_size(target) == 0
+        && has_set_delegate_selector(frame_data.bytes())
+    {
+        return run_default_set_delegate<F>(
+            mut tx, cp, tx_sender, frame_data.bytes(), sig_hash, budget, gas, state_budget, state_gas,
+        )
     }
     let runs_code = match delegate {
         Option::Some(del) => !is_precompile(del) && !is_protocol_verifier(del) && tx.has_code(del),
