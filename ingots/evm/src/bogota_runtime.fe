@@ -12,8 +12,10 @@ use ingot::frame::LEANSPHINCS_VERIFIER_GAS
 use ingot::frame::LEANSPHINCS_SIGNATURE_LEN
 use ingot::frame::{MAX_NONCE_SEQ, P256_N}
 use core::{MemBuffer, MemVec, Option}
+use fevm_rlp::Decoder
 use keccak::Keccak256
 use ingot::address::create_address
+use ingot::block::Block
 use ingot::evm::Evm
 use ingot::fork::{BogotaEip8298, HegotaDevnet0, Rules}
 use ingot::frame::{
@@ -42,7 +44,7 @@ use ingot::frame::{
 use ingot::gas::{ACCOUNT_WRITE, NEW_ACCOUNT, StateGas}
 use ingot::logs::LogBuffer
 use ingot::processor::{TX_LEGACY, TxEnv, TxRequest}
-use ingot::state::{WorldState, address_word, designator}
+use ingot::state::{ECDSA_DISABLED_BIT, WorldState, address_word, designator}
 use ingot::status::{
     ERR_CODE_ADOPTION,
     ERR_IMPURE_INSTRUCTION,
@@ -58,7 +60,7 @@ use ingot::status::{
 }
 use ingot::transaction::Transaction
 use ingot::types::{Config, InputData, Program, default_block_env, default_call_env, empty_bytes}
-use ingot::vm::{Buffers, Vm}
+use ingot::vm::{Buffers, ECRECOVER_VOUCH_PREFIX, Vm, run_precompile}
 
 fn make_proof_frame(target: u256, key: u256, message: u256, proof: [u8; 4]) -> TxFrame {
     var data = MemBuffer::empty()
@@ -802,4 +804,268 @@ fn bogota_protocol_verifier_calls_delegations_and_native_checks() {
     core::assert(!verify_leansphincs(key: 1, message: 2, proof: sphincs_proof.span()))
     core::assert(!prove_with_protocol_verifier<HegotaDevnet0>(address: LEANSPHINCS_VERIFIER, key: 1, message: 2,
                                                proof: sphincs_proof.span(), gas: LEANSPHINCS_VERIFIER_GAS))
+}
+
+fn eip8151_vouch_slot(hash: u256, v: u256, r: u256, s: u256) -> u256 {
+    var h = Keccak256::new()
+    h.update_word(ECRECOVER_VOUCH_PREFIX, len: 32)
+    h.update_word(hash, len: 32)
+    h.update_word(v, len: 32)
+    h.update_word(r, len: 32)
+    h.update_word(s, len: 32)
+    h.finish_word()
+}
+
+#[test]
+fn bogota_eip8151_transient_storage_vouching() {
+    // 1. Verify VOUCH_PREFIX == keccak256("EIP-8151 vouch").
+    let tag: [u8; 14] = [
+        b'E', b'I', b'P', b'-', b'8', b'1', b'5', b'1', b' ', b'v', b'o', b'u', b'c', b'h',
+    ]
+    var tag_hash = Keccak256::new()
+    tag_hash.update(tag, offset: 0, len: 14)
+    core::assert(tag_hash.finish_word() == ECRECOVER_VOUCH_PREFIX)
+
+    // Known vector whose `s` ends in 0x00, so 127-byte input zero-pads to the identical (hash, v, r, s):
+    // signer = 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf (private key 2).
+    let signer: u256 = 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf
+    let hash: u256 = 0x1111111111111111111111111111111111111111111111111111111111111111
+    let v: u256 = 27
+    let r: u256 = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
+    let s: u256 = 0x048dde0f04ca8869bc51d63cae1f27205b9a2de0bd64c2880523b53a6ecaff00
+    let slot = eip8151_vouch_slot(hash, v, r, s)
+
+    var full_input = MemBuffer::empty()
+    push_word_be(mut full_input, hash)
+    push_word_be(mut full_input, v)
+    push_word_be(mut full_input, r)
+    push_word_be(mut full_input, s)
+
+    // 2. Both migrated 0xef0101 account (mode 0) and regular contract account (mode 1):
+    //    rejected without vouch, accepted with TSTORE vouch for exact (hash, v, r, s),
+    //    rejected when any of hash/v/r/s differs, zero extra gas, zero slot warmth.
+    for mode in 0..2 {
+        var world = WorldState::empty()
+        if mode == 0 {
+            core::assert(world.set_code(address: signer, code: designator(0xde1e | ECDSA_DISABLED_BIT)) == OK)
+        } else {
+            core::assert(world.set_code(address: signer, code: [0x00 as u8]) == OK)
+        }
+        var tx = Transaction::new(world, sender: 0x1000, destination: 0xaa, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+        // Cold unvouched: rejected (empty output), charges exactly 3000 + 3000 + 100 = 6100 gas.
+        let unvouched = run_precompile<HegotaDevnet0>(
+            address: 1, input: InputData::copy_from(full_input.span(), offset: 0, len: 128), gas: 6100, mut tx,
+        )
+        core::assert(unvouched.status == OK && unvouched.output.len() == 0 && unvouched.gas_remaining == 0)
+        core::assert(tx.account_is_warm(signer) && !tx.storage_is_warm(address: signer, slot))
+
+        // Vouch for wrong hash, wrong v, wrong r, or wrong s does NOT unlock (hash, v, r, s).
+        for wrong_slot in [
+            eip8151_vouch_slot(hash: hash ^ 1, v, r, s),
+            eip8151_vouch_slot(hash, v: 28, r, s),
+            eip8151_vouch_slot(hash, v, r: r ^ 1, s),
+            eip8151_vouch_slot(hash, v, r, s: s ^ 1),
+        ] {
+            core::assert(tx.transient_store(address: signer, slot: wrong_slot, value: 1) == OK)
+        }
+        let still_rejected = run_precompile<HegotaDevnet0>(
+            address: 1, input: InputData::copy_from(full_input.span(), offset: 0, len: 128), gas: 3200, mut tx,
+        )
+        core::assert(still_rejected.status == OK && still_rejected.output.len() == 0 && still_rejected.gas_remaining == 0)
+
+        // Vouch for exact (hash, v, r, s) with any nonzero value: accepted, exact same 3200 warm gas, no slot warmth.
+        core::assert(tx.transient_store(address: signer, slot, value: 0xdead) == OK)
+        let vouched = run_precompile<HegotaDevnet0>(
+            address: 1, input: InputData::copy_from(full_input.span(), offset: 0, len: 128), gas: 3200, mut tx,
+        )
+        core::assert(vouched.status == OK && vouched.output.len() == 32 && vouched.gas_remaining == 0)
+        core::assert(vouched.output.read_word(0) == signer)
+        core::assert(!tx.storage_is_warm(address: signer, slot))
+
+        // Short 127-byte input right-zero-pads byte 127 (0x00) -> identical (hash, v, r, s) -> matches vouch!
+        let short_match = run_precompile<HegotaDevnet0>(
+            address: 1, input: InputData::copy_from(full_input.span(), offset: 0, len: 127), gas: 3200, mut tx,
+        )
+        core::assert(short_match.status == OK && short_match.output.len() == 32)
+        core::assert(short_match.output.read_word(0) == signer)
+
+        // Clearing the padded-word vouch and storing a vouch over raw 127 bytes (without zero-padding)
+        // must NOT match the 127-byte call, proving EIP-8151 hashes the four zero-padded 32-byte words.
+        core::assert(tx.transient_store(address: signer, slot, value: 0) == OK)
+        var unpadded = Keccak256::new()
+        unpadded.update_word(ECRECOVER_VOUCH_PREFIX, len: 32)
+        unpadded.update(full_input.span(), offset: 0, len: 127)
+        core::assert(tx.transient_store(address: signer, slot: unpadded.finish_word(), value: 1) == OK)
+        let short_mismatch = run_precompile<HegotaDevnet0>(
+            address: 1, input: InputData::copy_from(full_input.span(), offset: 0, len: 127), gas: 3200, mut tx,
+        )
+        core::assert(short_mismatch.status == OK && short_mismatch.output.len() == 0)
+
+        // Reverted TSTORE clears vouch: child checkpoint stores vouch in a fresh tx, reverts, then ECRECOVER fails.
+        tx.finish(commit: true, gas_spent: 0)
+    }
+
+    // 3. Reverted TSTORE clears vouch & BAL has zero storage reads/changes for the vouch check.
+    // Signer contract code:
+    //   calldata[0] == 0 -> TSTORE(slot, 1); STOP
+    //   calldata[0] == 1 -> TSTORE(slot, 1); REVERT(0, 0)
+    var signer_code = MemBuffer::empty()
+    // PUSH1 1; PUSH32 slot; TSTORE (0x5d); PUSH0; CALLDATALOAD; PUSH1 38; JUMPI; STOP; JUMPDEST; PUSH0; PUSH0; REVERT
+    push_byte(mut signer_code, 0x60)
+    push_byte(mut signer_code, 0x01)
+    push_byte(mut signer_code, 0x7f)
+    push_word_be(mut signer_code, slot)
+    push_byte(mut signer_code, 0x5d) // TSTORE at pc=35
+    push_byte(mut signer_code, 0x5f) // pc=36
+    push_byte(mut signer_code, 0x35) // pc=37
+    push_byte(mut signer_code, 0x60) // pc=38
+    push_byte(mut signer_code, 42)   // pc=39
+    push_byte(mut signer_code, 0x57) // pc=40: JUMPI -> 42
+    push_byte(mut signer_code, 0x00) // pc=41: STOP
+    push_byte(mut signer_code, 0x5b) // pc=42: JUMPDEST
+    push_byte(mut signer_code, 0x5f) // pc=43
+    push_byte(mut signer_code, 0x5f) // pc=44
+    push_byte(mut signer_code, 0xfd) // pc=45: REVERT
+
+    // Caller contract at 0xaa:
+    //   1) CALL(signer, input=1 -> TSTORE + REVERT)
+    //   2) STATICCALL(ECRECOVER, full_input) -> stores RETURNDATASIZE in slot 0 (expect 0)
+    //   3) CALL(signer, input=0 -> TSTORE + STOP)
+    //   4) STATICCALL(ECRECOVER, full_input) -> stores RETURNDATASIZE in slot 1 (expect 32) and output in slot 2 (expect signer)
+    var caller_code = MemBuffer::empty()
+    // Store 1 at mem[0x00] for reverting call, copy 128-byte ecrecover input from calldata into mem[0x20..0xa0].
+    push_byte(mut caller_code, 0x60)
+    push_byte(mut caller_code, 0x01)
+    push_byte(mut caller_code, 0x5f)
+    push_byte(mut caller_code, 0x52) // MSTORE(0, 1)
+    push_byte(mut caller_code, 0x60)
+    push_byte(mut caller_code, 0x80)
+    push_byte(mut caller_code, 0x5f)
+    push_byte(mut caller_code, 0x60)
+    push_byte(mut caller_code, 0x20)
+    push_byte(mut caller_code, 0x37) // CALLDATACOPY(0x20, 0, 128)
+    // CALL(50000, signer, 0, 0, 32, 0, 0) -> reverts TSTORE
+    for b in [0x5f as u8, 0x5f, 0x60, 0x20, 0x5f, 0x5f, 0x73] { push_byte(mut caller_code, b) }
+    for i in 0..20 { push_byte(mut caller_code, (signer >> ((19 - i) * 8) as u256).downcast_truncate()) }
+    for b in [0x61 as u8, 0xc3, 0x50, 0xf1, 0x50] { push_byte(mut caller_code, b) }
+    // STATICCALL(10000, 1, 0x20, 128, 0xc0, 32); SSTORE(0, RETURNDATASIZE)
+    for b in [0x60 as u8, 0x20, 0x60, 0xc0, 0x60, 0x80, 0x60, 0x20, 0x60, 0x01, 0x61, 0x27, 0x10, 0xfa, 0x50, 0x3d, 0x5f, 0x55] {
+        push_byte(mut caller_code, b)
+    }
+    // CALL(50000, signer, 0, 0, 0, 0, 0) -> calldata[0] == 0 -> TSTORE succeeds
+    for b in [0x5f as u8, 0x5f, 0x5f, 0x5f, 0x5f, 0x73] { push_byte(mut caller_code, b) }
+    for i in 0..20 { push_byte(mut caller_code, (signer >> ((19 - i) * 8) as u256).downcast_truncate()) }
+    for b in [0x61 as u8, 0xc3, 0x50, 0xf1, 0x50] { push_byte(mut caller_code, b) }
+    // STATICCALL(10000, 1, 0x20, 128, 0xc0, 32); SSTORE(1, RETURNDATASIZE); SSTORE(2, MLOAD(0xc0))
+    for b in [
+        0x60 as u8, 0x20, 0x60, 0xc0, 0x60, 0x80, 0x60, 0x20, 0x60, 0x01, 0x61, 0x27, 0x10, 0xfa, 0x50,
+        0x3d, 0x60, 0x01, 0x55,
+        0x60, 0xc0, 0x51, 0x60, 0x02, 0x55,
+        0x00,
+    ] { push_byte(mut caller_code, b) }
+
+    var bworld = WorldState::empty()
+    let stop: [u8; 1] = [0x00]
+    for sys in [
+        ingot::frame::BEACON_ROOTS_ADDR,
+        ingot::frame::HISTORY_STORAGE_ADDR,
+        ingot::frame::WITHDRAWAL_REQUESTS_ADDR,
+        ingot::frame::CONSOLIDATION_REQUESTS_ADDR,
+        ingot::frame::BUILDER_DEPOSIT_REQUESTS_ADDR,
+        ingot::frame::BUILDER_EXIT_REQUESTS_ADDR,
+        PQ_VALIDATOR_REGISTRATION_ADDR,
+        PQ_BUILDER_REGISTRATION_ADDR,
+    ] { core::assert(bworld.set_code(address: sys, code: stop) == OK) }
+    core::assert(bworld.set_balance(0x1000, 1_000_000_000))
+    core::assert(bworld.set_code(address: signer, code: signer_code.span()) == OK)
+    core::assert(bworld.set_code(address: 0xaa, code: caller_code.span()) == OK)
+
+    var blk_env = default_block_env()
+    blk_env.number = 1
+    blk_env.gaslimit = 30_000_000
+    blk_env.chainid = 1
+    var blk = Block::begin(Evm::new(bworld, Config::hegota_devnet_0()), blk_env, parent_hash: 0, parent_beacon_block_root: 0)
+    let req = TxRequest::new(
+        TxEnv {
+            kind: TX_LEGACY, chain_id: Option::Some(1), sender: 0x1000, to: 0xaa, creates: false, nonce: 0,
+            gas_limit: 500_000, gas_price: 0, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+        },
+        data: InputData::copy_from(full_input.span(), offset: 0, len: 128),
+    )
+    var tracer = ()
+    let rc = blk.transact(req, mut tracer)
+    core::assert(rc.invalid == VALID && rc.status == OK)
+    // Slot 0 == 0 (reverted TSTORE cleared vouch), slot 1 == 32 & slot 2 == signer (committed TSTORE vouched).
+    core::assert(blk.world().storage_load(0xaa, 0) == 0)
+    core::assert(blk.world().storage_load(0xaa, 1) == 32)
+    core::assert(blk.world().storage_load(0xaa, 2) == signer)
+
+    // Verify BAL RLP has NO storage reads and NO storage changes for `signer` (transient vouch touches no BAL storage!).
+    let (_evm, out_res) = blk.finish(MemVec::new())
+    let bal = out_res.unwrap().access_list.unwrap()
+    let rlp = bal.rlp.span()
+    var saw_signer = false
+    with (rlp) {
+        var dec = Decoder::new()
+        let accounts = mut dec.list()
+        while !accounts.is_empty() {
+            let entry = mut accounts.list()
+            let addr = entry.fixed(20)
+            let storage_changes = mut entry.list()
+            let has_sc = !storage_changes.is_empty()
+            while !storage_changes.is_empty() { let _ = storage_changes.raw() }
+            let storage_reads = mut entry.list()
+            let has_sr = !storage_reads.is_empty()
+            while !storage_reads.is_empty() { let _ = storage_reads.raw() }
+            let _ = entry.raw()
+            let _ = entry.raw()
+            let _ = entry.raw()
+            if addr == signer {
+                saw_signer = true
+                core::assert(!has_sc && !has_sr)
+            }
+        }
+        core::assert(dec.finish())
+    }
+    core::assert(saw_signer)
+
+    // 4. EIP-8141 frame boundary clears transient storage / vouch:
+    //    Frame 0 (VERIFY, flags=3): sender approves; Frame 1 (DEFAULT -> signer): TSTORE(slot, 1);
+    //    Frame 2 (DEFAULT -> 0xbb): calls ECRECOVER(full_input) and stores RETURNDATASIZE in slot 0 -> MUST be 0!
+    var check_code = MemBuffer::empty()
+    // CALLDATACOPY(0, 0, 128); STATICCALL(10000, 1, 0, 128, 0x80, 32); SSTORE(0, RETURNDATASIZE + 1); STOP
+    for b in [
+        0x60 as u8, 0x80, 0x5f, 0x5f, 0x37,
+        0x60, 0x20, 0x60, 0x80, 0x60, 0x80, 0x5f, 0x60, 0x01, 0x61, 0x27, 0x10, 0xfa, 0x50,
+        0x3d, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00,
+    ] { push_byte(mut check_code, b) }
+    var fworld = WorldState::empty()
+    core::assert(fworld.set_balance(0x1111, 1_000_000_000))
+    core::assert(fworld.set_code(address: 0x1111, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    core::assert(fworld.set_code(address: signer, code: signer_code.span()) == OK)
+    core::assert(fworld.set_code(address: 0xbb, code: check_code.span()) == OK)
+
+    var fframes: MemVec<TxFrame> = MemVec::new()
+    core::assert(fframes.try_push(TxFrame {
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    core::assert(fframes.try_push(TxFrame {
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(signer),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    core::assert(fframes.try_push(TxFrame {
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0xbb),
+        execution_limit: 50_000, state_limit: 200_000, value: 0, data: MemBuffer::try_from_span(full_input.span()).unwrap(),
+    }).is_ok())
+    let ftx = FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 0, sender: 0x1111, frames: fframes,
+        max_fee: 10_000_000, max_priority_fee_per_gas: 0, blob_versioned_hashes: MemVec::new(),
+    }
+    var fevm = Evm::new(fworld, Config::hegota_devnet_0())
+    let frc = fevm.transact(TxRequest::frame(ftx), blk_env, mut tracer)
+    core::assert(frc.invalid == VALID && frc.status == OK)
+    // Slot 0 stores RETURNDATASIZE + 1 == 1 -> RETURNDATASIZE == 0 (vouch cleared at frame boundary!).
+    core::assert(fevm.world().storage_load(0xbb, 0) == 1)
 }

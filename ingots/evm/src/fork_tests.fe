@@ -13,8 +13,8 @@ fn assert_shared_pin_rules<R: Rules>() {
     validate_proposals<R>()
     core::assert(R::FRAME_TX && R::RESTRICTED_ECRECOVER && R::PQ_REGISTRATION_SYSTEM_CALLS)
     core::assert(R::LEANSPHINCS_SIGNATURE_LENGTH == 7740 && R::LEANSPHINCS_VERIFICATION_GAS == 13200)
-    core::assert(R::PQ_VALIDATOR_REGISTRATION_ADDRESS == 0x0000cb477fcdafce22307a89f990bff8f87795aa)
-    core::assert(R::PQ_BUILDER_REGISTRATION_ADDRESS == 0x000018973c6addcd2abdde521f97bc7bc5f4b9a3)
+    core::assert(R::PQ_VALIDATOR_REGISTRATION_ADDRESS == 0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258)
+    core::assert(R::PQ_BUILDER_REGISTRATION_ADDRESS == 0x00001d225e8c1148b8f9C412a514727f9808ee20)
     core::assert(R::TRANSACTION_TYPES == 1 << 0x06)
     core::assert(R::REQUEST_TYPES == ((1 << 0x05) | (1 << 0x06)))
 }
@@ -56,8 +56,8 @@ fn composed_pins_preserve_rules() {
     core::assert(BogotaProvisional::OPCODES == (base_opcodes | (1 << 0xb6) | (1 << 0xb7) | (1 << 0xff)))
     let addresses = BogotaProvisional::ADDRESSES
     core::assert(addresses[0] == 1 && addresses[1] == 0x81a1 && addresses[2] == 0x81a2 && addresses[3] == 0x81a3)
-    core::assert(addresses[4] == 0x000018973c6addcd2abdde521f97bc7bc5f4b9a3)
-    core::assert(addresses[5] == 0x0000cb477fcdafce22307a89f990bff8f87795aa)
+    core::assert(addresses[4] == 0x00001d225e8c1148b8f9C412a514727f9808ee20)
+    core::assert(addresses[5] == 0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258)
     core::assert(addresses[6] == EXPIRY_VERIFIER && addresses[7] == NONCE_MANAGER && addresses[8] == RECENT_ROOT_ADDRESS)
     core::assert(addresses[9] == MAX_U256)
 }

@@ -371,21 +371,21 @@ impl Proposal for Eip7851At2531ce09 {
     const OPCODES: u256 = 1 << 0xa7
 }
 
-/// EIP-8151, Modified ecRecover Behavior and Account Code Check.
-pub struct Eip8151At8194528a {}
-impl Proposal for Eip8151At8194528a {
+/// EIP-8151, Modified ecRecover Behavior, Account Code Check and Transient-Storage Vouching.
+pub struct Eip8151At78597b80 {}
+impl Proposal for Eip8151At78597b80 {
     const EIP: u16 = 8151
     const RESTRICTED_ECRECOVER: bool = true
     const ADDRESSES: ClaimSet = address_claims([0x01])
 }
 
 /// EIP-8483, Execution Layer Constants and System Call. The devnet supplies the predeploys.
-pub struct Eip8483At430e1563 {}
-impl Proposal for Eip8483At430e1563 {
+pub struct Eip8483At05c188b0 {}
+impl Proposal for Eip8483At05c188b0 {
     const EIP: u16 = 8483
     const PQ_REGISTRATION_SYSTEM_CALLS: bool = true
-    const PQ_VALIDATOR_REGISTRATION_ADDRESS: u256 = 0x0000cb477fcdafce22307a89f990bff8f87795aa
-    const PQ_BUILDER_REGISTRATION_ADDRESS: u256 = 0x000018973c6addcd2abdde521f97bc7bc5f4b9a3
+    const PQ_VALIDATOR_REGISTRATION_ADDRESS: u256 = 0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258
+    const PQ_BUILDER_REGISTRATION_ADDRESS: u256 = 0x00001d225e8c1148b8f9C412a514727f9808ee20
     const REQUEST_TYPES: u256 = (1 << 0x05) | (1 << 0x06)
     const ADDRESSES: ClaimSet =
         address_claims([Self::PQ_VALIDATOR_REGISTRATION_ADDRESS, Self::PQ_BUILDER_REGISTRATION_ADDRESS])
@@ -445,22 +445,22 @@ impl Proposal for Eip8272At5e32ce9a {
 pub type HegotaDevnet0 =
     With<Eip8141AtD44d2fd4,
     With<Eip7851At2531ce09,
-    With<Eip8151At8194528a,
-    With<Eip8483At430e1563, AmsterdamAt<{Fork::HegotaDevnet0}>>>>>
+    With<Eip8151At78597b80,
+    With<Eip8483At05c188b0, AmsterdamAt<{Fork::HegotaDevnet0}>>>>>
 
 /// The draft execution scope using EIP-8298 in place of EIP-7851.
 pub type BogotaEip8298 =
     With<Eip8141AtD44d2fd4,
     With<Eip8298At43032fdb,
-    With<Eip8151At8194528a,
-    With<Eip8483At430e1563, AmsterdamAt<{Fork::BogotaEip8298}>>>>>
+    With<Eip8151At78597b80,
+    With<Eip8483At05c188b0, AmsterdamAt<{Fork::BogotaEip8298}>>>>>
 
 /// The hegota-devnet-0 proposals with the additions pinned by EthLib at 18c82718a.
 pub type BogotaProvisional =
     With<Eip8141AtD44d2fd4,
     With<Eip7851At2531ce09,
-    With<Eip8151At8194528a,
-    With<Eip8483At430e1563,
+    With<Eip8151At78597b80,
+    With<Eip8483At05c188b0,
     With<Eip7906At25ac2920,
     With<Eip8250At247fb3ff,
     With<Eip4758At3dd83967,

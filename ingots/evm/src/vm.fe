@@ -33,7 +33,7 @@ use ingot::status::{
     exceptional,
 }
 use frames::Frame
-pub use frames::{CALL_DEPTH_LIMIT, begin_create, run_precompile, status_result, transfer}
+pub use frames::{CALL_DEPTH_LIMIT, ECRECOVER_VOUCH_PREFIX, begin_create, run_precompile, status_result, transfer}
 
 /// Number of bytes allocated for a boxed child frame.
 pub const fn child_frame_size() -> usize { core::size_of<Frame>() }

@@ -124,7 +124,7 @@ impl BlockChanges {
         let account = mut self.accounts[at]
         if account.balance.is_none() { account.balance = balance }
         if account.nonce.is_none() { account.nonce = nonce }
-        if account.code.is_none() { account.code = code }
+        if account.code.is_none() && !self.saved_codes.contains(address) { account.code = code }
         true
     }
 

@@ -11,7 +11,7 @@ use ingot::address::{create_address, create2_address}
 use ingot::transaction::{Checkpoint, Transaction}
 use ingot::trace::{CallEnd, CallStart, Tracer}
 use ingot::types::{BlockEnv, InputData, CallEnv, ExecutionResult, Program, empty_bytes}
-use fevm_precompiles::{FAILURE, SUCCESS, is_precompile}
+use fevm_precompiles::{FAILURE, SUCCESS, is_precompile, word_at}
 use ingot::status::{
     ERR_CODE_ADOPTION,
     ERR_CODE_PREFIX,
@@ -29,6 +29,8 @@ use super::{Buffers, Vm}
 
 // The root is depth zero; at most 1024 child frames may execute beneath it.
 pub const CALL_DEPTH_LIMIT: usize = 1024
+// EIP-8151@78597b80: keccak256("EIP-8151 vouch"), domain separator for transient-storage vouching.
+pub const ECRECOVER_VOUCH_PREFIX: u256 = 0x0a49df071b52ad385cf3b868cfb9a22dcb15cf05316eb181a1c94a3b7ef68e19
 
 pub(super) struct Frame {
     vm: Vm,
@@ -147,9 +149,10 @@ pub fn begin_create<F: Rules, S: StateSource>(_ state: mut Transaction<S>, sende
 
 /// Run a precompile and express its outcome as a frame result. Invalid input and
 /// insufficient gas are exceptional halts that consume all `gas`; allocation
-/// failure is a host error. From Bogota (EIP-8151), ECRECOVER also checks the
-/// recovered signer's raw code and clears its output when the signer holds
-/// non-delegation code.
+/// failure is a host error. From Bogota (EIP-8151@78597b80), ECRECOVER also checks
+/// the recovered signer's raw code and clears its output when the signer holds
+/// non-delegation code unless the signer vouched for `(hash, v, r, s)` in its
+/// transient storage.
 pub fn run_precompile<F: Rules, S: StateSource>(address: u256, input: InputData, gas: u64, _ state: mut Transaction<S>) -> ExecutionResult {
     let outcome = if address == 4 { fevm_precompiles::identity(input.bytes(), gas) }
         else { fevm_precompiles::run(address, input, gas) }
@@ -170,7 +173,16 @@ pub fn run_precompile<F: Rules, S: StateSource>(address: u256, input: InputData,
         if read_status != OK { return status_result(read_status) }
         let code = state.code(signer)
         if code.len() != 0 && delegation(code).is_none() {
-            output.clear()
+            var vouch = Keccak256::new()
+            vouch.update_word(ECRECOVER_VOUCH_PREFIX, len: 32)
+            vouch.update_word(word_at(input, offset: 0), len: 32)
+            vouch.update_word(word_at(input, offset: 32), len: 32)
+            vouch.update_word(word_at(input, offset: 64), len: 32)
+            vouch.update_word(word_at(input, offset: 96), len: 32)
+            let slot = vouch.finish_word()
+            if state.transient_load(address: signer, slot) == 0 {
+                output.clear()
+            }
         }
     }
     ExecutionResult {
