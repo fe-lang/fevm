@@ -40,8 +40,8 @@ encodings and gas.
 
 ## Building
 
-fevm needs Fe master `792a9c0c0`
-([argotorg/fe#2070](https://github.com/argotorg/fe/pull/2070)) with its pinned
+fevm needs Fe master `c7224f72a`
+([argotorg/fe#2129](https://github.com/argotorg/fe/pull/2129)) with its pinned
 Sonatina and Rust 1.99.0.
 [`native/toolchain.json`](native/toolchain.json) records the revisions and lock
 hash, and bootstrap builds that compiler. Native hosts are x86_64 Linux and

@@ -14,8 +14,8 @@ needed.
 ## Compiler
 
 [`toolchain.json`](toolchain.json) pins Fe master
-[`792a9c0c0`](https://github.com/argotorg/fe/tree/792a9c0c023476c1d4aa0ff288b129ee2cb84fa3)
-([argotorg/fe#2070](https://github.com/argotorg/fe/pull/2070)), its
+[`c7224f72a`](https://github.com/argotorg/fe/tree/c7224f72a9a87a00823bba3664d74d95f9918e9c)
+([argotorg/fe#2129](https://github.com/argotorg/fe/pull/2129)), its
 Cargo.lock's Sonatina revision and hash, and Rust 1.99.0.
 
 ```sh
@@ -47,9 +47,12 @@ native/out/tools/fevm_tools accept --build native/out/toolchain/build.json \
   --out native/out/acceptance --check-only
 ```
 
-Acceptance checks the compiler hash and runs nine stages:
+Acceptance checks the compiler hash and runs these stages:
 
-1. `workspace-O0`, `workspace-O1`, `workspace-O2`: every workspace test.
+1. `workspace-check`: `fe check --backend native .` across all workspace members.
+2. `test-<ingot>-O0`, `test-<ingot>-O1`, `test-<ingot>-O2`: every tested ingot
+   (`rlp`, `precompiles`, `evm`, `chain`, `conformance`, `tools`) in its own
+   process to keep peak compiler memory within CI runner limits.
 2. `cli-smoke`: CLI arguments, parsing, execution, return data and exit
    statuses, plus allocation-failure fixtures that relink the interpreter
    object against a controlled allocator (`fixtures/vm_allocator.c`).
