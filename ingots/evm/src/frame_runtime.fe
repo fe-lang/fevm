@@ -1723,17 +1723,20 @@ fn frame_tx_with_an_account_delegated_to_a_protocol_verifier() {
 }
 
 // EIP-7851 in a frame transaction. Each frame of a frame transaction is a top-level frame, so the end of a frame that
-// succeeds writes the indicator that SETSELFDELEGATE recorded in it, and the next frame sees it
-// (`Transactions/FrameProcess.lean:295`, `writePendingCode`). The sender 0x1111 holds the indicator of 0xd1, whose code is
+// succeeds writes the indicator that SETSELFDELEGATE recorded in it, and the next frame sees it.
+// The sender 0x1111 holds the indicator of 0xd1, which DELEGATECALLs 0xd2 (PUSH1 0xe1, SETSELFDELEGATE):
 //   0: CALLDATASIZE, PUSH1 9, JUMPI           with calldata, go to 9
 //   4: PUSH1 3, PUSH0, PUSH0, APPROVE         the verification frame has none: approve execution and payment
-//   9: JUMPDEST, PUSH0, CALLDATALOAD, PUSH1 248, SHR, PUSH1 2, EQ, PUSH1 31, JUMPI    first byte of the calldata is 2: go to 31
-//  21: PUSH1 0xe1, SETSELFDELEGATE, POP        otherwise delegate to 0xe1,
-//  25: ADDRESS, EXTCODEHASH, PUSH1 1, SSTORE   store the code hash of the account that the frame sees, in slot 1, and stop
-//  31: JUMPDEST, PUSH1 0xe1, SETSELFDELEGATE, POP, PUSH0, PUSH0, REVERT      delegate to 0xe1 and revert
-const SETTING_DELEGATE: [u8; 39] = [
-    0x36, 0x60, 0x09, 0x57, 0x60, 0x03, 0x5f, 0x5f, 0xaa, 0x5b, 0x5f, 0x35, 0x60, 0xf8, 0x1c, 0x60, 0x02, 0x14, 0x60, 0x1f, 0x57,
-    0x60, 0xe1, 0xa7, 0x50, 0x30, 0x3f, 0x60, 0x01, 0x55, 0x00, 0x5b, 0x60, 0xe1, 0xa7, 0x50, 0x5f, 0x5f, 0xfd,
+//   9: JUMPDEST, PUSH0 x4, PUSH1 0xd2, GAS, DELEGATECALL, POP   record pending 0xef0101 || 0xe1
+//  19: PUSH0, CALLDATALOAD, PUSH1 248, SHR, PUSH1 2, EQ, PUSH1 36, JUMPI    first byte == 2: go to 36
+//  30: ADDRESS, EXTCODEHASH, PUSH1 1, SSTORE, STOP   store the code hash the frame still sees in slot 1
+//  36: JUMPDEST, PUSH0, PUSH0, REVERT                revert after the child DELEGATECALL recorded the indicator
+const SETTING_DELEGATE: [u8; 40] = [
+    0x36, 0x60, 0x09, 0x57, 0x60, 0x03, 0x5f, 0x5f, 0xaa,
+    0x5b, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xd2, 0x5a, 0xf4, 0x50,
+    0x5f, 0x35, 0x60, 0xf8, 0x1c, 0x60, 0x02, 0x14, 0x60, 0x24, 0x57,
+    0x30, 0x3f, 0x60, 0x01, 0x55, 0x00,
+    0x5b, 0x5f, 0x5f, 0xfd,
 ]
 
 fn setting_frames(_ data: u8) -> MemVec<TxFrame> {
@@ -1758,6 +1761,7 @@ fn setting_world() -> WorldState {
     var world = WorldState::empty()
     core::assert(world.set_code(address: 0x1111, code: designator(0xd1)) == OK)
     core::assert(world.set_code(address: 0xd1, code: SETTING_DELEGATE) == OK)
+    core::assert(world.set_code(address: 0xd2, code: [0x60 as u8, 0xe1, 0xa7]) == OK)
     core::assert(world.set_code(address: 0x4444, code: [0x61 as u8, 0x11, 0x11, 0x3f, 0x5f, 0x55, 0x00]) == OK)
     world
 }

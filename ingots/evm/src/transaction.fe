@@ -10,7 +10,7 @@ use ingot::status::{ERR_HOST_ALLOCATION, ERR_STATE_UNAVAILABLE, ERR_STATIC_WRITE
 use ingot::journal::{Change, ChangeKind, Mark, PendingCodeEntry}
 use ingot::state::{
     DELEGATION_LEN, ECDSA_DISABLED_BIT, EMPTY_CODE_HASH, Field, Sender, StorageKey, WorldState, WriteError, Written, address_word, designator,
-    execution_delegate,
+    execution_delegate, indicator,
 }
 use ingot::types::{Config, Program}
 use ingot::gas::{NEW_ACCOUNT, STORAGE_SET, StorageCharge, storage_charge}
@@ -1220,6 +1220,13 @@ impl<S: StateSource> Transaction<S> {
     pub fn pending_code_hash(self, _ address: u256) -> Option<u256> {
         let lookup = self.buffers.pending_code.get(address_word(address))
         if lookup.found { Option::Some(lookup.value.hash) } else { Option::None }
+    }
+
+    /// EIP-7851: pending delegation indicator word for `address`, if SETSELFDELEGATE recorded one.
+    pub fn pending_delegation_word(self, _ address: u256) -> Option<u256> {
+        let lookup = self.buffers.pending_code.get(address_word(address))
+        if !lookup.found { return Option::None }
+        indicator(self.buffers.pending_code_bytes.slice(offset: lookup.value.offset, len: lookup.value.len))
     }
 
     pub fn has_pending_code(self, _ address: u256) -> bool {

@@ -13,7 +13,7 @@ use ingot::evm::Evm
 use ingot::fork::HegotaDevnet0
 use ingot::processor::{Authorization, Receipt, TX_LEGACY, TX_SET_CODE, TxEnv, TxRequest}
 use ingot::state::{ECDSA_DISABLED_BIT, WorldState, designator}
-use ingot::status::{ERR_REVERT, INVALID_SENDER_CODE, OK, VALID}
+use ingot::status::{ERR_REVERT, ERR_SELF_DELEGATE_ZERO_ADDRESS, INVALID_SENDER_CODE, OK, VALID}
 use ingot::types::{BlockEnv, Config, default_block_env, empty_bytes}
 
 // The signer of `signed`, an authorization fixture of the execution specs for any chain.
@@ -148,11 +148,12 @@ fn an_authorization_signed_by_an_enabled_key_applies() {
 
 #[test]
 fn the_delegate_may_redelegate_an_ecdsa_disabled_account() {
-    // SIGNER holds `0xef0101 || 0xd1`, the delegate 0xd1 holds PUSH1 0xe2, SETSELFDELEGATE, POP,
-    // PUSH1 1, PUSH0, SSTORE (slot 0 = 1), STOP, and 0xe2 holds PUSH1 2, PUSH1 1, SSTORE (slot 1 = 2),
-    // STOP. The first call records `0xef0101 || 0xe2` and the second runs 0xe2's code.
+    // SIGNER holds `0xef0101 || 0xd1`, the delegate 0xd1 holds PUSH1 1, PUSH0, SSTORE (slot 0 = 1),
+    // PUSH1 0xe2, SETSELFDELEGATE, and 0xe2 holds PUSH1 2, PUSH1 1, SSTORE (slot 1 = 2), STOP.
+    // The first call stores slot 0 = 1 and records `0xef0101 || 0xe2` (exiting cleanly), and the
+    // second runs 0xe2's code.
     var world = world()
-    core::assert(world.set_code(address: 0xd1, code: [0x60 as u8, 0xe2, 0xa7, 0x50, 0x60, 0x01, 0x5f, 0x55, 0x00]) == OK)
+    core::assert(world.set_code(address: 0xd1, code: [0x60 as u8, 0x01, 0x5f, 0x55, 0x60, 0xe2, 0xa7]) == OK)
     core::assert(world.set_code(address: 0xe2, code: [0x60 as u8, 0x02, 0x60, 0x01, 0x55, 0x00]) == OK)
     core::assert(world.set_code(address: SIGNER, code: disabled(0xd1)) == OK)
     var evm = Evm::new(world, Config::hegota_devnet_0())
@@ -167,26 +168,28 @@ fn the_delegate_may_redelegate_an_ecdsa_disabled_account() {
 }
 
 #[test]
-fn the_zero_address_pushes_zero_and_leaves_the_indicator() {
-    // The delegate PUSH0, SETSELFDELEGATE, PUSH1 5, SSTORE, STOP records the result, 0, in slot 5
-    // of the account, which held 9. The indicator stays `0xef0100`.
+fn the_zero_address_halts_and_leaves_the_indicator() {
+    // EIP-7851 at 3e077bf4: PUSH0, SETSELFDELEGATE halts exceptionally, rolling back storage
+    // writes in the same frame and keeping the `0xef0100` indicator.
     var world = world()
-    core::assert(world.set_code(address: 0xd2, code: [0x5f as u8, 0xa7, 0x60, 0x05, 0x55, 0x00]) == OK)
+    core::assert(world.set_code(address: 0xd2, code: [0x60 as u8, 0x07, 0x60, 0x05, 0x55, 0x5f, 0xa7]) == OK)
     core::assert(world.set_code(address: SIGNER, code: designator(0xd2)) == OK)
     core::assert(world.storage_store(SIGNER, 5, 9))
     var evm = Evm::new(world, Config::hegota_devnet_0())
     let receipt = call(mut evm, nonce: 0, to: SIGNER)
-    core::assert(receipt.invalid == VALID && receipt.status == OK)
-    core::assert(evm.world().storage_load(SIGNER, 5) == 0)
+    core::assert(receipt.invalid == VALID && receipt.status == ERR_SELF_DELEGATE_ZERO_ADDRESS)
+    core::assert(evm.world().storage_load(SIGNER, 5) == 9)
     core::assert(holds(evm.world(), SIGNER, designator(0xd2)))
 }
 
 #[test]
 fn a_reverted_transaction_leaves_the_indicator() {
-    // The delegate PUSH1 0xe1, SETSELFDELEGATE, PUSH0, PUSH0, REVERT: the top-level frame fails, so
-    // its pending code is dropped and nothing is written.
+    // The delegate 0xd3 DELEGATECALLs 0xd4 (PUSH1 0xe1, SETSELFDELEGATE), which records the pending
+    // indicator and exits cleanly, and then 0xd3 reverts: the top-level frame fails, so its pending
+    // code is dropped and nothing is written.
     var world = world()
-    core::assert(world.set_code(address: 0xd3, code: [0x60 as u8, 0xe1, 0xa7, 0x5f, 0x5f, 0xfd]) == OK)
+    core::assert(world.set_code(address: 0xd3, code: [0x5f as u8, 0x5f, 0x5f, 0x5f, 0x60, 0xd4, 0x5a, 0xf4, 0x50, 0x5f, 0x5f, 0xfd]) == OK)
+    core::assert(world.set_code(address: 0xd4, code: [0x60 as u8, 0xe1, 0xa7]) == OK)
     core::assert(world.set_code(address: SIGNER, code: designator(0xd3)) == OK)
     core::assert(world.set_balance(SIGNER, 1_000_000_000))
     var evm = Evm::new(world, Config::hegota_devnet_0())

@@ -187,11 +187,13 @@ pub trait Rules {
     const SETCODEFROM: bool = false
     // EIP-7851: SETSELFDELEGATE at opcode 0xa7 and the indicator `0xef0101 || delegate`, which disables the
     // account's ECDSA key. Execution treats it as the indicator `0xef0100 || delegate` of EIP-7702; the
-    // sender check, EIP-7702 authorizations and ECRECOVER do not. The new indicator is written when the
-    // top-level frame ends.
+    // sender check, EIP-7702 authorizations and ECRECOVER do not. The instruction exits the current call
+    // frame cleanly with empty return data, and the new indicator is written when the top-level frame ends.
     const SETSELFDELEGATE: bool = false
-    // EIP-7851: the gas of each SETSELFDELEGATE attempt.
-    const SETSELFDELEGATE_GAS: u64 = 0
+    // EIP-7851: the access gas of each SETSELFDELEGATE attempt (EIP-8038 WARM_ACCESS).
+    const SETSELFDELEGATE_ACCESS_GAS: u64 = 0
+    // EIP-7851: the write gas charged when SETSELFDELEGATE records a differing indicator (EIP-8038 ACCOUNT_WRITE).
+    const SETSELFDELEGATE_WRITE_GAS: u64 = 0
     // EIP-8151: ECRECOVER checks signer account code, and a call to it halts in a pure context.
     const RESTRICTED_ECRECOVER: bool = false
     // EIP-8483: post-quantum validator and builder registration system calls, and their addresses.
@@ -227,7 +229,8 @@ pub trait Proposal {
     const LEANSPHINCS_VERIFICATION_GAS: u64 = 0
     const SETCODEFROM: bool = false
     const SETSELFDELEGATE: bool = false
-    const SETSELFDELEGATE_GAS: u64 = 0
+    const SETSELFDELEGATE_ACCESS_GAS: u64 = 0
+    const SETSELFDELEGATE_WRITE_GAS: u64 = 0
     const RESTRICTED_ECRECOVER: bool = false
     const PQ_REGISTRATION_SYSTEM_CALLS: bool = false
     const PQ_VALIDATOR_REGISTRATION_ADDRESS: u256 = 0
@@ -311,8 +314,10 @@ impl<P: Proposal, R: Rules> Rules for With<P, R> {
         merge_value(P::LEANSPHINCS_VERIFICATION_GAS as u256, R::LEANSPHINCS_VERIFICATION_GAS as u256).downcast_truncate()
     const SETCODEFROM: bool = P::SETCODEFROM || R::SETCODEFROM
     const SETSELFDELEGATE: bool = P::SETSELFDELEGATE || R::SETSELFDELEGATE
-    const SETSELFDELEGATE_GAS: u64 =
-        merge_value(P::SETSELFDELEGATE_GAS as u256, R::SETSELFDELEGATE_GAS as u256).downcast_truncate()
+    const SETSELFDELEGATE_ACCESS_GAS: u64 =
+        merge_value(P::SETSELFDELEGATE_ACCESS_GAS as u256, R::SETSELFDELEGATE_ACCESS_GAS as u256).downcast_truncate()
+    const SETSELFDELEGATE_WRITE_GAS: u64 =
+        merge_value(P::SETSELFDELEGATE_WRITE_GAS as u256, R::SETSELFDELEGATE_WRITE_GAS as u256).downcast_truncate()
     const RESTRICTED_ECRECOVER: bool = P::RESTRICTED_ECRECOVER || R::RESTRICTED_ECRECOVER
     const PQ_REGISTRATION_SYSTEM_CALLS: bool = P::PQ_REGISTRATION_SYSTEM_CALLS || R::PQ_REGISTRATION_SYSTEM_CALLS
     const PQ_VALIDATOR_REGISTRATION_ADDRESS: u256 =
@@ -344,7 +349,8 @@ pub(ingot) fn validate_proposals<R: Rules>() {
     let _ = R::EIP_IDS
     let _ = R::LEANSPHINCS_SIGNATURE_LENGTH
     let _ = R::LEANSPHINCS_VERIFICATION_GAS
-    let _ = R::SETSELFDELEGATE_GAS
+    let _ = R::SETSELFDELEGATE_ACCESS_GAS
+    let _ = R::SETSELFDELEGATE_WRITE_GAS
     let _ = R::PQ_VALIDATOR_REGISTRATION_ADDRESS
     let _ = R::PQ_BUILDER_REGISTRATION_ADDRESS
 }
@@ -362,12 +368,13 @@ impl Proposal for Eip8141AtD44d2fd4 {
         address_claims([SECP256K1_VERIFIER, P256_VERIFIER, LEANSPHINCS_VERIFIER, EXPIRY_VERIFIER])
 }
 
-/// EIP-7851, Parameters and SETSELFDELEGATE. The devnet scope assigns 0xa7 to the draft's TBD.
-pub struct Eip7851At2531ce09 {}
-impl Proposal for Eip7851At2531ce09 {
+/// EIP-7851 at 3e077bf4, Parameters and SETSELFDELEGATE.
+pub struct Eip7851At3e077bf4 {}
+impl Proposal for Eip7851At3e077bf4 {
     const EIP: u16 = 7851
     const SETSELFDELEGATE: bool = true
-    const SETSELFDELEGATE_GAS: u64 = 9500
+    const SETSELFDELEGATE_ACCESS_GAS: u64 = 100
+    const SETSELFDELEGATE_WRITE_GAS: u64 = 9000
     const OPCODES: u256 = 1 << 0xa7
 }
 
@@ -445,7 +452,7 @@ impl Proposal for Eip8272At5e32ce9a {
 /// The execution scope of hegota-devnet-0, in devnet table order.
 pub type HegotaDevnet0 =
     With<Eip8141AtD44d2fd4,
-    With<Eip7851At2531ce09,
+    With<Eip7851At3e077bf4,
     With<Eip8151At78597b80,
     With<Eip8483At05c188b0, AmsterdamAt<{Fork::HegotaDevnet0}>>>>>
 
@@ -459,7 +466,7 @@ pub type BogotaEip8298 =
 /// The hegota-devnet-0 proposals with the additions pinned by EthLib at 18c82718a.
 pub type BogotaProvisional =
     With<Eip8141AtD44d2fd4,
-    With<Eip7851At2531ce09,
+    With<Eip7851At3e077bf4,
     With<Eip8151At78597b80,
     With<Eip8483At05c188b0,
     With<Eip7906At25ac2920,

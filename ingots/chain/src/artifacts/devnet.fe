@@ -224,7 +224,8 @@ pub struct MigratorArtifact {
     pub migration_execution: u64,
 }
 
-// The walker includes the 9500-gas SETSELFDELEGATE and memory expansion.
+// The walker includes SETSELFDELEGATE (100 access + 9000 write = 9100, exiting the frame
+// cleanly so instructions after 0xa7 do not run) and memory expansion.
 // The ordinary-transaction layer adds the cold delegate access, SSTORE
 // execution and state gas, and transaction intrinsic gas.
 
@@ -234,9 +235,8 @@ pub struct MigratorArtifact {
 pub fn spamoor_lean_migrator() -> MigratorArtifact {
     let code = checked_code(decode_hex("0x3330146009575f5ffd5b5f355f55602035a76018575f5ffd5b00").unwrap().span(), length: 26,
                             hash: 0x6bd3773a3a0e2f1dd51536577a0a8a3bcc773d6e5070e64a2e3293913483b766)
-    // Caller guard through JUMPDEST (21), word loads and slot setup (13),
-    // and the successful result branch through STOP (14), plus SETSELFDELEGATE.
-    MigratorArtifact { code, creation: MemBuffer::empty(), migration_execution: 9_500 + 48 }
+    // Caller guard through JUMPDEST (21), word loads and slot setup (13), plus SETSELFDELEGATE (9100).
+    MigratorArtifact { code, creation: MemBuffer::empty(), migration_execution: 9_100 + 34 }
 }
 
 // Fe 59e7d992bd28627f6f78b96c7017795d1ec13eac.
@@ -247,7 +247,7 @@ pub fn fe_sonatina_migrator() -> MigratorArtifact {
                             hash: 0x554aa28166d388583a3ede2b4b897cb18b920145fd1dadedb7e69c2686eb7b26)
     let creation = checked_code(decode_hex("0x34156008575f5ffd5b6013602880915f395ff33330141560205736604090106020575f355f556020355f1960601c16a76024575b5f5ffd5b5f5ff3").unwrap().span(), length: 59,
                                 hash: 0x6a323af3e5f55a59223fe372fbcb1041d85228e15cc2786d6a902eb94bd03d82)
-    MigratorArtifact { code, creation, migration_execution: 9592 }
+    MigratorArtifact { code, creation, migration_execution: 9_174 }
 }
 
 // Core Solidity a76134d7d45bdb86d4b3fe52d0ad9747eb13f817.
@@ -259,7 +259,7 @@ pub fn solcore_sonatina_migrator() -> MigratorArtifact {
                             hash: 0x158e2520d628952645597407305dd71d80eefa402961c45c7c1b70af568406c6)
     let creation = checked_code(decode_hex("0x606060405260e060405260e06040526065381015601a575f5ffd5b3415602c5763b5988ea35f526004601cfd5b602e603781905f395ff3606060405260e060405260e060405233301415602857366040116028575f355f55602035a7602c575b5f5ffd5b00").unwrap().span(), length: 101,
                                 hash: 0x5f657eea30339e98f61cd09d4c81cfd5e52d0b4abc9c3b5838f80dbebfed354e)
-    MigratorArtifact { code, creation, migration_execution: 9607 }
+    MigratorArtifact { code, creation, migration_execution: 9_193 }
 }
 
 // Core Solidity a76134d7d45bdb86d4b3fe52d0ad9747eb13f817.
@@ -272,5 +272,5 @@ pub fn solcore_yul_migrator() -> MigratorArtifact {
                             hash: 0x9a8675c3554b71e45497aa148981bf23f89148ca56a5ce90cf8a76ca0065bcdf)
     let creation = checked_code(decode_hex("0x6080604052607e381060265734601957605380602b5f395ff35b63b5988ea35f526004601cfd5b5f80fdfe6080604052600d3033146037565b15602f5760015b600114602b575f355f55602035a715600114602b57005b5f80fd5b366040116014565b5f91908015604c57600114604757565b5f9150565b506001915056").unwrap().span(), length: 126,
                                 hash: 0x0ead9657a8ad3fa74b2ea11fc6d76bbe5ac7de5589d59a467fcf2998950a49b8)
-    MigratorArtifact { code, creation, migration_execution: 9694 }
+    MigratorArtifact { code, creation, migration_execution: 9_272 }
 }

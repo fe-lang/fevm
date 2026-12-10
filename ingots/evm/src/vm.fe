@@ -2,7 +2,7 @@ use core::{Box, MemBuffer, MemVec, Option, Result}
 use keccak::Keccak256
 use ingot::memory::{MemoryExpansion, SMALL_EXTENT, memory_expansion, copy_expansion, copy_gas, small_growth_cost}
 use ingot::gas::{ACCOUNT_WRITE, StateGas, account_access, base_cost}
-use ingot::state::{StorageKey, address_word, indicator}
+use ingot::state::{ECDSA_DISABLED_BIT, StorageKey, address_word, indicator}
 use swisstable::SwissTable
 use core::ops::{WrappingAdd, WrappingMul, WrappingSub}
 use ingot::constants::STACK_LIMIT
@@ -19,6 +19,7 @@ use ingot::types::{BlockEnv, InputData, CallEnv, ExecutionResult, Program, defau
 use ingot::status::{
     ERR_CODE_ADOPTION,
     ERR_SELF_DELEGATE_WITHOUT_DELEGATION,
+    ERR_SELF_DELEGATE_ZERO_ADDRESS,
     ERR_HOST_ALLOCATION,
     ERR_IMPURE_INSTRUCTION,
     ERR_INVALID_OPCODE,
@@ -826,8 +827,10 @@ impl Vm {
         if self.ok() { self.push(1) }
     }
 
-    // EIP-7851: SETSELFDELEGATE (0xa7). The order is that of `setselfdelegateStep`: the static halt before the
-    // pop, the pop, the charge, then the code check, which reads the current account's raw code.
+    // EIP-7851 at 3e077bf4: SETSELFDELEGATE (0xa7). Static check, pop, access charge (100), raw code
+    // indicator check, non-zero delegate check, write charge (9000) when the indicator differs from the
+    // pending indicator (or raw code if none is pending), record pending indicator, then exit cleanly
+    // with empty return data.
     fn setselfdelegate<F: Rules, S: StateSource>(mut self, _ state: mut Transaction<S>) {
         if state.is_static() {
             self.fault(ERR_STATIC_WRITE)
@@ -835,24 +838,30 @@ impl Vm {
         }
         let word = self.pop()
         if !self.ok() { return }
-        if !self.charge(F::SETSELFDELEGATE_GAS as u128) { return }
+        if !self.charge(F::SETSELFDELEGATE_ACCESS_GAS as u128) { return }
         let current = address_word(self.call.address)
         self.fault(state.load_account(current))
         if !self.ok() { return }
         self.fault(state.load_code(current))
         if !self.ok() { return }
-        if indicator(state.code(current)).is_none() {
+        let Option::Some(raw_word) = indicator(state.code(current)) else {
             self.fault(ERR_SELF_DELEGATE_WITHOUT_DELEGATION)
             return
         }
-        // The zero address pushes 0 and changes nothing; any other delegate becomes pending.
         let delegate = address_word(word)
         if delegate == 0 {
-            self.push(0)
+            self.fault(ERR_SELF_DELEGATE_ZERO_ADDRESS)
             return
         }
+        let next_word = delegate | ECDSA_DISABLED_BIT
+        let prior_word = state.pending_delegation_word(current).unwrap_or(default: raw_word)
+        if next_word != prior_word && !self.charge(F::SETSELFDELEGATE_WRITE_GAS as u128) { return }
         self.fault(state.set_pending_delegation(address: current, delegate))
-        if self.ok() { self.push(1) }
+        if self.ok() {
+            self.output.clear()
+            self.output_valid = true
+            self.halted = true
+        }
     }
 
     // EIP-8141 / EIP-8250: TXPARAM (0xb0).
@@ -1260,7 +1269,7 @@ impl Vm {
                             self.gas_remaining = gas
                             self.setselfdelegate<F>(mut state)
                             gas = self.gas_remaining
-                            if !self.ok() { break }
+                            break
                         } else {
                             self.fault(ERR_INVALID_OPCODE)
                             break

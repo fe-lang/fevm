@@ -187,6 +187,7 @@ pub enum Status {
     CodeAdoption,
     ProtocolVerifierCall,
     SelfDelegateWithoutDelegation,
+    SelfDelegateZeroAddress,
     Unknown(u8),
 }
 
@@ -214,6 +215,7 @@ impl Status {
             32 => Status::CodeAdoption,
             33 => Status::ProtocolVerifierCall,
             34 => Status::SelfDelegateWithoutDelegation,
+            35 => Status::SelfDelegateZeroAddress,
             code => Status::Unknown(code),
         }
     }

@@ -31,6 +31,8 @@ pub const ERR_CODE_ADOPTION: i32 = 32
 pub const ERR_PROTOCOL_VERIFIER_CALL: i32 = 33
 // EIP-7851: SETSELFDELEGATE where the raw code of the current account is no delegation indicator.
 pub const ERR_SELF_DELEGATE_WITHOUT_DELEGATION: i32 = 34
+// EIP-7851: SETSELFDELEGATE with delegate_address == address(0).
+pub const ERR_SELF_DELEGATE_ZERO_ADDRESS: i32 = 35
 
 // Host failures. They abort the transaction and leave the pre-state; EVM code
 // never sees them.
@@ -49,6 +51,7 @@ pub fn exceptional(_ status: i32) -> bool {
         || status == ERR_IMPURE_INSTRUCTION || status == ERR_UNAVAILABLE
         || status == ERR_CODE_ADOPTION || status == ERR_PROTOCOL_VERIFIER_CALL
         || status == ERR_SELF_DELEGATE_WITHOUT_DELEGATION
+        || status == ERR_SELF_DELEGATE_ZERO_ADDRESS
 }
 
 /// Outcomes defined by the EVM: success, revert and exceptional halts. Every
@@ -77,6 +80,7 @@ pub fn status_name(_ status: i32) -> String<24> {
         ERR_CODE_ADOPTION => "code_adoption",
         ERR_PROTOCOL_VERIFIER_CALL => "protocol_verifier_call",
         ERR_SELF_DELEGATE_WITHOUT_DELEGATION => "not_delegated",
+        ERR_SELF_DELEGATE_ZERO_ADDRESS => "zero_delegate",
         ERR_HOST_ALLOCATION => "host_allocation",
         ERR_BALANCE_OVERFLOW => "balance_overflow",
         ERR_STATE_UNAVAILABLE => "state_unavailable",

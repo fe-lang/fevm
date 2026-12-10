@@ -500,7 +500,7 @@ fn devnet_lean_migrator_disables_the_ecdsa_key_and_keeps_frame_execution() {
     let spamoor = spamoor_lean_migrator()
     let spamoor_account = spamoor_lean_account()
     let signed = migration_self_call()
-    check_preinstalled_migration(solidity.span(), account: ref solidity_account, signed: signed.span(), migration_execution: 9_592)
+    check_preinstalled_migration(solidity.span(), account: ref solidity_account, signed: signed.span(), migration_execution: 9_176)
     check_preinstalled_migration(spamoor.code.span(), account: ref spamoor_account, signed: signed.span(), migration_execution: spamoor.migration_execution)
 
     // Omitting the last byte right-pads the delegate word with zero. The
@@ -615,8 +615,8 @@ fn check_migration(var _ evm: own Evm, migrator: u256, implementation: u256, _ s
     check_migration_indicator(evm, enabled.span())
 
     // The signed self-call stores KEY on the authority and SETSELFDELEGATE
-    // queues the EIP-7851 indicator. It charges 9500 and the write takes
-    // effect when the transaction completes.
+    // queues the EIP-7851 indicator. It charges 100 access + 9000 write gas
+    // and exits the frame cleanly; the write takes effect when the transaction completes.
     let (request, _) = decode_transaction_at(fork: Fork::HegotaDevnet0, signed).unwrap()
     core::assert(request.env.sender == PRIV1_ADDRESS && request.env.to == PRIV1_ADDRESS)
     core::assert(request.data().len() == data.len())
@@ -635,11 +635,12 @@ fn check_migration(var _ evm: own Evm, migrator: u256, implementation: u256, _ s
     check_migration_indicator(evm, disabled.span())
     core::assert(evm.world().storage_load(PRIV1_ADDRESS, 0) == KEY && evm.world().nonce(PRIV1_ADDRESS) == 3)
     core::assert(evm.world().storage_load(migrator, 0) == 0 && evm.world().storage_load(implementation, 0) == OTHER_KEY)
-    core::assert(migration_trace.step_count() >= 2)
+    // SETSELFDELEGATE ends the frame, so 0xa7 is the final step in the migration trace.
+    let last_step = migration_trace.step_count() - 1
+    core::assert(migration_trace.step(last_step).op == 0xa7)
     var delegate_steps: usize = 0
-    for i in 0..(migration_trace.step_count() - 1) {
+    for i in 0..migration_trace.step_count() {
         if migration_trace.step(i).op == 0xa7 {
-            core::assert(migration_trace.step(i).gas - migration_trace.step(i + 1).gas == 9_500)
             delegate_steps += 1
         }
     }
