@@ -210,12 +210,13 @@ pub fn fe_and_solcore_paymaster_builds() -> MemVec<PaymasterArtifact> {
     builds
 }
 
-// Source: devnet/LeanMigrator.sol, the EIP-7851 form.
+// Source: migrator/solidity/LeanMigrator.sol (pq-contracts 30cdb65), EIP-7851 at 3e077bf4.
+// solc-bogota 4104fbe2d:
 // solc --experimental --evm-version bogota --no-cbor-metadata --via-ir --optimize
-//      --combined-json abi,bin,bin-runtime LeanMigrator.sol
+//      --bin --bin-runtime LeanMigrator.sol
 pub fn lean_migrator() -> MemBuffer {
-    checked_code(decode_hex("0x303303602457604036126024575f803590556020356001600160a01b0316a715602457005b5f80fd").unwrap().span(), length: 40,
-                 hash: 0x8fec896d0d5d01d728f4a009968048b9bff2a68944cea6ff5f65ff365c4be0b9)
+    checked_code(decode_hex("0x303303601f5760403612601f575f803590556020356001600160a01b0316a75b5f80fd").unwrap().span(), length: 35,
+                 hash: 0xf298dc1092c13bd885419fa1f78f8dd31568dddf058f7b0ebba21dc2520f8ecf)
 }
 
 pub struct MigratorArtifact {
@@ -239,38 +240,37 @@ pub fn spamoor_lean_migrator() -> MigratorArtifact {
     MigratorArtifact { code, creation: MemBuffer::empty(), migration_execution: 9_100 + 34 }
 }
 
-// Fe 59e7d992bd28627f6f78b96c7017795d1ec13eac.
-// crates/fe/tests/fixtures/cli_output/frame_tx/devnet/lean_migrator.fe
+// Fe 81ef19728b with Sonatina 45378e81 (pq-contracts 30cdb65, EIP-7851 at 3e077bf4).
+// migrator/fe/lean_migrator.fe
 // fe build --evm-version bogota --emit bytecode,runtime-bytecode --contract LeanMigrator --optimize 2
 pub fn fe_sonatina_migrator() -> MigratorArtifact {
-    let code = checked_code(decode_hex("0x3330141560205736604090106020575f355f556020355f1960601c16a76024575b5f5ffd5b5f5ff3").unwrap().span(), length: 40,
-                            hash: 0x554aa28166d388583a3ede2b4b897cb18b920145fd1dadedb7e69c2686eb7b26)
-    let creation = checked_code(decode_hex("0x34156008575f5ffd5b6013602880915f395ff33330141560205736604090106020575f355f556020355f1960601c16a76024575b5f5ffd5b5f5ff3").unwrap().span(), length: 59,
-                                hash: 0x6a323af3e5f55a59223fe372fbcb1041d85228e15cc2786d6a902eb94bd03d82)
+    let code = checked_code(decode_hex("0x33301415601d573660409010601d575f355f556020355f1960601c16a75b5f5ffd").unwrap().span(), length: 33,
+                            hash: 0xe37800e1cc4a266a072f580d94f4bcd878c12aad40f4a2e6db27ad073243226e)
+    let creation = checked_code(decode_hex("0x34156008575f5ffd5b6013602180915f395ff333301415601d573660409010601d575f355f556020355f1960601c16a75b5f5ffd").unwrap().span(), length: 52,
+                                hash: 0xd3012f91e1bfdc3269c8dfbaac5b4a711d6f49765085026c6f09be673476390e)
     MigratorArtifact { code, creation, migration_execution: 9_174 }
 }
 
-// Core Solidity a76134d7d45bdb86d4b3fe52d0ad9747eb13f817.
-// crates/sonatina/tests/fixtures/frame_tx/devnet/lean_migrator.sol
-// cargo test -j4 -p solcore-sonatina --test lowering -- --ignored write_devnet_artifacts
-// Set SOLCORE_ARTIFACT_DIR. The emitter selects Bogota and O2.
+// Core Solidity 6a0ffc4d with Sonatina 45378e81 (pq-contracts 30cdb65, EIP-7851 at 3e077bf4).
+// migrator/core-solidity/lean_migrator.sol
+// solcore --std-root std --evm-version bogota lean_migrator.sol
 pub fn solcore_sonatina_migrator() -> MigratorArtifact {
-    let code = checked_code(decode_hex("0x606060405260e060405260e060405233301415602857366040116028575f355f55602035a7602c575b5f5ffd5b00").unwrap().span(), length: 46,
-                            hash: 0x158e2520d628952645597407305dd71d80eefa402961c45c7c1b70af568406c6)
-    let creation = checked_code(decode_hex("0x606060405260e060405260e06040526065381015601a575f5ffd5b3415602c5763b5988ea35f526004601cfd5b602e603781905f395ff3606060405260e060405260e060405233301415602857366040116028575f355f55602035a7602c575b5f5ffd5b00").unwrap().span(), length: 101,
-                                hash: 0x5f657eea30339e98f61cd09d4c81cfd5e52d0b4abc9c3b5838f80dbebfed354e)
+    let code = checked_code(decode_hex("0x606060405260e060405260e060405233301415602557366040116025575f355f55602035a75b5f5ffd").unwrap().span(), length: 41,
+                            hash: 0xc09b472401591f699ef94c300308a604b3da0336b3df7064216653723baa2052)
+    let creation = checked_code(decode_hex("0x606060405260e060405260e06040526060381015601a575f5ffd5b3415602c5763b5988ea35f526004601cfd5b6029603781905f395ff3606060405260e060405260e060405233301415602557366040116025575f355f55602035a75b5f5ffd").unwrap().span(), length: 96,
+                                hash: 0xa1ef5aabeaf4178ade8354dcd9e43b1029340cb3b7f99214f47f7d3c8da7a93d)
     MigratorArtifact { code, creation, migration_execution: 9_193 }
 }
 
-// Core Solidity a76134d7d45bdb86d4b3fe52d0ad9747eb13f817.
-// crates/sonatina/tests/fixtures/frame_tx/devnet/lean_migrator.sol
+// Core Solidity 6a0ffc4d with solc-bogota 4104fbe2d (pq-contracts 30cdb65, EIP-7851 at 3e077bf4).
+// migrator/core-solidity/lean_migrator.sol
 // solcore --std-root std --evm-version bogota --emit-yul=lean_migrator.yul
-// solc 333d184c.mod with Bogota changes at 1771b7921, --standard-json with
-// experimental: true, evmVersion: bogota, and optimizer.enabled: true.
+// solc-bogota 4104fbe2d, --standard-json with experimental: true, evmVersion: bogota,
+// and optimizer.enabled: true.
 pub fn solcore_yul_migrator() -> MigratorArtifact {
-    let code = checked_code(decode_hex("0x6080604052600d3033146037565b15602f5760015b600114602b575f355f55602035a715600114602b57005b5f80fd5b366040116014565b5f91908015604c57600114604757565b5f9150565b506001915056").unwrap().span(), length: 83,
-                            hash: 0x9a8675c3554b71e45497aa148981bf23f89148ca56a5ce90cf8a76ca0065bcdf)
-    let creation = checked_code(decode_hex("0x6080604052607e381060265734601957605380602b5f395ff35b63b5988ea35f526004601cfd5b5f80fdfe6080604052600d3033146037565b15602f5760015b600114602b575f355f55602035a715600114602b57005b5f80fd5b366040116014565b5f91908015604c57600114604757565b5f9150565b506001915056").unwrap().span(), length: 126,
-                                hash: 0x0ead9657a8ad3fa74b2ea11fc6d76bbe5ac7de5589d59a467fcf2998950a49b8)
+    let code = checked_code(decode_hex("0x6080604052600d3033146030565b1560285760015b6001146024575f355f55602035a7005b5f80fd5b366040116014565b5f91908015604557600114604057565b5f9150565b506001915056").unwrap().span(), length: 76,
+                            hash: 0x544a402ff03f4e31e3735a0a4bf4f49dcc56b0cf5154dd10a631b34f3386a475)
+    let creation = checked_code(decode_hex("0x60806040526077381060265734601957604c80602b5f395ff35b63b5988ea35f526004601cfd5b5f80fdfe6080604052600d3033146030565b1560285760015b6001146024575f355f55602035a7005b5f80fd5b366040116014565b5f91908015604557600114604057565b5f9150565b506001915056").unwrap().span(), length: 119,
+                                hash: 0x31956079d76975df798235d8c81130eab1ed7e92479ec7f9abbf0b3e769c1223)
     MigratorArtifact { code, creation, migration_execution: 9_272 }
 }
