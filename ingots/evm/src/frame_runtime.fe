@@ -1922,7 +1922,10 @@ fn frame_tx_default_code_set_delegate_valid_and_follow_up_frame() {
     var block = default_block_env()
     block.chainid = 1
     block.gaslimit = 30_000_000
-    core::assert(evm.validate(TxRequest::new(legacy, data: empty_bytes()), block) == INVALID_SENDER_CODE)
+    core::assert(match evm.validate(TxRequest::new(legacy, data: empty_bytes()), block) {
+        Result::Ok(code) => code == INVALID_SENDER_CODE,
+        Result::Err(_) => false,
+    })
 }
 
 #[test]

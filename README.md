@@ -378,7 +378,7 @@ and supplies its selector through `AmsterdamAt`.
 
 ```fe
 pub type HegotaDevnet0 =
-    With<Eip8141At4ac9c0fd, With<Eip7851At3e077bf4, With<Eip8151At8194528a, With<Eip8483At430e1563,
+    With<Eip8141At4ac9c0fd, With<Eip7851At3e077bf4, With<Eip8151At78597b80, With<Eip8483At05c188b0,
     AmsterdamAt<{Fork::HegotaDevnet0}>>>>>
 ```
 
@@ -396,7 +396,7 @@ the new pin. The interpreter reads the resulting `Rules` constants, such as
 
 | Pin | Proposals | Selector (`--fork`, session and case byte) |
 |---|---|---|
-| `HegotaDevnet0` | the execution scope of hegota-devnet-0: EIP-8141 (4ac9c0fd), EIP-7851 (3e077bf4), EIP-8151 (8194528a), EIP-8483 (430e1563) | `hegota-devnet-0`, 2 |
+| `HegotaDevnet0` | the execution scope of hegota-devnet-0: EIP-8141 (4ac9c0fd), EIP-7851 (3e077bf4), EIP-8151 (78597b80), EIP-8483 (05c188b0 / sys-asm#60 e00c527) | `hegota-devnet-0`, 2 |
 | `BogotaEip8298` | `HegotaDevnet0` with EIP-8298 (SETCODEFROM, 43032fdb) in place of EIP-7851 | `bogota-eip8298`, 3 |
 | `BogotaProvisional` | `HegotaDevnet0` with EIP-7906, EIP-8250, EIP-4758, EIP-8253 and EIP-8272 | `bogota-provisional`, 4 |
 
