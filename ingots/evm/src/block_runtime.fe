@@ -8,6 +8,7 @@ use ingot::block::{
 }
 use ingot::evm::Evm
 use ingot::frame::{
+    FRAME_MODE_DEFAULT,
     FRAME_MODE_SENDER,
     FRAME_MODE_VERIFY,
     FrameTx,
@@ -21,7 +22,7 @@ use ingot::processor::{GAS_PER_BLOB, TX_FEE_MARKET, TX_LEGACY, TxEnv, TxRequest,
 use ingot::source::StateSource
 use ingot::source_runtime::{TestSource, lazy}
 use ingot::state::{WorldState, designator}
-use ingot::status::{ERR_CODE_ADOPTION, ERR_STATE_UNAVAILABLE, INVALID_BLOB_GAS, INVALID_GAS_LIMIT, OK, VALID}
+use ingot::status::{ERR_CODE_ADOPTION, ERR_STATE_UNAVAILABLE, INVALID_BLOB_GAS, INVALID_GAS_LIMIT, INVALID_NO_PAYER, OK, VALID}
 use ingot::transaction::SYSTEM_ADDRESS
 use ingot::types::{BlockEnv, Config, ExecutionResult, InputData, default_block_env, empty_bytes}
 
@@ -1047,4 +1048,39 @@ fn a_system_call_writes_the_indicator_that_setselfdelegate_recorded() {
     let block = Block::begin(Evm::new(w, Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)
     let code = block.world().code(BEACON_ROOTS)
     core::assert(code.len() == 23 && code[2] == 1 && code[22] == 0xbb && code[21] == 0)
+}
+
+#[test]
+fn rejected_frame_tx_does_not_leak_reads_into_block_access_list() {
+    // Regression for H1: a frame transaction rejected after reading accounts/storage
+    // must not leave those reads in the block's EIP-7928 access list.
+    var b_env = env()
+    b_env.gaslimit = 30_000_000
+    b_env.coinbase = 0xc0ffee
+
+    // Baseline: empty block access list (only system & request contracts).
+    let base_block = Block::begin(Evm::new(frame_world(), Config::hegota_devnet_0()), b_env, parent_hash: 1, parent_beacon_block_root: 2)
+    let Result::Ok(base_out) = base_block.finish(MemVec::new()).1 else { return core::assert(false) }
+    let Option::Some(base_bal) = base_out.access_list else { return core::assert(false) }
+
+    // Same block, but submit a frame transaction that runs a DEFAULT frame reading
+    // target 0x2222 and a storage slot, then fails validation with INVALID_NO_PAYER.
+    var world = frame_world()
+    core::assert(world.set_code(address: 0x2222, code: [0x5f as u8, 0x54, 0x50, 0x00]) == OK)
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0x2222),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    let bad_tx = FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 0, sender: 0x1111,
+        frames, max_fee: 0, max_priority_fee_per_gas: 0, blob_versioned_hashes: MemVec::new(),
+    }
+    var block = Block::begin(Evm::new(world, Config::hegota_devnet_0()), b_env, parent_hash: 1, parent_beacon_block_root: 2)
+    var tracer = ()
+    let rejected = block.transact(TxRequest::frame(bad_tx), mut tracer)
+    core::assert(rejected.invalid == INVALID_NO_PAYER && rejected.status == OK)
+    let Result::Ok(after_out) = block.finish(MemVec::new()).1 else { return core::assert(false) }
+    let Option::Some(after_bal) = after_out.access_list else { return core::assert(false) }
+    core::assert(after_bal.items == base_bal.items && after_bal.hash == base_bal.hash)
 }

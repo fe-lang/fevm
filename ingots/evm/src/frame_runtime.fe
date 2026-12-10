@@ -27,6 +27,7 @@ use ingot::frame_builder::sign_secp256k1_priv1
 use ingot::frame::{
     ENTRY_POINT,
     EXPIRY_VERIFIER,
+    FLAG_ATOMIC_BATCH,
     FRAME_MODE_DEFAULT,
     FRAME_MODE_PROOF,
     FRAME_MODE_SENDER,
@@ -1782,4 +1783,40 @@ fn frame_tx_sets_a_delegation_in_one_frame_and_the_next_frame_observes_it() {
     core::assert(reverted.frame_receipts[1].status == FRAME_STATUS_FAILURE && reverted.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
     core::assert(evm2.world().storage_load(address: 0x4444, slot: 0) == old_hash)
     core::assert(evm2.world().code(0x1111)[2] == 0)
+}
+
+#[test]
+fn frame_tx_atomic_batch_of_three_frames_failing_at_first_does_not_leak_checkpoint() {
+    // Regression for C1: a failed 3-frame atomic batch [SENDER flags=4 (reverts), SENDER flags=4, SENDER flags=0]
+    // must skip both remaining frames without opening a new batch checkpoint inside the skip loop.
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0x1111, code: [0x60 as u8, 0x03, 0x5f, 0x5f, 0xaa]) == OK)
+    core::assert(world.set_code(address: 0x2222, code: [0x5f as u8, 0x5f, 0xfd]) == OK)
+    core::assert(world.set_code(address: 0x3333, code: [0x60 as u8, 0x07, 0x5f, 0x55, 0x00]) == OK)
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0,
+        data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: FLAG_ATOMIC_BATCH, target: Option::Some(0x2222),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: FLAG_ATOMIC_BATCH, target: Option::Some(0x3333),
+        execution_limit: 50_000, state_limit: 50_000, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x3333),
+        execution_limit: 50_000, state_limit: 50_000, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    let receipt = run_frame_tx(mut evm, make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 0), base_fee: 0)
+    core::assert(receipt.invalid == VALID && receipt.status == OK)
+    core::assert(receipt.frame_receipts.len() == 4)
+    core::assert(receipt.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(receipt.frame_receipts[1].status == FRAME_STATUS_FAILURE)
+    core::assert(receipt.frame_receipts[2].status == FRAME_STATUS_SKIPPED)
+    core::assert(receipt.frame_receipts[3].status == FRAME_STATUS_SKIPPED)
+    core::assert(evm.world().storage_load(address: 0x3333, slot: 0) == 0)
 }

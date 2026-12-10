@@ -1,4 +1,4 @@
-// leanSPHINCS over Keccak-256 (EIP-8141@d44d2fd4 / leanVM@f26be5b1).
+// leanSPHINCS over Keccak-256 (EIP-8141@d44d2fd4 / EthLib@f0e41b61 / leanVM@f26be5b1).
 //
 // Zero-allocation verifier for the stateless SLH-DSA variant with WOTS+C and a
 // 3-layer hypertree (heights 8, 8, 10) over 24 FORS trees of height 10.
@@ -143,21 +143,21 @@ fn layer_root(
     _ sig: MemSpan,
     layer_offset: usize,
     height: usize,
-    index: u256,
+    layer: u256,
     tree: u256,
     leaf: u256,
     signed: Hash,
 ) -> Option<Hash> {
     let counter = read_u32_be(sig, layer_offset)
-    var enc = hash_begin(seed, Adrs::new(layer: index, tree, kind: WOTS_ENC, key_pair: leaf))
+    var enc = hash_begin(seed, Adrs::new(layer, tree, kind: WOTS_ENC, key_pair: leaf))
     enc.update_word(signed as u256, len: HASH_LEN)
     enc.update_word(counter as u256, len: COUNTER_LEN)
     let digits = finish_hash(enc)
     if digit_sum(digits) != TARGET_SUM {
         return Option::None
     }
-    let chains_adrs = Adrs::new(layer: index, tree, kind: WOTS_HASH, key_pair: leaf)
-    var ends = hash_begin(seed, Adrs::new(layer: index, tree, kind: WOTS_PK, key_pair: leaf))
+    let chains_adrs = Adrs::new(layer, tree, kind: WOTS_HASH, key_pair: leaf)
+    var ends = hash_begin(seed, Adrs::new(layer, tree, kind: WOTS_PK, key_pair: leaf))
     let chains_offset = layer_offset + COUNTER_LEN
     for i in 0..CHAINS {
         var value = read_hash(sig, chains_offset + i * HASH_LEN)
@@ -174,7 +174,7 @@ fn layer_root(
     let path_offset = chains_offset + CHAINS * HASH_LEN
     Option::Some(climb(
         seed,
-        Adrs::new(layer: index, tree, kind: TREE, key_pair: 0),
+        Adrs::new(layer, tree, kind: TREE, key_pair: 0),
         leaf: wots_pk,
         index: leaf,
         sig,
@@ -196,15 +196,15 @@ pub fn verify(key: u256, message: u256, signature: MemSpan) -> bool {
     let fors_pk = fors_public_key(seed, signature, digest: low, tree, leaf)
     let Option::Some(bottom_root) = layer_root(
         seed, signature, layer_offset: BOTTOM_OFFSET, height: BOTTOM_HEIGHT,
-        index: 0, tree, leaf, signed: fors_pk,
+        layer: 0, tree, leaf, signed: fors_pk,
     ) else { return false }
     let Option::Some(middle_root) = layer_root(
         seed, signature, layer_offset: MIDDLE_OFFSET, height: MIDDLE_HEIGHT,
-        index: 1, tree: tree >> 8, leaf: tree & 0xff, signed: bottom_root,
+        layer: 1, tree: tree >> 8, leaf: tree & 0xff, signed: bottom_root,
     ) else { return false }
     let Option::Some(top_root) = layer_root(
         seed, signature, layer_offset: TOP_OFFSET, height: TOP_HEIGHT,
-        index: 2, tree: 0, leaf: tree >> 8, signed: middle_root,
+        layer: 2, tree: 0, leaf: tree >> 8, signed: middle_root,
     ) else { return false }
     top_root == root
 }

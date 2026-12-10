@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 USAGE = 'usage: fevm [--fork osaka|amsterdam|bogota[+EIP|-EIP]...] <hex-bytecode> [hex-calldata] | fevm serve\n'
 BUILT_BOGOTA = 'bogota, bogota-7851+8298, bogota+4758+7906+8250+8253+8272'
 ERR_INVALID_OPCODE = 17
-ERR_UNAVAILABLE = 30
+ERR_UNAVAILABLE = 31
 CASES = [
     ('usage', [], 2, USAGE),
     ('empty', [''], 0, 'empty\n'),

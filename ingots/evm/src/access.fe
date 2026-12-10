@@ -99,6 +99,10 @@ pub struct AccessRecorder {
     accounts: SwissTable<u256, bool>,
     // Every slot read or written.
     reads: SwissTable<StorageKey, bool>,
+    // Tentative reads of a transaction that may still be rejected before commit.
+    tentative: bool,
+    tx_accounts: MemVec<u256>,
+    tx_reads: MemVec<StorageKey>,
     balances: MemVec<WordChange>,
     nonces: MemVec<WordChange>,
     slots: MemVec<SlotChange>,
@@ -131,6 +135,7 @@ impl AccessRecorder {
         AccessRecorder {
             recording: false, failed: false, index: 0,
             accounts: SwissTable<u256, bool>::empty(), reads: SwissTable<StorageKey, bool>::empty(),
+            tentative: false, tx_accounts: MemVec::new(), tx_reads: MemVec::new(),
             balances: MemVec::new(), nonces: MemVec::new(), slots: MemVec::new(), codes: MemVec::new(),
             code: MemBuffer::empty(), at_index: none, scope: none,
         }
@@ -153,6 +158,9 @@ impl AccessRecorder {
         self.index = 0
         self.accounts.clear()
         self.reads.clear()
+        self.tentative = false
+        self.tx_accounts.clear()
+        self.tx_reads.clear()
         self.balances.clear()
         self.nonces.clear()
         self.slots.clear()
@@ -180,14 +188,55 @@ impl AccessRecorder {
     /// Marks the list incomplete, after an allocation for it failed.
     pub fn fail(mut self) { self.failed = true }
 
+    /// Buffers account and storage reads for a transaction that may still be rejected.
+    pub fn begin_tentative(mut self) {
+        self.tx_accounts.clear()
+        self.tx_reads.clear()
+        self.tentative = true
+    }
+
+    /// Commits buffered reads into the block's access list.
+    pub fn commit_tentative(mut self) {
+        if !self.tentative { return }
+        self.tentative = false
+        for i in 0..self.tx_accounts.len() {
+            if !self.accounts.try_insert(self.tx_accounts[i], true) { self.failed = true }
+        }
+        for i in 0..self.tx_reads.len() {
+            if !self.reads.try_insert(self.tx_reads[i], true) { self.failed = true }
+        }
+        self.tx_accounts.clear()
+        self.tx_reads.clear()
+    }
+
+    /// Discards buffered reads of a rejected or uncommitted transaction.
+    pub fn abort_tentative(mut self) {
+        self.tentative = false
+        self.tx_accounts.clear()
+        self.tx_reads.clear()
+    }
+
     /// Notes that `address`, an address word, was read.
     pub fn account(mut self, _ address: u256) {
+        if self.tentative {
+            if !self.accounts.contains(address) && self.tx_accounts.try_push(address).is_err() {
+                self.failed = true
+            }
+            return
+        }
         if !self.accounts.try_insert(address, true) { self.failed = true }
     }
 
     /// Notes that a slot of `address`, an address word, was read.
     pub fn slot(mut self, _ address: u256, _ slot: u256) {
-        if !self.reads.try_insert(StorageKey { address, slot }, true) { self.failed = true }
+        let key = StorageKey { address, slot }
+        if self.tentative {
+            if !self.reads.contains(key) && self.tx_reads.try_push(key).is_err() {
+                self.failed = true
+            }
+            return
+        }
+        if !self.reads.try_insert(key, true) { self.failed = true }
     }
 
     pub fn balance(mut self, _ address: u256, pre: u256, post: u256) {

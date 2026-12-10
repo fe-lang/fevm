@@ -505,6 +505,7 @@ fn abort_frame_tx<S: StateSource>(_ tx: mut Transaction<S>, _ batch_cp: own Opti
                   _ prefix_cp: own Option<Checkpoint>, invalid: i32, status: i32) -> Receipt {
     if let Option::Some(cp) = batch_cp { tx.revert(cp) }
     if let Option::Some(cp) = prefix_cp { tx.revert(cp) }
+    tx.access().abort_tentative()
     tx.end(commit: false)
     empty_frame_receipt(invalid, status)
 }
@@ -542,11 +543,15 @@ pub(ingot) fn apply_frame<F: Rules, S: StateSource, T: Tracer>(
     }
     let legacy_nonce = tx.nonce(sender)
     let num_frames = frame_tx.frames.len()
+    // Buffer BAL reads tentatively until the frame transaction commits so a
+    // rejected frame transaction leaves no leaked reads in the block access list.
+    tx.access().begin_tentative()
     // Initial warm set: {sender, coinbase} U precompiles (destination == sender avoids warming anything extra).
     tx.begin(sender, destination: sender, coinbase: block.coinbase, config)
     // Record BAL read of sender from inclusion check (`FrameInclusion.lean:76`).
     let read_sender = tx.record_read(sender)
     if read_sender != OK {
+        tx.access().abort_tentative()
         tx.end(commit: false)
         return empty_frame_receipt(invalid: VALID, status: read_sender)
     }
@@ -556,6 +561,7 @@ pub(ingot) fn apply_frame<F: Rules, S: StateSource, T: Tracer>(
             let slot = nonce_slot(sender, key: frame_tx.nonce_keys[i])
             let rs = tx.record_storage_read(address: NONCE_MANAGER, slot)
             if rs != OK {
+                tx.access().abort_tentative()
                 tx.end(commit: false)
                 return empty_frame_receipt(invalid: VALID, status: rs)
             }
@@ -563,6 +569,7 @@ pub(ingot) fn apply_frame<F: Rules, S: StateSource, T: Tracer>(
     }
     for i in 0..frame_tx.blob_versioned_hashes.len() {
         if !tx.add_blob_hash(frame_tx.blob_versioned_hashes[i]) {
+            tx.access().abort_tentative()
             tx.end(commit: false)
             return empty_frame_receipt(invalid: VALID, status: ERR_HOST_ALLOCATION)
         }
@@ -590,15 +597,6 @@ pub(ingot) fn apply_frame<F: Rules, S: StateSource, T: Tracer>(
     for index in 0..num_frames {
         let mode = frame_tx.frames[index].mode
         let batched = frame_tx.frames[index].atomic_batch()
-        if batched && batch_cp.is_none() {
-            batch_cp = Option::Some(tx.checkpoint(is_static: false))
-            batch_first = index
-            for j in 0..receipts.len() { batch_saved_state_gas[j] = receipts[j].state_gas }
-            batch_saved_events = match tx.frame_context() {
-                Option::Some(ref ctx) => ctx.events.len(),
-                Option::None => 0,
-            }
-        }
         if skip {
             let skipped = skipped_frame_receipt()
             let header = FrameReceiptHeader { status: FRAME_STATUS_SKIPPED, execution_gas: 0, state_gas: 0 }
@@ -615,6 +613,15 @@ pub(ingot) fn apply_frame<F: Rules, S: StateSource, T: Tracer>(
             }
             if !batched { skip = false }
             continue
+        }
+        if batched && batch_cp.is_none() {
+            batch_cp = Option::Some(tx.checkpoint(is_static: false))
+            batch_first = index
+            for j in 0..receipts.len() { batch_saved_state_gas[j] = receipts[j].state_gas }
+            batch_saved_events = match tx.frame_context() {
+                Option::Some(ref ctx) => ctx.events.len(),
+                Option::None => 0,
+            }
         }
         if mode == FRAME_MODE_SENDER && !tx.sender_approved() {
             return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: INVALID_SENDER_NOT_APPROVED, status: OK)
@@ -758,11 +765,13 @@ pub(ingot) fn apply_frame<F: Rules, S: StateSource, T: Tracer>(
         if !tx.record_changes<F>() {
             return abort_frame_tx(mut tx, batch_cp, prefix_cp, invalid: VALID, status: ERR_HOST_ALLOCATION)
         }
+        tx.access().commit_tentative()
         // Deliberate proposal-aligned settlement: clears same-tx created SELFDESTRUCT
         // accounts (keeping balance per EIP-8246) and removes empty touched accounts.
         tx.settle<F>()
         tx.end(commit: true)
     } else {
+        tx.access().abort_tentative()
         tx.end(commit: false)
     }
 

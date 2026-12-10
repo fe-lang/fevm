@@ -379,12 +379,13 @@ impl Proposal for Eip8151At78597b80 {
     const ADDRESSES: ClaimSet = address_claims([0x01])
 }
 
-/// EIP-8483, Execution Layer Constants and System Call. The devnet supplies the predeploys.
+/// EIP-8483, Execution Layer Constants and System Call. The devnet supplies the predeploys
+/// (validator address updated to sys-asm#60 e00c527 / ethereum-genesis-generator#353).
 pub struct Eip8483At05c188b0 {}
 impl Proposal for Eip8483At05c188b0 {
     const EIP: u16 = 8483
     const PQ_REGISTRATION_SYSTEM_CALLS: bool = true
-    const PQ_VALIDATOR_REGISTRATION_ADDRESS: u256 = 0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258
+    const PQ_VALIDATOR_REGISTRATION_ADDRESS: u256 = 0x0000A087e18201ADFAb5f03b33Cb571F7E158344
     const PQ_BUILDER_REGISTRATION_ADDRESS: u256 = 0x00001d225e8c1148b8f9C412a514727f9808ee20
     const REQUEST_TYPES: u256 = (1 << 0x05) | (1 << 0x06)
     const ADDRESSES: ClaimSet =

@@ -628,18 +628,22 @@ fn execute_message<F: Rules, S: StateSource, T: Tracer>(_ tx: mut Transaction<S>
     let checkpoint = tx.checkpoint(is_static: false)
     // The call touches its target even without value; a failed call undoes the touch.
     let moved = if value == 0 { tx.touch_unmarked(target) } else { transfer<F>(mut tx, from: sender, to: target, value) }
-    let loaded = if moved == OK { tx.load_code(target) } else { moved }
-    if loaded != OK {
+    if moved != OK {
         tx.revert(checkpoint)
-        return status_result(loaded)
+        return status_result(moved)
     }
     // EIP-8141: a direct message call to a protocol verifier halts exceptionally,
-    // ignoring any delegation indicator stored at that address.
+    // ignoring any code or delegation indicator stored at that address.
     if F::FRAME_TX && is_protocol_verifier(target) {
         tx.revert(checkpoint)
         var result = status_result(ERR_PROTOCOL_VERIFIER_CALL)
         without_code<F>(state_gas, mut result)
         return result
+    }
+    let loaded = tx.load_code(target)
+    if loaded != OK {
+        tx.revert(checkpoint)
+        return status_result(loaded)
     }
     // A delegated account runs its delegate's code, never a precompile (EIP-7702).
     if is_precompile(target) && tx.execution_delegate<F>(target).is_none() {
