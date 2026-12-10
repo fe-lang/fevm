@@ -49,9 +49,9 @@ impl<S: StateSource> Evm<S> {
     pub fn config(self) -> Config { self.config }
     pub fn set_config(mut self, _ config: Config) { self.config = config }
 
-    /// Sets the leanSPHINCS check of PROOF frames to `verifiers`, for tests. A new `Evm` rejects every
-    /// leanSPHINCS proof (`ProofVerifiers::reject_all`); see `ProofVerifiers` for what the stand-in does not
-    /// check.
+    /// Sets the leanSPHINCS check of PROOF frames to `verifiers` (for example, test-oracle mode via
+    /// `ProofVerifiers::reject_all` / `accept_leansphincs`). A new `Evm` runs real leanSPHINCS
+    /// verification (`ProofVerifiers::verify`).
     pub fn set_proof_verifiers(mut self, _ verifiers: own ProofVerifiers) { self.tx.set_proof_verifiers(verifiers) }
 
     pub fn world(self) -> ref WorldState { self.tx.world() }

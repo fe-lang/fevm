@@ -797,9 +797,9 @@ fn bogota_protocol_verifier_calls_delegations_and_native_checks() {
     push_word_be(mut p256_high_s, p256_y)
     core::assert(!verify_p256(key: p256_key, message: p256_msg, proof: p256_high_s.span()))
 
-    // leanSPHINCS verifier (0x81a3): rejects even with 13200 gas and 7740-byte proof.
+    // leanSPHINCS verifier (0x81a3): rejects invalid 7740-byte proof even with 13200 gas.
     let sphincs_proof = MemBuffer::new(LEANSPHINCS_SIGNATURE_LEN)
-    core::assert(!verify_leansphincs(1, 2, sphincs_proof.span()))
+    core::assert(!verify_leansphincs(key: 1, message: 2, proof: sphincs_proof.span()))
     core::assert(!prove_with_protocol_verifier<HegotaDevnet0>(address: LEANSPHINCS_VERIFIER, key: 1, message: 2,
                                                proof: sphincs_proof.span(), gas: LEANSPHINCS_VERIFIER_GAS))
 }

@@ -87,7 +87,7 @@ pub struct Transaction<S: StateSource = ()> {
     tx_diff: Option<TransactionDiff>,
     tx_diff_journal_len: usize,
     // The leanSPHINCS check of PROOF frames (see `ProofVerifiers`). It belongs to the host, so `begin`
-    // keeps it; it rejects every proof until a test sets another.
+    // keeps it; the default (`ProofVerifiers::verify`) runs real leanSPHINCS verification.
     proof_verifiers: ProofVerifiers,
 }
 
@@ -137,7 +137,7 @@ impl<S: StateSource> Transaction<S> {
             frame_refunds: [0; MAX_FRAMES],
             tx_diff: Option::None,
             tx_diff_journal_len: 0,
-            proof_verifiers: ProofVerifiers::reject_all(),
+            proof_verifiers: ProofVerifiers::verify(),
         }
     }
 
@@ -200,7 +200,7 @@ impl<S: StateSource> Transaction<S> {
     /// The leanSPHINCS check that PROOF frames use.
     pub fn proof_verifiers(self) -> ref ProofVerifiers { ref self.proof_verifiers }
 
-    /// Replaces the leanSPHINCS check that PROOF frames use; the default rejects every proof.
+    /// Replaces the leanSPHINCS check that PROOF frames use; the default runs real verification.
     pub fn set_proof_verifiers(mut self, _ verifiers: own ProofVerifiers) { self.proof_verifiers = verifiers }
 
     pub fn logs(self) -> ref LogBuffer { ref self.logs }

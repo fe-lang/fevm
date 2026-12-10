@@ -710,7 +710,7 @@ fn frame_tx_default_verify_code_and_protocol_verifiers() {
     let r_p = run_frame_tx(mut evm_p, tx_p, base_fee: 0)
     core::assert(r_p.invalid == VALID && r_p.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
 
-    // 4. leanSPHINCS (0x81a3) always rejects -> INVALID_CLAIM.
+    // 4. leanSPHINCS (0x81a3) rejects invalid all-zero proof -> INVALID_CLAIM.
     var f_ls: MemVec<TxFrame> = MemVec::new()
     core::assert(f_ls.try_push(make_frame(
         mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(LEANSPHINCS_VERIFIER),

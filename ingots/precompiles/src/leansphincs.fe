@@ -1,0 +1,210 @@
+// leanSPHINCS over Keccak-256 (EIP-8141@d44d2fd4 / leanVM@f26be5b1).
+//
+// Zero-allocation verifier for the stateless SLH-DSA variant with WOTS+C and a
+// 3-layer hypertree (heights 8, 8, 10) over 24 FORS trees of height 10.
+// Public key: 32 bytes (PK.seed[16] || PK.root[16]).
+// Message: 32 bytes.
+// Signature: 7,740 bytes.
+use core::{MemSpan, Option}
+use core::num::swap_bytes
+use keccak::Keccak256
+
+pub const SIGNATURE_LEN: usize = 7740
+
+const HASH_LEN: usize = 16
+const COUNTER_LEN: usize = 4
+const FORS_TREES: usize = 24
+const FORS_HEIGHT: usize = 10
+const FORS_OPENING_LEN: usize = HASH_LEN + FORS_HEIGHT * HASH_LEN // 176
+const CHAINS: usize = 64
+const TARGET_SUM: u32 = 128
+
+const BOTTOM_HEIGHT: usize = 8
+const MIDDLE_HEIGHT: usize = 8
+const TOP_HEIGHT: usize = 10
+
+const BOTTOM_OFFSET: usize = HASH_LEN + FORS_TREES * FORS_OPENING_LEN // 4240
+const MIDDLE_OFFSET: usize = BOTTOM_OFFSET + COUNTER_LEN + CHAINS * HASH_LEN + BOTTOM_HEIGHT * HASH_LEN // 5396
+const TOP_OFFSET: usize = MIDDLE_OFFSET + COUNTER_LEN + CHAINS * HASH_LEN + MIDDLE_HEIGHT * HASH_LEN // 6552
+
+// Address types (FIPS 205 §4.2 + WOTS+C encoding).
+const WOTS_HASH: u256 = 0
+const WOTS_PK: u256 = 1
+const TREE: u256 = 2
+const FORS_TREE: u256 = 3
+const FORS_ROOTS: u256 = 4
+const WOTS_ENC: u256 = 7
+
+type Hash = u128
+
+struct Adrs { word: u256 }
+
+impl Copy for Adrs {}
+
+impl Adrs {
+    fn new(layer: u256, tree: u256, kind: u256, key_pair: u256) -> Self {
+        Adrs { word: (layer << 224) | (tree << 128) | (kind << 96) | (key_pair << 64) }
+    }
+
+    fn at(self, _ word2: u256, _ word3: u256) -> Self {
+        Adrs { word: self.word | (word2 << 32) | word3 }
+    }
+}
+
+fn read_hash(_ sig: MemSpan, _ offset: usize) -> Hash {
+    let hi = swap_bytes(sig.read_le<u64>(offset)) as u128
+    let lo = swap_bytes(sig.read_le<u64>(offset + 8)) as u128
+    (hi << 64) | lo
+}
+
+fn read_u32_be(_ sig: MemSpan, _ offset: usize) -> u32 {
+    ((sig[offset] as u32) << 24)
+        | ((sig[offset + 1] as u32) << 16)
+        | ((sig[offset + 2] as u32) << 8)
+        | (sig[offset + 3] as u32)
+}
+
+fn hash_begin(_ seed: Hash, _ adrs: Adrs) -> Keccak256 {
+    var h = Keccak256::new()
+    h.update_word(seed as u256, len: HASH_LEN)
+    h.update_word(adrs.word, len: 32)
+    h
+}
+
+fn finish_hash(_ h: own Keccak256) -> Hash {
+    (h.finish_word() >> 128).downcast_truncate()
+}
+
+fn hash1(_ seed: Hash, _ adrs: Adrs, _ value: Hash) -> Hash {
+    var h = hash_begin(seed, adrs)
+    h.update_word(value as u256, len: HASH_LEN)
+    finish_hash(h)
+}
+
+fn hash2(_ seed: Hash, _ adrs: Adrs, _ left: Hash, _ right: Hash) -> Hash {
+    var h = hash_begin(seed, adrs)
+    h.update_word(left as u256, len: HASH_LEN)
+    h.update_word(right as u256, len: HASH_LEN)
+    finish_hash(h)
+}
+
+fn h_msg_word(randomizer: Hash, key: u256, message: u256, counter: u32) -> u256 {
+    var h = Keccak256::new()
+    h.update_word(randomizer as u256, len: HASH_LEN)
+    h.update_word(key, len: 32)
+    h.update_word(message, len: 32)
+    h.update_word(counter as u256, len: COUNTER_LEN)
+    h.finish_word()
+}
+
+fn climb(_ seed: Hash, _ adrs: Adrs, leaf: Hash, index: u256, sig: MemSpan, path_offset: usize, height: usize) -> Hash {
+    var node = leaf
+    var idx = index
+    for z in 0..height {
+        let sibling = read_hash(sig, path_offset + z * HASH_LEN)
+        let (left, right) = if idx & 1 == 0 { (node, sibling) } else { (sibling, node) }
+        idx >>= 1
+        node = hash2(seed, adrs.at(z as u256 + 1, idx), left, right)
+    }
+    node
+}
+
+fn fors_public_key(_ seed: Hash, _ sig: MemSpan, digest: u256, tree: u256, leaf: u256) -> Hash {
+    let nodes = Adrs::new(layer: 0, tree, kind: FORS_TREE, key_pair: leaf)
+    var roots = hash_begin(seed, Adrs::new(layer: 0, tree, kind: FORS_ROOTS, key_pair: leaf))
+    for k in 0..FORS_TREES {
+        let opening_offset = HASH_LEN + k * FORS_OPENING_LEN
+        let index = ((k as u256) << 10) | ((digest >> (246 - 10 * (k as u256))) & 0x3ff)
+        let secret = read_hash(sig, opening_offset)
+        let leaf_node = hash1(seed, nodes.at(0, index), secret)
+        let root = climb(
+            seed, nodes, leaf: leaf_node, index, sig,
+            path_offset: opening_offset + HASH_LEN, height: FORS_HEIGHT,
+        )
+        roots.update_word(root as u256, len: HASH_LEN)
+    }
+    finish_hash(roots)
+}
+
+fn digit_sum(_ digits: Hash) -> u32 {
+    let even_digits: u128 = 0x33333333333333333333333333333333
+    let even_nibbles: u128 = 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
+    let pairs = (digits & even_digits) + ((digits >> 2) & even_digits)
+    let bytes = (pairs + (pairs >> 4)) & even_nibbles
+    // 16 bytes each <= 12, so horizontal additions never carry across byte lanes (max sum = 192 < 256).
+    let b64: u64 = ((bytes >> 64) + (bytes & 0xffffffffffffffff)).downcast_truncate()
+    let b32 = (b64 >> 32) + (b64 & 0xffffffff)
+    let b16 = (b32 >> 16) + (b32 & 0xffff)
+    ((b16 >> 8) + (b16 & 0xff)).downcast_truncate()
+}
+
+fn layer_root(
+    _ seed: Hash,
+    _ sig: MemSpan,
+    layer_offset: usize,
+    height: usize,
+    index: u256,
+    tree: u256,
+    leaf: u256,
+    signed: Hash,
+) -> Option<Hash> {
+    let counter = read_u32_be(sig, layer_offset)
+    var enc = hash_begin(seed, Adrs::new(layer: index, tree, kind: WOTS_ENC, key_pair: leaf))
+    enc.update_word(signed as u256, len: HASH_LEN)
+    enc.update_word(counter as u256, len: COUNTER_LEN)
+    let digits = finish_hash(enc)
+    if digit_sum(digits) != TARGET_SUM {
+        return Option::None
+    }
+    let chains_adrs = Adrs::new(layer: index, tree, kind: WOTS_HASH, key_pair: leaf)
+    var ends = hash_begin(seed, Adrs::new(layer: index, tree, kind: WOTS_PK, key_pair: leaf))
+    let chains_offset = layer_offset + COUNTER_LEN
+    for i in 0..CHAINS {
+        var value = read_hash(sig, chains_offset + i * HASH_LEN)
+        let shift: u128 = (126 - 2 * i).downcast_unchecked()
+        let digit: usize = ((digits >> shift) & 3).downcast_truncate()
+        var step = digit
+        while step < 3 {
+            value = hash1(seed, chains_adrs.at(i as u256, step as u256), value)
+            step += 1
+        }
+        ends.update_word(value as u256, len: HASH_LEN)
+    }
+    let wots_pk = finish_hash(ends)
+    let path_offset = chains_offset + CHAINS * HASH_LEN
+    Option::Some(climb(
+        seed,
+        Adrs::new(layer: index, tree, kind: TREE, key_pair: 0),
+        leaf: wots_pk,
+        index: leaf,
+        sig,
+        path_offset,
+        height,
+    ))
+}
+
+/// Verifies a 7,740-byte leanSPHINCS signature of `message` under `key` (`PK.seed[16] || PK.root[16]`).
+pub fn verify(key: u256, message: u256, signature: MemSpan) -> bool {
+    if signature.len() != SIGNATURE_LEN { return false }
+    let seed: Hash = (key >> 128).downcast_truncate()
+    let root: Hash = key.downcast_truncate()
+    let randomizer = read_hash(signature, 0)
+    let low = h_msg_word(randomizer, key, message, counter: 0)
+    let high = h_msg_word(randomizer, key, message, counter: 1)
+    let tree = (((low & 0xffff) << 8) | (high >> 248)) & 0x3ffff
+    let leaf = (high >> 240) & 0xff
+    let fors_pk = fors_public_key(seed, signature, digest: low, tree, leaf)
+    let Option::Some(bottom_root) = layer_root(
+        seed, signature, layer_offset: BOTTOM_OFFSET, height: BOTTOM_HEIGHT,
+        index: 0, tree, leaf, signed: fors_pk,
+    ) else { return false }
+    let Option::Some(middle_root) = layer_root(
+        seed, signature, layer_offset: MIDDLE_OFFSET, height: MIDDLE_HEIGHT,
+        index: 1, tree: tree >> 8, leaf: tree & 0xff, signed: bottom_root,
+    ) else { return false }
+    let Option::Some(top_root) = layer_root(
+        seed, signature, layer_offset: TOP_OFFSET, height: TOP_HEIGHT,
+        index: 2, tree: 0, leaf: tree >> 8, signed: middle_root,
+    ) else { return false }
+    top_root == root
+}
