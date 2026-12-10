@@ -756,10 +756,11 @@ fn bogota_block_refuses_frame_transactions_that_exceed_its_gas_capacity() {
     core::assert(refused.invalid == INVALID_GAS_LIMIT && refused.payer.is_none())
     // Nothing of it was kept: the block's capacity and the sender's nonce are as they were.
     core::assert(block.available().gas == 51_829 && block.world().nonce(0x1111) == 3)
-    // A transaction that needs less, 12475 + 10000 = 22475 for one frame, is included, using 12475 + 107 = 12582.
+    // A transaction that needs less, 12475 + 10000 = 22475 for one frame, is included. Its execution
+    // total is 12475 + 107 = 12582, so the 11-byte frame floor (12000 + 64 * 11 = 12704) applies.
     let smaller = block.transact(frame_request(nonce: 3, verify_limit: 10_000, state_limit: 0, sends: false, blobs: 0), mut tracer)
-    core::assert(smaller.invalid == VALID && smaller.execution_gas_used == 12_582)
-    core::assert(block.available().gas == 51_829 - 12_582)
+    core::assert(smaller.invalid == VALID && smaller.execution_gas_used == 12_704)
+    core::assert(block.available().gas == 51_829 - 12_704)
 
     // State gas: a state limit of 100001 is above the 100000 the block has, and 100000 is not.
     var block = Block::begin(Evm::new(frame_world(), Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)

@@ -1,6 +1,6 @@
 use core::{MemBuffer, MemSpan, Option}
 use fevm::{BlockEnv, Config, Evm, Fork, InputData, ProofVerifiers, Receipt, Trace, TxEnv, TxRequest, WorldState, default_block_env}
-use fevm::frame::{FRAME_CALLDATA_FLOOR_PER_BYTE, FRAME_TX_INTRINSIC_COST, FRAME_TX_PER_FRAME_COST}
+use fevm::frame::{FLOOR_GAS_PER_BYTE, FRAME_TX_INTRINSIC_COST}
 use fevm::frame_builder::{FrameTxBuilder, PRIV1_ADDRESS, lean_sphincs_test_signature}
 use fevm::processor::TX_FEE_MARKET
 use fevm::status::{OK, VALID}
@@ -62,8 +62,8 @@ pub(ingot) fn send(_ evm: mut Evm, _ b: FrameTxBuilder, accepted_key: Option<u25
     evm.transact(request, frame_block(), mut trace)
 }
 
-pub(ingot) fn calldata_floor(_ frames: u64, _ data_bytes: u64) -> u64 {
-    (FRAME_TX_INTRINSIC_COST + FRAME_TX_PER_FRAME_COST * (frames as u128) + FRAME_CALLDATA_FLOOR_PER_BYTE * (data_bytes as u128)).downcast_unchecked()
+pub(ingot) fn calldata_floor(_ content_bytes: u64) -> u64 {
+    (FRAME_TX_INTRINSIC_COST + FLOOR_GAS_PER_BYTE * (content_bytes as u128)).downcast_unchecked()
 }
 
 pub(ingot) fn check_paid(_ evm: Evm, _ rc: Receipt, payer: u256, gas_used: u64) {

@@ -747,9 +747,10 @@ pub fn prove_with_protocol_verifiers<F: Rules>(verifiers: ref ProofVerifiers, ad
 pub const FRAME_TX_INTRINSIC_COST: u128 = 12000
 pub const FRAME_TX_PER_FRAME_COST: u128 = 475
 pub const FRAME_TRANSFER_COST: u128 = 6000
-// EIP-8141, Gas Accounting: calldata tokens, floor and settlement refund.
+// EIP-8141 at 4ac9c0fd, Gas Accounting: calldata tokens, frame floor and settlement refund.
 const STANDARD_TOKEN_COST: u128 = 4
-pub const FRAME_CALLDATA_FLOOR_PER_BYTE: u128 = 64
+pub const FLOOR_GAS_PER_BYTE: u128 = 64
+pub const FRAME_CALLDATA_FLOOR_PER_BYTE: u128 = FLOOR_GAS_PER_BYTE
 const MAX_REFUND_QUOTIENT: u128 = 5
 // EIP-4844, Parameters: KZG versioned-hash prefix.
 const VERSIONED_HASH_VERSION_KZG: u256 = 0x01
@@ -1027,29 +1028,77 @@ pub fn frame_intrinsic_gas(_ tx: FrameTx) -> FrameIntrinsicGas {
     frame_intrinsic_gas_for<HegotaDevnet0>(tx).unwrap()
 }
 
-/// EIP-8141 / EIP-8250 intrinsic gas and calldata floor for fork `F` (`FrameGas.lean:96-119`).
+fn rlp_len_bytes(_ len: usize) -> usize {
+    var count: usize = 0
+    var n = len
+    while n != 0 {
+        count += 1
+        n >>= 8
+    }
+    count
+}
+
+fn rlp_list_len(_ payload: usize) -> usize {
+    if payload <= 55 { 1 + payload } else { 1 + rlp_len_bytes(payload) + payload }
+}
+
+fn rlp_uint_len(_ value: u256) -> usize {
+    var len: usize = 0
+    while len < 32 && value >> (len * 8) as u256 != 0 { len += 1 }
+    if len == 1 && value < 0x80 { 1 } else { 1 + len }
+}
+
+fn rlp_bytes_len(_ bytes: MemSpan) -> usize {
+    let len = bytes.len()
+    if len == 1 && bytes[0] < 0x80 { 1 }
+    else if len <= 55 { 1 + len }
+    else { 1 + rlp_len_bytes(len) + len }
+}
+
+/// RLP-encoded byte length of a single frame (`len(rlp(frame))`), matching `encode_frame`.
+pub fn frame_encoded_len(_ frame: TxFrame) -> usize {
+    let target_len: usize = match frame.target {
+        Option::Some(_) => 21,
+        Option::None => 1,
+    }
+    let limits_len = rlp_list_len(
+        rlp_uint_len(frame.execution_limit as u256) + rlp_uint_len(frame.state_limit as u256),
+    )
+    let payload = rlp_uint_len(frame.mode as u256)
+        + rlp_uint_len(frame.flags as u256)
+        + target_len
+        + limits_len
+        + rlp_uint_len(frame.value)
+        + rlp_bytes_len(frame.data.span())
+    rlp_list_len(payload)
+}
+
+/// EIP-8141 at 4ac9c0fd / EIP-8250 intrinsic gas and frame floor for fork `F`.
 pub fn frame_intrinsic_gas_for<F: Rules>(_ tx: FrameTx) -> Option<FrameIntrinsicGas> {
     var transfers: u128 = 0
     var standard_tokens: u128 = 0
-    var total_bytes: u128 = 0
+    var content_bytes: u128 = 0
     for i in 0..tx.frames.len() {
         let frame = ref tx.frames[i]
         if pays_transfer(tx, frame) { transfers += 1 }
         standard_tokens += frame_data_tokens(frame)
-        total_bytes += frame.data.len().downcast_unchecked()
+        content_bytes += frame_encoded_len(frame).downcast_unchecked()
     }
     let count: u128 = tx.frames.len().downcast_unchecked()
     var base = FRAME_TX_INTRINSIC_COST + FRAME_TX_PER_FRAME_COST * count + FRAME_TRANSFER_COST * transfers
+    var floor_base = FRAME_TX_INTRINSIC_COST
     if F::KEYED_NONCES {
         let nonce_bytes = nonce_calldata(tx)?
         standard_tokens += data_tokens(nonce_bytes.span())
-        total_bytes += nonce_bytes.len().downcast_unchecked()
+        content_bytes += nonce_bytes.len().downcast_unchecked()
         let key_count: u128 = tx.nonce_keys.len().downcast_unchecked()
-        base += KEYED_NONCE_ACCESS_COST * key_count
+        let keyed_access = KEYED_NONCE_ACCESS_COST * key_count
+        base += keyed_access
+        floor_base += keyed_access
     }
     Option::Some(FrameIntrinsicGas {
         execution: base + STANDARD_TOKEN_COST * standard_tokens,
-        calldata_floor: base + FRAME_CALLDATA_FLOOR_PER_BYTE * total_bytes,
+        calldata_floor: floor_base + FLOOR_GAS_PER_BYTE * content_bytes,
     })
 }
 

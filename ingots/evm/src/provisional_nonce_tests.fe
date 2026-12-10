@@ -193,7 +193,8 @@ fn provisional_keyed_nonces_intrinsic_and_floor_pricing() {
     let sender: u256 = 0x1111
 
     // Case 1: nonce_keys = [], nonce = 0.
-    // Bogota: exec = 12475, floor = 12475.
+    // Single frame encodes to 11 bytes: floor = 12000 + 64 * 11 = 12704.
+    // Bogota: exec = 12475, floor = 12704.
     // BogotaProvisional: nonce_calldata = [0xc0, 0x80] (2 nonzero bytes -> +32 exec, +128 floor).
     var f0: MemVec<TxFrame> = MemVec::new()
     core::assert(f0.try_push(make_frame(
@@ -202,11 +203,11 @@ fn provisional_keyed_nonces_intrinsic_and_floor_pricing() {
     )).is_ok())
     let tx0 = make_keyed_tx(sender, nonce_keys: MemVec::new(), nonce: 0, frames: f0, max_fee: 0, max_priority: 0)
     let bog0 = frame_intrinsic_gas_for<HegotaDevnet0>(tx0).unwrap()
-    core::assert(bog0.execution == 12475 && bog0.calldata_floor == 12475)
+    core::assert(bog0.execution == 12475 && bog0.calldata_floor == 12704)
     let nc0 = nonce_calldata(tx0).unwrap()
     core::assert(nc0.len() == 2 && nc0[0] == 0xc0 && nc0[1] == 0x80)
     let prov0 = frame_intrinsic_gas_for<BogotaProvisional>(tx0).unwrap()
-    core::assert(prov0.execution == 12475 + 32 && prov0.calldata_floor == 12475 + 128)
+    core::assert(prov0.execution == 12475 + 32 && prov0.calldata_floor == 12704 + 128)
 
     // Case 2: nonce_keys = [1], nonce = 0.
     // nonce_calldata = [0xc1, 0x01, 0x80] (3 nonzero -> +48 exec, +192 floor), +12100 access.
@@ -218,7 +219,7 @@ fn provisional_keyed_nonces_intrinsic_and_floor_pricing() {
     let tx1 = make_keyed_tx(sender, nonce_keys: keys_from([1 as u256]), nonce: 0, frames: f1, max_fee: 0, max_priority: 0)
     let prov1 = frame_intrinsic_gas_for<BogotaProvisional>(tx1).unwrap()
     core::assert(prov1.execution == 12475 + KEYED_NONCE_ACCESS_COST + 48)
-    core::assert(prov1.calldata_floor == 12475 + KEYED_NONCE_ACCESS_COST + 192)
+    core::assert(prov1.calldata_floor == 12704 + KEYED_NONCE_ACCESS_COST + 192)
 
     // Case 3: single-use exemption! nonce_keys = [0], nonce = MAX_NONCE_SEQ.
     // nonce_calldata = [0xc1, 0x80] (2 nonzero -> +32 exec, +128 floor; sequence omitted!), +12100 access.
@@ -232,7 +233,7 @@ fn provisional_keyed_nonces_intrinsic_and_floor_pricing() {
     core::assert(nc2.len() == 2 && nc2[0] == 0xc1 && nc2[1] == 0x80)
     let prov2 = frame_intrinsic_gas_for<BogotaProvisional>(tx2).unwrap()
     core::assert(prov2.execution == 12475 + KEYED_NONCE_ACCESS_COST + 32)
-    core::assert(prov2.calldata_floor == 12475 + KEYED_NONCE_ACCESS_COST + 128)
+    core::assert(prov2.calldata_floor == 12704 + KEYED_NONCE_ACCESS_COST + 128)
 
     // Case 4: zero byte in RLP! nonce_keys = [0x0100], nonce = 0x0100.
     // rlp([0x0100]) = [0xc3, 0x82, 0x01, 0x00] (3 nonzero, 1 zero -> 13 tokens)
@@ -246,7 +247,7 @@ fn provisional_keyed_nonces_intrinsic_and_floor_pricing() {
     let tx3 = make_keyed_tx(sender, nonce_keys: keys_from([0x0100 as u256]), nonce: 0x0100, frames: f3, max_fee: 0, max_priority: 0)
     let prov3 = frame_intrinsic_gas_for<BogotaProvisional>(tx3).unwrap()
     core::assert(prov3.execution == 12475 + KEYED_NONCE_ACCESS_COST + 88)
-    core::assert(prov3.calldata_floor == 12475 + KEYED_NONCE_ACCESS_COST + 448)
+    core::assert(prov3.calldata_floor == 12704 + KEYED_NONCE_ACCESS_COST + 448)
 }
 
 #[test]
@@ -279,8 +280,8 @@ fn provisional_keyed_nonces_execution_state_gas_single_use_and_default_verify() 
     // 2. First use with exact state gas (97920): succeeds, sets slot=1, leaves sender.nonce=0.
     // Exact execution gas: intrinsic = 12475 + 12100 + 48 (rlp([42])=c12a, rlp(0)=80 -> 3 nonzero) = 24623
     // VERIFY frame: 100 warm + PUSH1(3)+PUSH0(2)+PUSH0(2)+APPROVE(0) = 107; state_gas = 97920.
-    // Floor = 12475 + 12100 + 192 = 24767. exec_used = max(24623 + 107, 24767) = max(24730, 24767) = 24767!
-    // Total gas_used = 24767 + 97920 = 122687!
+    // Floor = 12000 + 12100 + 64 * (14 frame bytes + 3 nonce bytes) = 25188.
+    // exec_used = max(24623 + 107, 25188) = 25188. Total gas_used = 25188 + 97920 = 123108.
     var f_ok1: MemVec<TxFrame> = MemVec::new()
     core::assert(f_ok1.try_push(make_frame(
         mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
@@ -294,9 +295,9 @@ fn provisional_keyed_nonces_execution_state_gas_single_use_and_default_verify() 
     core::assert(rc_ok1.invalid == VALID && rc_ok1.status == OK)
     core::assert(rc_ok1.frame_receipts[0].execution_gas == 107)
     core::assert(rc_ok1.frame_receipts[0].state_gas == STORAGE_SET)
-    core::assert(rc_ok1.execution_gas_used == 24767)
+    core::assert(rc_ok1.execution_gas_used == 25_188)
     core::assert(rc_ok1.state_gas_used == STORAGE_SET)
-    core::assert(rc_ok1.gas_used == 24767 + STORAGE_SET)
+    core::assert(rc_ok1.gas_used == 25_188 + STORAGE_SET)
     core::assert(evm.world().nonce(sender) == 0)
     core::assert(evm.world().storage_load(NONCE_MANAGER, nonce_slot(sender, key: 42)) == 1)
 

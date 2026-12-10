@@ -355,9 +355,9 @@ pub(ingot) fn validate_proposals<R: Rules>() {
     let _ = R::PQ_BUILDER_REGISTRATION_ADDRESS
 }
 
-/// EIP-8141, Constants, Protocol Verifiers, APPROVE Instruction and Introspection.
-pub struct Eip8141AtD44d2fd4 {}
-impl Proposal for Eip8141AtD44d2fd4 {
+/// EIP-8141 at 4ac9c0fd, Constants, Protocol Verifiers, Default Code, APPROVE and Introspection.
+pub struct Eip8141At4ac9c0fd {}
+impl Proposal for Eip8141At4ac9c0fd {
     const EIP: u16 = 8141
     const FRAME_TX: bool = true
     const LEANSPHINCS_SIGNATURE_LENGTH: usize = 7740
@@ -451,21 +451,21 @@ impl Proposal for Eip8272At5e32ce9a {
 
 /// The execution scope of hegota-devnet-0, in devnet table order.
 pub type HegotaDevnet0 =
-    With<Eip8141AtD44d2fd4,
+    With<Eip8141At4ac9c0fd,
     With<Eip7851At3e077bf4,
     With<Eip8151At78597b80,
     With<Eip8483At05c188b0, AmsterdamAt<{Fork::HegotaDevnet0}>>>>>
 
 /// The draft execution scope using EIP-8298 in place of EIP-7851.
 pub type BogotaEip8298 =
-    With<Eip8141AtD44d2fd4,
+    With<Eip8141At4ac9c0fd,
     With<Eip8298At43032fdb,
     With<Eip8151At78597b80,
     With<Eip8483At05c188b0, AmsterdamAt<{Fork::BogotaEip8298}>>>>>
 
 /// The hegota-devnet-0 proposals with the additions pinned by EthLib at 18c82718a.
 pub type BogotaProvisional =
-    With<Eip8141AtD44d2fd4,
+    With<Eip8141At4ac9c0fd,
     With<Eip7851At3e077bf4,
     With<Eip8151At78597b80,
     With<Eip8483At05c188b0,

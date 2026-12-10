@@ -1,5 +1,5 @@
 use fevm::testing::TEST_COINBASE as COINBASE
-use fevm::frame::{FRAME_CALLDATA_FLOOR_PER_BYTE, FRAME_TX_INTRINSIC_COST, FRAME_TX_PER_FRAME_COST}
+use fevm::frame::{FLOOR_GAS_PER_BYTE, FRAME_TX_INTRINSIC_COST}
 use fevm::gas::STORAGE_SET
 use core::{MemBuffer, MemSpan, Option}
 use fevm::{Authorization, BlockEnv, Config, Evm, Fork, FrameTxBuilder, InputData, ProofVerifiers, Receipt, TxEnv, TxRequest, WorldState, default_block_env}
@@ -132,10 +132,10 @@ fn send(_ evm: mut Evm, _ b: FrameTxBuilder, accepted_key: Option<u256>, _ trace
     evm.transact(request, block(), mut trace)
 }
 
-// EIP-8141 and EIP-7976: with the proof present the calldata floor dominates
-// intrinsic plus execution. Each frame costs 475 and each calldata byte 64.
-fn frame_floor(frames: u64, bytes: u64) -> u64 {
-    (FRAME_TX_INTRINSIC_COST + FRAME_TX_PER_FRAME_COST * (frames as u128) + FRAME_CALLDATA_FLOOR_PER_BYTE * (bytes as u128)).downcast_unchecked()
+// EIP-8141 at 4ac9c0fd: with the proof present the frame floor dominates
+// intrinsic plus execution. Every byte of each RLP-encoded frame costs 64.
+fn frame_floor(content_bytes: u64) -> u64 {
+    (FRAME_TX_INTRINSIC_COST + FLOOR_GAS_PER_BYTE * (content_bytes as u128)).downcast_unchecked()
 }
 
 // A paid transaction has one receipt per frame. These frames approve or stop
@@ -226,7 +226,10 @@ fn check_account_frames(_ artifact: ref LeanAccountArtifact, sponsored: bool, wi
     // requested scope. For scope 2, the code-free sponsor approves scope 1 on
     // its real secp256k1 claim. Payment increments only the sender's nonce.
     let frames: usize = 3 + (if sponsored { 2 } else { 0 }) + (if with_default { 1 } else { 0 })
-    let gas = frame_floor(frames: frames.downcast_unchecked(), bytes: 7_804 + data_len + if sponsored { 129 } else { 0 })
+    let content_bytes: u64 = 7_839 + (31 + data_len) + 31
+        + (if sponsored { 162 + 31 } else { 0 })
+        + (if with_default { 31 } else { 0 })
+    let gas = frame_floor(content_bytes)
     let payer = if sponsored { PRIV1_ADDRESS } else { account_address }
     check_paid(evm, receipt, payer, starting_balance: FUNDS, frames, gas)
     core::assert(receipt.frame_receipts[0].execution_gas == PQ_LIMIT)
@@ -401,7 +404,7 @@ fn check_paymaster(_ artifact: ref PaymasterArtifact) {
     var accepted = Trace::new(steps: false, calls: true)
     let paid = send(mut evm, sponsored_by_paymaster(owner_claim: true), accepted_key: Option::Some(KEY), mut accepted)
     check_paid(evm, paid, payer: PAYMASTER, starting_balance: ENDOWMENT + DEPOSIT, frames: 5,
-               gas: frame_floor(frames: 5, bytes: 7_804 + 129))
+               gas: frame_floor(content_bytes: 7_839 + 162 + 11 + 31 + 11))
     core::assert(paid.frame_receipts[0].execution_gas == PQ_LIMIT && paid.frame_receipts[1].execution_gas == SECP_LIMIT)
     core::assert(paid.frame_receipts[2].execution_gas == account.verify && paid.frame_receipts[3].execution_gas == artifact.pay)
     core::assert(paid.frame_receipts[4].execution_gas == 100 + account.ordinary_execution)
@@ -674,7 +677,7 @@ fn check_migration(var _ evm: own Evm, migrator: u256, implementation: u256, _ s
     var trace = Trace::new(steps: false, calls: true)
     let paid = send(mut evm, b, accepted_key: Option::Some(KEY), mut trace)
     check_paid(evm, paid, payer: PRIV1_ADDRESS, starting_balance: before_frame, frames: 3,
-               gas: frame_floor(frames: 3, bytes: 7_804))
+               gas: frame_floor(content_bytes: 7_839 + 31 + 31))
     core::assert(paid.frame_receipts[0].execution_gas == PQ_LIMIT)
     core::assert(paid.frame_receipts[1].execution_gas == 3_000 + verify_gas)
     core::assert(paid.frame_receipts[2].execution_gas == 3_015)

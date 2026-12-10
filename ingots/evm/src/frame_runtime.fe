@@ -46,6 +46,7 @@ use ingot::frame::{
     SET_DELEGATE_SELECTOR,
     TxFrame,
     frame_disbursement,
+    frame_encoded_len,
     frame_fees,
     frame_intrinsic_gas,
     validate_frame_tx,
@@ -460,7 +461,9 @@ fn frame_inclusion_gas_fees_and_disbursement() {
     // Frame 2: SENDER with value 1 to explicit sender 0x1111 (does NOT pay 6000) and empty data.
     // base = 12000 + 475*3 + 6000*1 = 19425.
     // intrinsic.execution = 19425 + 4*(107 + 5) = 19425 + 448 = 19873.
-    // calldata_floor = 19425 + 64*(74 + 2 + 0) = 19425 + 4864 = 24289.
+    // EIP-8141 at 4ac9c0fd: floor prices all RLP-encoded frame bytes (107 + 36 + 31 = 174)
+    // at FLOOR_GAS_PER_BYTE (64), excluding per-frame cost, value cost and blob hashes:
+    // calldata_floor = 12000 + 64 * 174 = 23136.
     var frames: MemVec<TxFrame> = MemVec::new()
     core::assert(frames.try_push(make_frame(
         mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
@@ -479,9 +482,9 @@ fn frame_inclusion_gas_fees_and_disbursement() {
     core::assert(tx.blob_versioned_hashes.try_push((1 as u256) << 248).is_ok())
 
     let ig = frame_intrinsic_gas(tx)
-    core::assert(ig.execution == 19_873 && ig.calldata_floor == 24_289)
+    core::assert(ig.execution == 19_873 && ig.calldata_floor == 23_136)
     let val = validate_frame_tx<HegotaDevnet0>(tx, chain_id: 1, Config::hegota_devnet_0()).unwrap()
-    // standardGasLimit = 19873 + 20000 + 200000 = 239873; floor + state = 24289 + 200000 = 224289 -> maxGas = 239873.
+    // standardGasLimit = 19873 + 20000 + 200000 = 239873; floor + state = 23136 + 200000 = 223136 -> maxGas = 239873.
     core::assert(val.standard_gas_limit == 239_873 && val.max_gas == 239_873)
 
     // Fee budget: baseFee = 10, blobBaseFee = 2, blobGas = 131072.
@@ -2214,4 +2217,53 @@ fn frame_tx_default_code_set_delegate_reverts_halts_and_fallthrough() {
         core::assert(evm.world().code_size(0x9999) == 0)
         core::assert(has_disabled_delegate(evm.world(), PRIV1_ADDRESS, delegate))
     }
+}
+
+#[test]
+fn frame_tx_floor_prices_all_encoded_frame_bytes_not_blobs() {
+    // EIP-8141 at 4ac9c0fd: a SENDER frame with empty data, explicit sender target, zero limits
+    // and a 32-byte value encodes to 62 bytes. The floor is 12000 + 64 * 62 = 15968, and adding
+    // blob versioned hashes does not change the floor.
+    let big_value: u256 = (1 as u256) << 255
+    let heavy_frame = make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x1111),
+        execution_limit: 0, state_limit: 0, value: big_value, data: MemBuffer::empty(),
+    )
+    core::assert(frame_encoded_len(heavy_frame) == 62)
+
+    // Verify frame_encoded_len against RLP byte lengths for 1-byte (<0x80 and >=0x80), 55-byte and 56-byte data.
+    let single_low = make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::None,
+        execution_limit: 0, state_limit: 0, value: 0, data: buf_from([0x7f as u8]),
+    )
+    let single_high = make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::None,
+        execution_limit: 0, state_limit: 0, value: 0, data: buf_from([0x80 as u8]),
+    )
+    let len55 = make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::None,
+        execution_limit: 0, state_limit: 0, value: 0, data: MemBuffer::new(55),
+    )
+    let len56 = make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::None,
+        execution_limit: 0, state_limit: 0, value: 0, data: MemBuffer::new(56),
+    )
+    // payload without data = mode(1) + flags(1) + target(1) + limits([0,0]->3) + value(1) = 7.
+    core::assert(frame_encoded_len(single_low) == 1 + 7 + 1)
+    core::assert(frame_encoded_len(single_high) == 1 + 7 + 2)
+    core::assert(frame_encoded_len(len55) == 1 + 1 + 7 + 56) // payload = 63 > 55 -> +2 header
+    core::assert(frame_encoded_len(len56) == 1 + 1 + 7 + 58) // data = 1+1+56 = 58, payload = 65 -> +2 header
+
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(heavy_frame).is_ok())
+    var tx = make_tx(sender: 0x1111, nonce: 0, frames, max_fee: 0, max_priority: 0)
+    let no_blobs = frame_intrinsic_gas(tx)
+    core::assert(no_blobs.execution == 12_475 && no_blobs.calldata_floor == 12_000 + 64 * 62)
+
+    // Adding blob versioned hashes does not change calldata_floor.
+    core::assert(tx.blob_versioned_hashes.try_push((1 as u256) << 248).is_ok())
+    core::assert(tx.blob_versioned_hashes.try_push(((1 as u256) << 248) | 2).is_ok())
+    let with_blobs = frame_intrinsic_gas(tx)
+    core::assert(with_blobs.execution == no_blobs.execution)
+    core::assert(with_blobs.calldata_floor == no_blobs.calldata_floor)
 }
