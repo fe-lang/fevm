@@ -1,0 +1,812 @@
+// Stage 1 tests for Fork::BogotaProvisional and EIP-7906 (ASSERT frame mode,
+// TransactionDiff, TXTRACE 0xb6, EVENTDATACOPY 0xb7, APPROVE static halt,
+// execution-body rollback to prefixEnd and skipping remaining ASSERT frames).
+use ingot::testing::TEST_COINBASE
+use ingot::testing::helpers::make_tx
+use ingot::testing::asm::{
+    Asm, OP_ADD, OP_CREATE, OP_EQ, OP_LOG2, OP_LOG4, OP_MSTORE,
+    OP_POP, OP_PUSH0, OP_SHL, OP_SSTORE, OP_STOP, OP_TXTRACE,
+}
+use ingot::testing::helpers::{approve_both_code, buf_from, deploy_stop_system_contracts, make_frame, push_bytes}
+use ingot::testing::helpers::run_with_pool
+use ingot::frame::{TXTRACE_EVENTS_COUNT, TXTRACE_SLOTS_CHANGED, TXTRACE_SLOT_AFTER, TXTRACE_SLOT_KEY}
+use core::{MemBuffer, MemVec, Option, Result}
+use keccak::keccak256_word
+use ingot::address::create_address
+use ingot::block::Block
+use ingot::constants::MAX_U256
+use ingot::evm::Evm
+use ingot::fork::{Amsterdam, BogotaEip8298, BogotaProvisional, Fork, HegotaDevnet0, Osaka, Rules}
+use ingot::frame::{
+    BEACON_ROOTS_ADDR,
+    BUILDER_DEPOSIT_REQUESTS_ADDR,
+    BUILDER_EXIT_REQUESTS_ADDR,
+    CONSOLIDATION_REQUESTS_ADDR,
+    FRAME_MODE_ASSERT,
+    FRAME_MODE_DEFAULT,
+    FRAME_MODE_PROOF,
+    FRAME_MODE_SENDER,
+    FRAME_MODE_VERIFY,
+    FRAME_STATUS_FAILURE,
+    FRAME_STATUS_SKIPPED,
+    FRAME_STATUS_SUCCESS,
+    FrameContext,
+    FrameDecodeError,
+    FrameTx,
+    HISTORY_STORAGE_ADDR,
+    PQ_BUILDER_REGISTRATION_ADDR,
+    PQ_VALIDATOR_REGISTRATION_ADDR,
+    TxFrame,
+    WITHDRAWAL_REQUESTS_ADDR,
+    validate_frame_tx,
+}
+use ingot::gas::{STORAGE_SET, StateGas}
+use ingot::logs::LogBuffer
+use ingot::processor::TxRequest
+use ingot::state::{EMPTY_CODE_HASH, WorldState}
+use ingot::status::{
+    ERR_IMPURE_INSTRUCTION,
+    ERR_INVALID_OPCODE,
+    ERR_OUT_OF_GAS,
+    ERR_STATIC_WRITE,
+    ERR_UNAVAILABLE,
+    INVALID_FRAME,
+    INVALID_NO_PAYER,
+    OK,
+    VALID,
+}
+use ingot::trace::Trace
+use ingot::transaction::Transaction
+use ingot::types::{BlockEnv, CallEnv, Config, Program, default_block_env, empty_bytes}
+use ingot::vm::{Buffers, Vm}
+
+fn zero_base_block() -> BlockEnv {
+    var block = default_block_env()
+    block.chainid = 1
+    block.number = 10
+    block.timestamp = 1000
+    block.gaslimit = 30_000_000
+    block.basefee = 0
+    block.blobbasefee = 1
+    block.coinbase = TEST_COINBASE
+    block
+}
+
+fn run_vm<F: Rules, const N: usize>(_ ops: [u8; N], _ call: CallEnv, _ tx: mut Transaction, pool: u64) -> Vm {
+    run_with_pool<F, N>(ops, call, mut tx, pool, zero_base_block())
+}
+
+#[test]
+fn provisional_fork_rules_and_opcode_gating() {
+    // Rules constants: all 5 provisional flags true only at BogotaProvisional;
+    // BogotaProvisional builds on HegotaDevnet0 (inheriting its rules).
+    core::assert(!Osaka::TX_ASSERTIONS && !Amsterdam::TX_ASSERTIONS
+        && !HegotaDevnet0::TX_ASSERTIONS && !BogotaEip8298::TX_ASSERTIONS
+        && BogotaProvisional::TX_ASSERTIONS)
+    core::assert(!Osaka::KEYED_NONCES && !Amsterdam::KEYED_NONCES
+        && !HegotaDevnet0::KEYED_NONCES && !BogotaEip8298::KEYED_NONCES
+        && BogotaProvisional::KEYED_NONCES)
+    core::assert(!Osaka::SELFDESTRUCT_SENDALL && !Amsterdam::SELFDESTRUCT_SENDALL
+        && !HegotaDevnet0::SELFDESTRUCT_SENDALL && !BogotaEip8298::SELFDESTRUCT_SENDALL
+        && BogotaProvisional::SELFDESTRUCT_SENDALL)
+    core::assert(!Osaka::ZERO_NONCE_STORAGE_UPGRADE && !Amsterdam::ZERO_NONCE_STORAGE_UPGRADE
+        && !HegotaDevnet0::ZERO_NONCE_STORAGE_UPGRADE && !BogotaEip8298::ZERO_NONCE_STORAGE_UPGRADE
+        && BogotaProvisional::ZERO_NONCE_STORAGE_UPGRADE)
+    core::assert(!Osaka::RECENT_ROOTS && !Amsterdam::RECENT_ROOTS
+        && !HegotaDevnet0::RECENT_ROOTS && !BogotaEip8298::RECENT_ROOTS
+        && BogotaProvisional::RECENT_ROOTS)
+    core::assert(BogotaProvisional::FRAME_TX && !BogotaProvisional::SETCODEFROM
+        && BogotaProvisional::RESTRICTED_ECRECOVER && BogotaProvisional::PQ_REGISTRATION_SYSTEM_CALLS)
+
+    let cfg = Config::of(Fork::BogotaProvisional)
+    core::assert(cfg.fork.zero_nonce_storage_upgrade())
+    core::assert(!Config::hegota_devnet_0().fork.zero_nonce_storage_upgrade())
+    core::assert(!Config::bogota_eip8298().fork.zero_nonce_storage_upgrade())
+
+    let call = CallEnv {
+        address: 0x2000, caller: 0xaa, origin: 0xaa, callvalue: 0,
+        gasprice: 0, gas_limit: 50_000, is_static: false,
+    }
+    // TXTRACE (0xb6): INVALID_OPCODE before BogotaProvisional, ERR_UNAVAILABLE outside frame tx
+    // (`Op.lean:281`, `FrameData.lean:109-125`).
+    let txtrace_ops: [u8; 3] = [0x5f, 0x5f, 0xb6]
+    var tx0 = Transaction::new(WorldState::empty(), sender: 0x1000, destination: 0x2000, coinbase: 0,
+                               config: Config::osaka(), buffers: Buffers::new())
+    core::assert(run_vm<Osaka>(txtrace_ops, call, mut tx0, pool: 0).status == ERR_INVALID_OPCODE)
+    core::assert(run_vm<Amsterdam>(txtrace_ops, call, mut tx0, pool: 0).status == ERR_INVALID_OPCODE)
+    core::assert(run_vm<HegotaDevnet0>(txtrace_ops, call, mut tx0, pool: 0).status == ERR_INVALID_OPCODE)
+    core::assert(run_vm<BogotaEip8298>(txtrace_ops, call, mut tx0, pool: 0).status == ERR_INVALID_OPCODE)
+    core::assert(run_vm<BogotaProvisional>(txtrace_ops, call, mut tx0, pool: 0).status == ERR_UNAVAILABLE)
+
+    // EVENTDATACOPY (0xb7): INVALID_OPCODE before BogotaProvisional, ERR_UNAVAILABLE outside frame tx
+    // (`Op.lean:281`, `FrameData.lean:130-141`).
+    let evcopy_ops: [u8; 5] = [0x5f, 0x5f, 0x5f, 0x5f, 0xb7]
+    core::assert(run_vm<Osaka>(evcopy_ops, call, mut tx0, pool: 0).status == ERR_INVALID_OPCODE)
+    core::assert(run_vm<HegotaDevnet0>(evcopy_ops, call, mut tx0, pool: 0).status == ERR_INVALID_OPCODE)
+    core::assert(run_vm<BogotaProvisional>(evcopy_ops, call, mut tx0, pool: 0).status == ERR_UNAVAILABLE)
+
+    // Inside a PROOF frame pure context: Bogota gives ERR_INVALID_OPCODE,
+    // BogotaProvisional gives ERR_IMPURE_INSTRUCTION (`Op.lean:281`).
+    var pframes: MemVec<TxFrame> = MemVec::new()
+    core::assert(pframes.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(0x2000),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(pframes.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0x2000),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(pframes.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::Some(0x1000),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(pframes.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2000),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(pframes.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(0x2000),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    tx0.set_frame_context(FrameContext {
+        tx: make_tx(sender: 0x1000, nonce: 0, frames: pframes, max_fee: 0, max_priority: 0),
+        sig_hash: 0x1234, legacy_nonce: 0, max_cost: 0, index: 0, receipts: MemVec::new(), events: LogBuffer::new(),
+    })
+    core::assert(run_vm<HegotaDevnet0>(txtrace_ops, call, mut tx0, pool: 0).status == ERR_INVALID_OPCODE)
+    core::assert(run_vm<HegotaDevnet0>(evcopy_ops, call, mut tx0, pool: 0).status == ERR_INVALID_OPCODE)
+    core::assert(run_vm<BogotaProvisional>(txtrace_ops, call, mut tx0, pool: 0).status == ERR_IMPURE_INSTRUCTION)
+    core::assert(run_vm<BogotaProvisional>(evcopy_ops, call, mut tx0, pool: 0).status == ERR_IMPURE_INSTRUCTION)
+
+    // Inside DEFAULT (1), VERIFY (2), SENDER (3) frames: TXTRACE and EVENTDATACOPY halt ERR_UNAVAILABLE.
+    let non_asserts: [usize; 3] = [1, 2, 3]
+    for non_assert in non_asserts {
+        match tx0.frame_context_mut() {
+            Option::Some(mut ctx) => { ctx.index = non_assert },
+            Option::None => {},
+        }
+        core::assert(run_vm<BogotaProvisional>(txtrace_ops, call, mut tx0, pool: 0).status == ERR_UNAVAILABLE)
+        core::assert(run_vm<BogotaProvisional>(evcopy_ops, call, mut tx0, pool: 0).status == ERR_UNAVAILABLE)
+    }
+
+    // Inside ASSERT (4): APPROVE halts exceptionally with ERR_STATIC_WRITE even with bad scope 99
+    // and consumes all gas (`FrameData.lean:163`).
+    match tx0.frame_context_mut() {
+        Option::Some(mut ctx) => { ctx.index = 4 },
+        Option::None => {},
+    }
+    let approve_bad_scope: [u8; 5] = [0x60, 0x63, 0x5f, 0x5f, 0xaa]
+    let static_call = CallEnv {
+        address: 0x2000, caller: 0xaa, origin: 0xaa, callvalue: 0,
+        gasprice: 0, gas_limit: 50_000, is_static: true,
+    }
+    let approve_res = run_vm<BogotaProvisional>(approve_bad_scope, static_call, mut tx0, pool: 0)
+    core::assert(approve_res.status == ERR_STATIC_WRITE && approve_res.gas_remaining == 0)
+    tx0.finish(commit: false, gas_spent: 0)
+}
+
+#[test]
+fn provisional_assert_decode_and_static_validity() {
+    let sender: u256 = 0x1111
+    let other: u256 = 0x2222
+    let cfg = Config::bogota_provisional()
+
+    // Valid trailing ASSERT frames encode and decode at BogotaProvisional, rejected at Bogota.
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(other),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(other),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let valid_tx = make_tx(sender, nonce: 0, frames, max_fee: 100, max_priority: 0)
+    let raw = valid_tx.encode<BogotaProvisional>().unwrap()
+    match FrameTx::decode<HegotaDevnet0>(raw.span()) {
+        Result::Err(FrameDecodeError::UnknownMode) => {},
+        _ => core::assert(false),
+    }
+    match FrameTx::decode<BogotaEip8298>(raw.span()) {
+        Result::Err(_) => {},
+        _ => core::assert(false),
+    }
+    let decoded = FrameTx::decode<BogotaProvisional>(raw.span()).unwrap()
+    core::assert(decoded.frames.len() == 3 && decoded.frames[1].mode == FRAME_MODE_ASSERT)
+    core::assert(validate_frame_tx<BogotaProvisional>(decoded, chain_id: 1, cfg).is_ok())
+
+    // Mode 5 fails decoding even at BogotaProvisional.
+    var f_badmode: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_badmode.try_push(make_frame(
+        mode: 5, flags: 0, target: Option::None, execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let badmode_raw = make_tx(sender, nonce: 0, frames: f_badmode, max_fee: 0, max_priority: 0)
+        .encode<BogotaProvisional>().unwrap()
+    match FrameTx::decode<BogotaProvisional>(badmode_raw.span()) {
+        Result::Err(FrameDecodeError::UnknownMode) => {},
+        _ => core::assert(false),
+    }
+
+    // Rule 1: valueOutsideSender (`FrameValidity.lean:89`): ASSERT with value != 0 -> INVALID_FRAME.
+    var f_val: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_val.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(other),
+        execution_limit: 50_000, state_limit: 0, value: 1, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(validate_frame_tx<BogotaProvisional>(
+        make_tx(sender, nonce: 0, frames: f_val, max_fee: 0, max_priority: 0), chain_id: 1, cfg,
+    ).err().unwrap() == INVALID_FRAME)
+
+    // Rule 2: afterAssert (`FrameValidity.lean:101`): non-ASSERT after ASSERT -> INVALID_FRAME.
+    let after_modes: [u8; 4] = [FRAME_MODE_DEFAULT, FRAME_MODE_VERIFY, FRAME_MODE_SENDER, FRAME_MODE_PROOF]
+    for after_mode in after_modes {
+        var f_after: MemVec<TxFrame> = MemVec::new()
+        core::assert(f_after.try_push(make_frame(
+            mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(other),
+            execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+        )).is_ok())
+        core::assert(f_after.try_push(make_frame(
+            mode: after_mode, flags: 0, target: Option::Some(other),
+            execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+        )).is_ok())
+        core::assert(validate_frame_tx<BogotaProvisional>(
+            make_tx(sender, nonce: 0, frames: f_after, max_fee: 0, max_priority: 0), chain_id: 1, cfg,
+        ).err().unwrap() == INVALID_FRAME)
+    }
+
+    // Rule 3: batchedAssert (`FrameValidity.lean:108`): ASSERT with atomic_batch flag -> INVALID_FRAME.
+    var f_batched_assert: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_batched_assert.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 4, target: Option::Some(other),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f_batched_assert.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(other),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(validate_frame_tx<BogotaProvisional>(
+        make_tx(sender, nonce: 0, frames: f_batched_assert, max_fee: 0, max_priority: 0), chain_id: 1, cfg,
+    ).err().unwrap() == INVALID_FRAME)
+
+    // Rule 4: batchBeforeAssert (`FrameValidity.lean:113`): DEFAULT(atomic_batch) before ASSERT -> INVALID_FRAME.
+    var f_before_assert: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_before_assert.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 4, target: Option::Some(other),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f_before_assert.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(other),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(validate_frame_tx<BogotaProvisional>(
+        make_tx(sender, nonce: 0, frames: f_before_assert, max_fee: 0, max_priority: 0), chain_id: 1, cfg,
+    ).err().unwrap() == INVALID_FRAME)
+
+    // Rule 5: approveExecutionTarget (`FrameValidity.lean:103`): ASSERT with approveExecution & target != sender -> INVALID_FRAME,
+    // while target == Some(sender) is statically valid.
+    var f_app_other: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_app_other.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 2, target: Option::Some(other),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(validate_frame_tx<BogotaProvisional>(
+        make_tx(sender, nonce: 0, frames: f_app_other, max_fee: 0, max_priority: 0), chain_id: 1, cfg,
+    ).err().unwrap() == INVALID_FRAME)
+
+    var f_app_sender: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_app_sender.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 3, target: Option::Some(sender),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(validate_frame_tx<BogotaProvisional>(
+        make_tx(sender, nonce: 0, frames: f_app_sender, max_fee: 0, max_priority: 0), chain_id: 1, cfg,
+    ).is_ok())
+}
+
+fn emit_trace_store(_ code: mut MemBuffer, index: u8, param: u8, mem_off: u16) {
+    // PUSH1 index, PUSH1 param, TXTRACE (0xb6), PUSH2 mem_off, MSTORE
+    let bytes: [u8; 9] = [
+        0x60, index,
+        0x60, param,
+        0xb6,
+        0x61, (mem_off >> 8).downcast_truncate(), (mem_off & 0xff).downcast_truncate(),
+        0x52,
+    ]
+    push_bytes(mut code, bytes)
+}
+
+#[test]
+fn provisional_txtrace_all_27_params_and_bounds() {
+    // End-to-end test of every TXTRACE param 0x00..0x1A (`TransactionDiff.lean:74-115`).
+    let sender: u256 = 0x2000
+    let worker: u256 = 0x1000
+    let checker: u256 = 0x3000
+    let child = create_address(sender: worker, nonce: 1)
+    let child_runtime: [u8; 1] = [0x00]
+    let child_code_hash = keccak256_word(child_runtime)
+
+    let wcode = Asm::new()
+        .push(width: 1, value: 0x22)
+        .push(width: 1, value: 0x02)
+        .op(OP_SSTORE)
+        .push(width: 1, value: 0x11)
+        .push(width: 1, value: 0x01)
+        .op(OP_SSTORE)
+        .push(width: 1, value: 0x99)
+        .push(width: 1, value: 0x03)
+        .op(OP_SSTORE)
+        .push(width: 1, value: 0x03)
+        .push(width: 1, value: 0x03)
+        .op(OP_SSTORE)
+        .push(width: 5, value: 0x60016000f3)
+        .push(width: 1, value: 0xd8)
+        .op(OP_SHL)
+        .op(OP_PUSH0)
+        .op(OP_MSTORE)
+        .push(width: 1, value: 0x05)
+        .op(OP_PUSH0)
+        .op(OP_PUSH0)
+        .op(OP_CREATE)
+        .op(OP_POP)
+        .push(width: 4, value: 0xdeadbeef)
+        .op(OP_PUSH0)
+        .op(OP_MSTORE)
+        .push(width: 4, value: 0xcafebabe)
+        .push(width: 1, value: 0x20)
+        .op(OP_MSTORE)
+        .push(width: 1, value: 0xbb)
+        .push(width: 1, value: 0xaa)
+        .push(width: 1, value: 0x28)
+        .op(OP_PUSH0)
+        .op(OP_LOG2)
+        .push(width: 1, value: 0x44)
+        .push(width: 1, value: 0x33)
+        .push(width: 1, value: 0x22)
+        .push(width: 1, value: 0x11)
+        .op(OP_PUSH0)
+        .op(OP_PUSH0)
+        .op(OP_LOG4)
+        .op(OP_STOP)
+        .bytes()
+
+    var ccode = MemBuffer::empty()
+    let queries: [(u8, u8); 40] = [
+        (0, 0x00), (0, 0x01), (0, 0x02), (0, 0x03),
+        (0, 0x04), (0, 0x05), (0, 0x06),
+        (1, 0x04), (1, 0x05), (1, 0x06),
+        (0, 0x07), (0, 0x08), (0, 0x09), (0, 0x0a),
+        (1, 0x07), (1, 0x08), (1, 0x09), (1, 0x0a),
+        (0, 0x0b), (0, 0x0c), (0, 0x0d),
+        (0, 0x0e), (0, 0x0f), (0, 0x10),
+        (1, 0x0e), (1, 0x0f), (1, 0x10),
+        (2, 0x0e), (2, 0x0f), (2, 0x10),
+        (0, 0x11),
+        (1, 0x12), (1, 0x13), (1, 0x14), (1, 0x15), (1, 0x18),
+        (2, 0x16), (2, 0x17),
+        (0, 0x19), (0, 0x1a),
+    ]
+    for i in 0..40 {
+        emit_trace_store(mut ccode, index: queries[i].0, param: queries[i].1, mem_off: (i * 32).downcast_truncate())
+    }
+    let ret: [u8; 5] = [0x61, 0x05, 0x00, 0x5f, 0xf3]
+    push_bytes(mut ccode, ret)
+
+    var world = WorldState::empty()
+    core::assert(world.set_balance(sender, 1_000_000))
+    core::assert(world.set_nonce(sender, 5))
+    core::assert(world.set_code(address: sender, code: approve_both_code()) == OK)
+    core::assert(world.set_balance(worker, 500))
+    core::assert(world.set_nonce(worker, 1))
+    core::assert(world.set_code(address: worker, code: wcode.span()) == OK)
+    core::assert(world.storage_store(worker, slot: 1, value: 0x01))
+    core::assert(world.storage_store(worker, slot: 2, value: 0x02))
+    core::assert(world.storage_store(worker, slot: 3, value: 0x03))
+    core::assert(world.set_code(address: checker, code: ccode.span()) == OK)
+
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(worker),
+        execution_limit: 500_000, state_limit: 500_000, value: 100, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(checker),
+        execution_limit: 100_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+
+    let ftx = make_tx(sender, nonce: 5, frames, max_fee: 50_000, max_priority: 100)
+    var evm = Evm::new(world, Config::bogota_provisional())
+    var trace = Trace::new(steps: false, calls: true)
+    let receipt = evm.transact(TxRequest::frame(ftx), zero_base_block(), mut trace)
+    core::assert(receipt.invalid == VALID && receipt.status == OK)
+    core::assert(receipt.frame_receipts.len() == 3)
+    core::assert(receipt.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(receipt.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(receipt.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    // Verify exact ASSERT frame execution gas (`Prices.lean:322` OPCODE_TXTRACE = 100):
+    // 3000 cold + 40 * (3+3+100+3+3) + 123 mem + 5 RETURN = 7608.
+    core::assert(receipt.frame_receipts[2].execution_gas == 7608)
+    core::assert(receipt.frame_receipts[2].state_gas == 0)
+
+    core::assert(trace.call_count() >= 1)
+    let out = trace.call_data(trace.call_count() - 1)
+    core::assert(out.len() == 1280)
+    core::assert(out.read_word(0 * 32) == 2)   // balances len
+    core::assert(out.read_word(1 * 32) == 2)   // slots len
+    core::assert(out.read_word(2 * 32) == 1)   // codes len
+    core::assert(out.read_word(3 * 32) == 3)   // nonces len
+    // Balances sorted ascending: worker (0x1000) then sender (0x2000).
+    core::assert(out.read_word(4 * 32) == worker)
+    core::assert(out.read_word(5 * 32) == 500)
+    core::assert(out.read_word(6 * 32) == 600)
+    core::assert(out.read_word(7 * 32) == sender)
+    core::assert(out.read_word(8 * 32) == 1_000_000)
+    core::assert(out.read_word(9 * 32) == 949_900)
+    // Slots sorted ascending by (address, slot): (worker, 1) then (worker, 2); slot 3 omitted.
+    core::assert(out.read_word(10 * 32) == worker)
+    core::assert(out.read_word(11 * 32) == 0x01)
+    core::assert(out.read_word(12 * 32) == 0x11)
+    core::assert(out.read_word(13 * 32) == 1)
+    core::assert(out.read_word(14 * 32) == worker)
+    core::assert(out.read_word(15 * 32) == 0x02)
+    core::assert(out.read_word(16 * 32) == 0x22)
+    core::assert(out.read_word(17 * 32) == 2)
+    // Codes: child EMPTY_CODE_HASH -> child_code_hash.
+    core::assert(out.read_word(18 * 32) == child)
+    core::assert(out.read_word(19 * 32) == EMPTY_CODE_HASH)
+    core::assert(out.read_word(20 * 32) == child_code_hash)
+    // Nonces sorted ascending: worker < sender < child.
+    core::assert(worker < sender && sender < child)
+    core::assert(out.read_word(21 * 32) == worker && out.read_word(22 * 32) == 1 && out.read_word(23 * 32) == 2)
+    core::assert(out.read_word(24 * 32) == sender && out.read_word(25 * 32) == 5 && out.read_word(26 * 32) == 6)
+    core::assert(out.read_word(27 * 32) == child && out.read_word(28 * 32) == 0 && out.read_word(29 * 32) == 1)
+    // Events: 0 = EIP-7708 Transfer, 1 = LOG2 (40 bytes), 2 = LOG4 (0 bytes).
+    core::assert(out.read_word(30 * 32) == 3)
+    core::assert(out.read_word(31 * 32) == worker)
+    core::assert(out.read_word(32 * 32) == 2)
+    core::assert(out.read_word(33 * 32) == 0xaa)
+    core::assert(out.read_word(34 * 32) == 0xbb)
+    core::assert(out.read_word(35 * 32) == 40)
+    core::assert(out.read_word(36 * 32) == 0x33)
+    core::assert(out.read_word(37 * 32) == 0x44)
+    // Escrow and payer.
+    core::assert(out.read_word(38 * 32) == 50_000)
+    core::assert(out.read_word(39 * 32) == sender)
+
+    // Test OOB, non-zero index on count/payment params, missing topics, and payer=0 directly on Transaction.
+    var st = Transaction::new(WorldState::empty(), sender: 0x1000, destination: 0x1000, coinbase: 0,
+                              config: Config::bogota_provisional(), buffers: Buffers::new())
+    core::assert(st.set_balance(address: 0x1000, value: 50) == OK)
+    core::assert(st.storage_store(address: 0x1000, slot: 7, value: 9) == OK)
+    core::assert(st.set_nonce(address: 0x1000, value: 2) == OK)
+    let dep_buf = buf_from([0x00])
+    core::assert(st.deploy_code(address: 0x1000, code: dep_buf.span()) == OK)
+    var evs = LogBuffer::new()
+    core::assert(evs.append(address: 0x1000, topics: [0x11, 0x22, 0, 0], topic_count: 2, data: dep_buf.span()))
+    var aframes: MemVec<TxFrame> = MemVec::new()
+    core::assert(aframes.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(0x3000),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    st.set_frame_context(FrameContext {
+        tx: make_tx(sender: 0x1000, nonce: 0, frames: aframes, max_fee: 0, max_priority: 0),
+        sig_hash: 0, legacy_nonce: 0, max_cost: 999, index: 0, receipts: MemVec::new(), events: evs,
+    })
+    core::assert(st.tx_trace(param: 0x1a, index: 0).unwrap().unwrap() == 0)
+    core::assert(st.tx_trace(param: 0x19, index: 0).unwrap().unwrap() == 999)
+    core::assert(st.tx_trace(param: 0x1b, index: 0).unwrap().is_none())
+    core::assert(st.tx_trace(param: 0x100000000, index: 0).unwrap().is_none())
+    let count_params: [u256; 7] = [0x00, 0x01, 0x02, 0x03, 0x11, 0x19, 0x1a]
+    for p in count_params {
+        core::assert(st.tx_trace(param: p, index: 1).unwrap().is_none())
+    }
+    let idx_params: [u256; 18] = [
+        0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+        0x12, 0x13, 0x14, 0x15, 0x18,
+    ]
+    for p in idx_params {
+        core::assert(st.tx_trace(param: p, index: 0).unwrap().is_some())
+        core::assert(st.tx_trace(param: p, index: 1).unwrap().is_none())
+        core::assert(st.tx_trace(param: p, index: MAX_U256).unwrap().is_none())
+    }
+    core::assert(st.tx_trace(param: 0x16, index: 0).unwrap().is_none())
+    core::assert(st.tx_trace(param: 0x17, index: 0).unwrap().is_none())
+    st.finish(commit: false, gas_spent: 0)
+}
+
+#[test]
+fn provisional_eventdatacopy_ranges_and_bounds() {
+    var evs = LogBuffer::new()
+    var payload = MemBuffer::new(40)
+    for i in 0..40 { payload[i] = (0xa0 + i).downcast_truncate() }
+    core::assert(evs.append(address: 0x1000, topics: [0; 4], topic_count: 0, data: payload.span()))
+
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(0x3000),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+
+    var st = Transaction::new(WorldState::empty(), sender: 0x1000, destination: 0x3000, coinbase: 0,
+                              config: Config::bogota_provisional(), buffers: Buffers::new())
+    st.set_frame_context(FrameContext {
+        tx: make_tx(sender: 0x1000, nonce: 0, frames, max_fee: 0, max_priority: 0),
+        sig_hash: 0, legacy_nonce: 0, max_cost: 0, index: 0, receipts: MemVec::new(), events: evs,
+    })
+    let call = CallEnv {
+        address: 0x3000, caller: 0xaa, origin: 0xaa, callvalue: 0,
+        gasprice: 0, gas_limit: 10_000, is_static: true,
+    }
+
+    // 1. Copy inside: size=16, offset=4, start=0, index=0; then RETURN(0, 16).
+    let ops_inside: [u8; 12] = [0x60, 16, 0x60, 4, 0x5f, 0x5f, 0xb7, 0x60, 16, 0x5f, 0xf3, 0x00]
+    let vm1 = run_vm<BogotaProvisional>(ops_inside, call, mut st, pool: 0)
+    core::assert(vm1.status == OK && vm1.output.len() == 16)
+    core::assert(vm1.gas_remaining == 10_000 - 24)
+    for i in 0..16 { core::assert(vm1.output[i] == (0xa4 + i).downcast_truncate()) }
+
+    // 2. Copy exact full 40 bytes.
+    let ops_full: [u8; 10] = [0x60, 40, 0x5f, 0x5f, 0x5f, 0xb7, 0x60, 40, 0x5f, 0xf3]
+    let vm2 = run_vm<BogotaProvisional>(ops_full, call, mut st, pool: 0)
+    core::assert(vm2.status == OK && vm2.output.len() == 40)
+    for i in 0..40 { core::assert(vm2.output[i] == (0xa0 + i).downcast_truncate()) }
+
+    // 3. Zero-size copy at exact end (offset=40, size=0): succeeds.
+    let ops_zero_end: [u8; 7] = [0x5f, 0x60, 40, 0x5f, 0x5f, 0xb7, 0x00]
+    core::assert(run_vm<BogotaProvisional>(ops_zero_end, call, mut st, pool: 0).status == OK)
+
+    // 4. Zero-size copy PAST end (offset=41, size=0): halts ERR_UNAVAILABLE (`TransactionDiff.lean:124`).
+    let ops_zero_past: [u8; 7] = [0x5f, 0x60, 41, 0x5f, 0x5f, 0xb7, 0x00]
+    core::assert(run_vm<BogotaProvisional>(ops_zero_past, call, mut st, pool: 0).status == ERR_UNAVAILABLE)
+
+    // 5. Across end (offset=32, size=16): halts ERR_UNAVAILABLE.
+    let ops_across: [u8; 8] = [0x60, 16, 0x60, 32, 0x5f, 0x5f, 0xb7, 0x00]
+    core::assert(run_vm<BogotaProvisional>(ops_across, call, mut st, pool: 0).status == ERR_UNAVAILABLE)
+
+    // 6. Beyond end (offset=41, size=1): halts ERR_UNAVAILABLE.
+    let ops_beyond: [u8; 8] = [0x60, 1, 0x60, 41, 0x5f, 0x5f, 0xb7, 0x00]
+    core::assert(run_vm<BogotaProvisional>(ops_beyond, call, mut st, pool: 0).status == ERR_UNAVAILABLE)
+
+    // 7. OOB event index (index=1): halts ERR_UNAVAILABLE.
+    let ops_oob_idx: [u8; 7] = [0x5f, 0x5f, 0x5f, 0x60, 1, 0xb7, 0x00]
+    core::assert(run_vm<BogotaProvisional>(ops_oob_idx, call, mut st, pool: 0).status == ERR_UNAVAILABLE)
+
+    // 8. Non-wrapping u256 overflow (offset=MAX_U256, size=1): halts ERR_UNAVAILABLE.
+    let ops_wrap: [u8; 10] = [0x60, 1, 0x5f, 0x19, 0x5f, 0x5f, 0xb7, 0x00, 0x00, 0x00]
+    core::assert(run_vm<BogotaProvisional>(ops_wrap, call, mut st, pool: 0).status == ERR_UNAVAILABLE)
+
+    // 9. Huge size (size=MAX_U256): halts ERR_OUT_OF_GAS before bounds check.
+    let ops_huge: [u8; 7] = [0x5f, 0x19, 0x5f, 0x5f, 0x5f, 0xb7, 0x00]
+    core::assert(run_vm<BogotaProvisional>(ops_huge, call, mut st, pool: 0).status == ERR_OUT_OF_GAS)
+    st.finish(commit: false, gas_spent: 0)
+}
+
+#[test]
+fn provisional_assert_rollback_skip_reverted_frame_batch_and_refills() {
+    let sender: u256 = 0x1111
+    let worker: u256 = 0x2222
+    let assert_fail: u256 = 0x3333
+    let assert_pass: u256 = 0x4444
+    let revert_worker: u256 = 0x5555
+
+    let store_and_log: [u8; 12] = [0x60, 0x20, 0x35, 0x5f, 0x35, 0x55, 0x5f, 0x5f, 0xa0, 0x00, 0x00, 0x00]
+    let store_log_revert: [u8; 13] = [0x60, 0xee, 0x60, 99, 0x55, 0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xfd, 0x00, 0x00]
+    let revert_code: [u8; 3] = [0x5f, 0x5f, 0xfd]
+    let stop_code: [u8; 1] = [0x00]
+    var no_trace = ()
+
+    // --- Case A: ASSERT failure rolls back body to prefixEnd, skips trailing ASSERT, keeps BAL reads ---
+    var world = WorldState::empty()
+    deploy_stop_system_contracts(mut world)
+    core::assert(world.set_balance(sender, 1_000_000))
+    core::assert(world.set_code(address: sender, code: approve_both_code()) == OK)
+    core::assert(world.set_code(address: worker, code: store_and_log) == OK)
+    core::assert(world.set_code(address: assert_pass, code: stop_code) == OK)
+    core::assert(world.set_code(address: assert_fail, code: revert_code) == OK)
+
+    var data1 = MemBuffer::new(64)
+    data1.write_word(offset: 0, value: 1)
+    data1.write_word(offset: 32, value: 0xaa)
+
+    var frames_a: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames_a.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames_a.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(worker),
+        execution_limit: 100_000, state_limit: 200_000, value: 500, data: data1,
+    )).is_ok())
+    core::assert(frames_a.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(assert_pass),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames_a.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(assert_fail),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames_a.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(assert_pass),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+
+    let block_env = zero_base_block()
+    var block = Block::begin(
+        Evm::new(world, Config::bogota_provisional()), block_env,
+        parent_hash: 0, parent_beacon_block_root: 0,
+    )
+    let rec_a = block.transact(
+        TxRequest::frame(make_tx(sender, nonce: 0, frames: frames_a, max_fee: 50_000, max_priority: 100)),
+        mut no_trace,
+    )
+    core::assert(rec_a.invalid == VALID && rec_a.status == OK)
+    core::assert(rec_a.payer.unwrap() == sender)
+    core::assert(rec_a.frame_receipts.len() == 5)
+    core::assert(rec_a.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(rec_a.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(rec_a.frame_receipts[1].execution_gas > 3000)
+    core::assert(rec_a.frame_receipts[1].state_gas == 0)
+    core::assert(rec_a.frame_receipts[1].logs.len() == 0)
+    core::assert(rec_a.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(rec_a.frame_receipts[2].execution_gas == 3000)
+    core::assert(rec_a.frame_receipts[3].status == FRAME_STATUS_FAILURE)
+    core::assert(rec_a.frame_receipts[3].execution_gas == 3004)
+    core::assert(rec_a.frame_receipts[4].status == FRAME_STATUS_SKIPPED)
+    core::assert(rec_a.frame_receipts[4].execution_gas == 0 && rec_a.frame_receipts[4].state_gas == 0)
+    core::assert(rec_a.logs.len() == 0)
+    core::assert(block.world().nonce(sender) == 1)
+    core::assert(block.world().balance(sender) == 950_000)
+    core::assert(block.world().balance(block_env.coinbase) == 50_000)
+    core::assert(block.world().balance(worker) == 0)
+    core::assert(block.world().storage_load(worker, slot: 1) == 0)
+    let (_evm_a, res_a) = block.finish(MemVec::new())
+    let out_a = res_a.unwrap()
+    core::assert(out_a.access_list.unwrap().items >= 5)
+
+    // --- Case B: TXTRACE after a reverted frame and a rolled-back atomic batch ---
+    let check_batch_code: [u8; 34] = Asm::new()
+        .op(OP_PUSH0)
+        .push(width: 1, value: TXTRACE_SLOTS_CHANGED as u256)
+        .op(OP_TXTRACE)
+        .push(width: 1, value: 0x01)
+        .op(OP_EQ)
+        .op(OP_PUSH0)
+        .push(width: 1, value: TXTRACE_SLOT_KEY as u256)
+        .op(OP_TXTRACE)
+        .push(width: 1, value: 0x01)
+        .op(OP_EQ)
+        .op(OP_ADD)
+        .op(OP_PUSH0)
+        .push(width: 1, value: TXTRACE_SLOT_AFTER as u256)
+        .op(OP_TXTRACE)
+        .push(width: 1, value: 0xaa)
+        .op(OP_EQ)
+        .op(OP_ADD)
+        .op(OP_PUSH0)
+        .push(width: 1, value: TXTRACE_EVENTS_COUNT as u256)
+        .op(OP_TXTRACE)
+        .push(width: 1, value: 0x01)
+        .op(OP_EQ)
+        .op(OP_ADD)
+        .push(width: 1, value: 0x04)
+        .op(OP_EQ)
+        .array<34>()
+    var cb = MemBuffer::empty()
+    push_bytes(mut cb, check_batch_code)
+    let cb_tail: [u8; 8] = [0x60, 0x28, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00]
+    push_bytes(mut cb, cb_tail)
+
+    var w2 = WorldState::empty()
+    core::assert(w2.set_balance(sender, 1_000_000))
+    core::assert(w2.set_code(address: sender, code: approve_both_code()) == OK)
+    core::assert(w2.set_code(address: worker, code: store_and_log) == OK)
+    core::assert(w2.set_code(address: revert_worker, code: store_log_revert) == OK)
+    core::assert(w2.set_code(address: assert_pass, code: cb.span()) == OK)
+
+    var d_good = MemBuffer::new(64)
+    d_good.write_word(offset: 0, value: 1)
+    d_good.write_word(offset: 32, value: 0xaa)
+    var d_batch = MemBuffer::new(64)
+    d_batch.write_word(offset: 0, value: 2)
+    d_batch.write_word(offset: 32, value: 0xbb)
+
+    var frames_b: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames_b.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames_b.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(worker),
+        execution_limit: 100_000, state_limit: 200_000, value: 0, data: d_good,
+    )).is_ok())
+    core::assert(frames_b.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(revert_worker),
+        execution_limit: 100_000, state_limit: 200_000, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames_b.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 4, target: Option::Some(worker),
+        execution_limit: 100_000, state_limit: 200_000, value: 0, data: d_batch,
+    )).is_ok())
+    core::assert(frames_b.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(revert_worker),
+        execution_limit: 100_000, state_limit: 200_000, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames_b.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(assert_pass),
+        execution_limit: 100_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+
+    var evm2 = Evm::new(w2, Config::bogota_provisional())
+    let rec_b = evm2.transact(
+        TxRequest::frame(make_tx(sender, nonce: 0, frames: frames_b, max_fee: 0, max_priority: 0)),
+        block_env, mut no_trace,
+    )
+    core::assert(rec_b.invalid == VALID && rec_b.status == OK)
+    core::assert(rec_b.frame_receipts[5].status == FRAME_STATUS_SUCCESS)
+    core::assert(evm2.world().storage_load(worker, slot: 1) == 0xaa)
+    core::assert(evm2.world().storage_load(worker, slot: 2) == 0)
+    core::assert(evm2.world().storage_load(revert_worker, slot: 99) == 0)
+
+    // --- Case C: Failed ASSERT with no payer set -> INVALID_NO_PAYER (`FrameProcess.lean:370-373,445`) ---
+    var frames_c: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames_c.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(assert_fail),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    var w3 = WorldState::empty()
+    core::assert(w3.set_code(address: assert_fail, code: revert_code) == OK)
+    var evm3 = Evm::new(w3, Config::bogota_provisional())
+    let rec_c = evm3.transact(
+        TxRequest::frame(make_tx(sender, nonce: 0, frames: frames_c, max_fee: 0, max_priority: 0)),
+        block_env, mut no_trace,
+    )
+    core::assert(rec_c.invalid == INVALID_NO_PAYER)
+
+    // --- Case D: Cross-frame SSTORE state-gas refill from body to prefix is restored when ASSERT fails ---
+    var w4 = WorldState::empty()
+    core::assert(w4.set_balance(sender, 1_000_000))
+    core::assert(w4.set_code(address: sender, code: approve_both_code()) == OK)
+    core::assert(w4.set_code(address: worker, code: store_and_log) == OK)
+    core::assert(w4.set_code(address: assert_fail, code: revert_code) == OK)
+
+    var d_set = MemBuffer::new(64)
+    d_set.write_word(offset: 0, value: 1)
+    d_set.write_word(offset: 32, value: 0x01)
+    var d_clear = MemBuffer::new(64)
+    d_clear.write_word(offset: 0, value: 1)
+    d_clear.write_word(offset: 32, value: 0)
+
+    var frames_d: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames_d.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(worker),
+        execution_limit: 100_000, state_limit: 200_000, value: 0, data: d_set,
+    )).is_ok())
+    core::assert(frames_d.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames_d.try_push(make_frame(
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(worker),
+        execution_limit: 100_000, state_limit: 0, value: 0, data: d_clear,
+    )).is_ok())
+    core::assert(frames_d.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(assert_fail),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+
+    var evm4 = Evm::new(w4, Config::bogota_provisional())
+    let rec_d = evm4.transact(
+        TxRequest::frame(make_tx(sender, nonce: 0, frames: frames_d, max_fee: 0, max_priority: 0)),
+        block_env, mut no_trace,
+    )
+    core::assert(rec_d.invalid == VALID && rec_d.status == OK)
+    core::assert(rec_d.frame_receipts[0].state_gas == STORAGE_SET)
+    core::assert(rec_d.state_gas_used == STORAGE_SET)
+    core::assert(evm4.world().storage_load(worker, slot: 1) == 1)
+}

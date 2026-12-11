@@ -1,22 +1,32 @@
-use core::{MemVec, Option, Result}
+use core::{MemBuffer, MemSpan, MemVec, Option, Result}
+use fevm_precompiles::sha256
+use keccak::keccak256_word
 use ingot::address::create_address
-use ingot::block::{Block, BlockError, BlockOutput}
+use ingot::block::{
+    BEACON_ROOTS, BUILDER_DEPOSIT_REQUESTS, BUILDER_EXIT_REQUESTS, Block, BlockError, BlockOutput,
+    CONSOLIDATION_REQUESTS, HISTORY_STORAGE, WITHDRAWAL_REQUESTS,
+}
 use ingot::evm::Evm
-use ingot::processor::{TX_LEGACY, TxEnv, TxRequest, Withdrawal}
+use ingot::frame::{
+    FRAME_MODE_DEFAULT,
+    FRAME_MODE_SENDER,
+    FRAME_MODE_VERIFY,
+    FrameTx,
+    PQ_BUILDER_REGISTRATION_ADDR,
+    PQ_BUILDER_REGISTRATION_REQUEST,
+    PQ_VALIDATOR_REGISTRATION_ADDR,
+    PQ_VALIDATOR_REGISTRATION_REQUEST,
+    TxFrame,
+}
+use ingot::processor::{GAS_PER_BLOB, TX_FEE_MARKET, TX_LEGACY, TxEnv, TxRequest, Withdrawal}
 use ingot::source::StateSource
 use ingot::source_runtime::{TestSource, lazy}
 use ingot::state::{WorldState, designator}
-use ingot::status::{ERR_STATE_UNAVAILABLE, INVALID_GAS_LIMIT, OK, VALID}
+use ingot::status::{ERR_CODE_ADOPTION, ERR_STATE_UNAVAILABLE, INVALID_BLOB_GAS, INVALID_GAS_LIMIT, INVALID_NO_PAYER, OK, VALID}
 use ingot::transaction::SYSTEM_ADDRESS
 use ingot::types::{BlockEnv, Config, ExecutionResult, InputData, default_block_env, empty_bytes}
 
 const SENDER: u256 = 0x1000
-const BEACON_ROOTS: u256 = 0x000f3df6d732807ef1319fb7b8bb8522d0beac02
-const HISTORY_STORAGE: u256 = 0x0000f90827f1c53a10cb7a02335b175320002935
-const WITHDRAWAL_REQUESTS: u256 = 0x00000961ef480eb55e80d19ad83579a64c007002
-const CONSOLIDATION_REQUESTS: u256 = 0x0000bbddc7ce488642fb579f8b00f3a590007251
-const BUILDER_DEPOSIT_REQUESTS: u256 = 0x0000bff46984e3725691fa540a8c7589300d8282
-const BUILDER_EXIT_REQUESTS: u256 = 0x000064d678505ad48f8ccb093bc65613800e8282
 const DELEGATE: u256 = 0xde1e
 
 // A funded sender, system contracts that store their input's first word in
@@ -549,4 +559,529 @@ fn block_needs_its_request_contracts() {
         Result::Err(BlockError::RequestContractMissing) => true,
         _ => false,
     })
+}
+
+fn bogota_world() -> WorldState {
+    var world = amsterdam_world()
+    // PQ validator registration returns [0x11]; PQ builder registration returns [0x22].
+    let val_reply: [u8; 8] = [0x60, 0x11, 0x5f, 0x53, 0x60, 0x01, 0x5f, 0xf3]
+    let bld_reply: [u8; 8] = [0x60, 0x22, 0x5f, 0x53, 0x60, 0x01, 0x5f, 0xf3]
+    core::assert(world.set_code(address: PQ_VALIDATOR_REGISTRATION_ADDR, code: val_reply) == OK)
+    core::assert(world.set_code(address: PQ_BUILDER_REGISTRATION_ADDR, code: bld_reply) == OK)
+    world
+}
+
+#[test]
+fn bogota_block_runs_eip8483_requests_and_rejects_missing_or_failing_contracts() {
+    // 1. Valid Bogota block collects withdrawal (type 1, 0xab), PQ validator (type 5, 0x11)
+    //    and PQ builder (type 6, 0x22) requests in ascending order (`SystemContracts.lean`).
+    let block = Block::begin(Evm::new(bogota_world(), Config::hegota_devnet_0()), env(),
+                             parent_hash: 0x1234, parent_beacon_block_root: 0x5678)
+    let (_, finished) = block.finish(MemVec::new())
+    let Result::Ok(output) = finished else { return core::assert(false) }
+    core::assert(output.requests.len() == 3)
+    core::assert(output.requests[0].len() == 2 && output.requests[0][0] == 1 && output.requests[0][1] == 0xab)
+    core::assert(output.requests[1].len() == 2 && output.requests[1][0] == PQ_VALIDATOR_REGISTRATION_REQUEST
+        && output.requests[1][1] == 0x11)
+    core::assert(output.requests[2].len() == 2 && output.requests[2][0] == PQ_BUILDER_REGISTRATION_REQUEST
+        && output.requests[2][1] == 0x22)
+    // Hand-derived EIP-7685 hash: sha256(sha256(0x01ab) || sha256(0x0511) || sha256(0x0622)).
+    var h = MemBuffer::empty()
+    let r0: [u8; 2] = [1, 0xab]
+    let r1: [u8; 2] = [5, 0x11]
+    let r2: [u8; 2] = [6, 0x22]
+    core::assert(h.try_reserve(96))
+    h.extend_from_word(sha256(r0, offset: 0, len: 2), len: 32)
+    h.extend_from_word(sha256(r1, offset: 0, len: 2), len: 32)
+    h.extend_from_word(sha256(r2, offset: 0, len: 2), len: 32)
+    core::assert(output.requests_hash == sha256(h.span(), offset: 0, len: 96))
+
+    // 2. Missing either EIP-8483 contract makes the Bogota block invalid (`RequestContractMissing`).
+    let empty: [u8; 0] = []
+    for missing in [PQ_VALIDATOR_REGISTRATION_ADDR, PQ_BUILDER_REGISTRATION_ADDR] {
+        var w = bogota_world()
+        core::assert(w.set_code(address: missing, code: empty) == OK)
+        let b = Block::begin(Evm::new(w, Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)
+        core::assert(match b.finish(MemVec::new()).1 {
+            Result::Err(BlockError::RequestContractMissing) => true,
+            _ => false,
+        })
+    }
+
+    // 3. Reverting EIP-8483 contract makes the Bogota block invalid (`RequestCallFailed`).
+    let rev: [u8; 3] = [0x5f, 0x5f, 0xfd]
+    for failing in [PQ_VALIDATOR_REGISTRATION_ADDR, PQ_BUILDER_REGISTRATION_ADDR] {
+        var w = bogota_world()
+        core::assert(w.set_code(address: failing, code: rev) == OK)
+        let b = Block::begin(Evm::new(w, Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)
+        core::assert(match b.finish(MemVec::new()).1 {
+            Result::Err(BlockError::RequestCallFailed) => true,
+            _ => false,
+        })
+    }
+
+    // 4. Regression check: Amsterdam does NOT require EIP-8483 contracts.
+    let b_amst = Block::begin(Evm::new(amsterdam_world(), Config::amsterdam()), env(),
+                              parent_hash: 1, parent_beacon_block_root: 2)
+    core::assert(b_amst.finish(MemVec::new()).1.is_ok())
+}
+
+#[test]
+fn bogota_block_tracks_created_earlier_and_bal_adopted_code() {
+    // 1. EIP-8298 `createdEarlier` across same-index system calls (index 0):
+    //    BEACON_ROOTS creates child C (via CREATE with initcode deploying 1 byte 0x00).
+    //    HISTORY_STORAGE calls helper H (0x4444) which attempts SETCODEFROM(C) and stores
+    //    the result in H's slot 0 (must be 0 because C was created earlier at index 0!).
+    //    Then a frame tx at index 1 has H call SETCODEFROM(C) -> must push 1 (different index!)
+    //    and adopt C's code, recording a 3-element BAL CodeChange `[1, b"", keccak256([0x00])]`.
+    let created = create_address(sender: BEACON_ROOTS, nonce: 0)
+    // The four-byte initcode (PUSH1 1, PUSH0, RETURN) deploys one zero byte.
+    // BEACON_ROOTS stores the padded word, then passes four bytes at offset 26 to CREATE.
+    let beacon_create: [u8; 17] = [
+        0x65, 0x60, 0x01, 0x5f, 0xf3, 0x00, 0x00,
+        0x5f, 0x52,
+        0x60, 4, 0x60, 26, 0x5f, 0xf0, 0x50, 0x00,
+    ]
+    // HISTORY_STORAGE: CALL(100000, 0x4444, 0, 0, 0, 0, 0), POP, STOP.
+    let history_call: [u8; 15] = [
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x44, 0x44, 0x62, 0x01, 0x86, 0xa0, 0xf1, 0x50, 0x00,
+    ]
+    // Helper H (0x4444): PUSH20 <created>, SETCODEFROM, PUSH0, SSTORE, STOP.
+    var helper = MemBuffer::empty()
+    core::assert(helper.try_resize(25))
+    helper[0] = 0x73 // PUSH20
+    for b in 0..20 {
+        helper[1 + b] = ((created >> (((19 - b) * 8) as u256)) & 0xff).downcast_truncate()
+    }
+    helper[21] = 0xa7 // SETCODEFROM
+    helper[22] = 0x5f // PUSH0
+    helper[23] = 0x55 // SSTORE
+    helper[24] = 0x00 // STOP
+
+    var w = bogota_world()
+    core::assert(w.set_code(address: BEACON_ROOTS, code: beacon_create) == OK)
+    core::assert(w.set_code(address: HISTORY_STORAGE, code: history_call) == OK)
+    core::assert(w.set_code(address: 0x4444, code: helper.span()) == OK)
+    // Also set up smart sender 0x1111 (PUSH1 3, PUSH0, PUSH0, APPROVE).
+    core::assert(w.set_code(address: 0x1111, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    var b_env = env()
+    b_env.gaslimit = 30_000_000
+    var block = Block::begin(Evm::new(w, Config::bogota_eip8298()), b_env, parent_hash: 1, parent_beacon_block_root: 2)
+    // C exists with 1-byte code [0x00], and H's SETCODEFROM(C) at index 0 pushed 0 (not adopted!).
+    core::assert(block.world().code_size(created) == 1)
+    core::assert(block.world().storage_load(0x4444, 0) == 0 && block.world().code_size(0x4444) == 25)
+
+    // Now at index 1, a frame tx invokes 0x4444 -> SETCODEFROM(C) succeeds (pushes 1) and adopts [0x00]!
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: 50_000, state_limit: 0,
+        value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x4444), execution_limit: 100_000,
+        state_limit: 200_000, value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    let ftx = FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 0, sender: 0x1111, frames, max_fee: 0, max_priority_fee_per_gas: 0,
+        blob_versioned_hashes: MemVec::new(),
+    }
+    var tracer = ()
+    let r = block.transact(TxRequest::frame(ftx), mut tracer)
+    core::assert(r.invalid == VALID && r.status == OK)
+    core::assert(block.world().storage_load(0x4444, 0) == 1 && block.world().code_size(0x4444) == 1)
+    let (_, finished) = block.finish(MemVec::new())
+    let Result::Ok(output) = finished else { return core::assert(false) }
+    let Option::Some(bal) = output.access_list else { return core::assert(false) }
+    // Verify BAL RLP contains the 3-element EIP-8298 CodeChange `[0x01, 0x80, 0xa0 || keccak256([0x00])]`:
+    // list header `0xe3` (35 bytes: 0x01 + 0x80 + 0xa0 + 32-byte hash).
+    let expected_hash = keccak256_word([0x00 as u8])
+    let needle = adoption_entry(index: 1, hash: expected_hash)
+    core::assert(contains(bal.rlp.span(), needle.span()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bogota blocks: paths that no earlier test reached. Each derivation is written before its assertions.
+// ---------------------------------------------------------------------------------------------
+
+// A sender 0x1111 whose code approves both scopes (PUSH1 3, PUSH0, PUSH0, APPROVE), funded.
+fn frame_world() -> WorldState {
+    var world = bogota_world()
+    core::assert(world.set_balance(0x1111, 1_000_000_000_000))
+    core::assert(world.set_code(address: 0x1111, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    world
+}
+
+// A frame transaction from 0x1111: a VERIFY frame that approves (limit `verify_limit`, state limit
+// `state_limit`), and if `sends`, a SENDER frame to 0x2222 (limit 30000, no value, no code there),
+// with `blobs` blob hashes.
+fn frame_request(nonce: u64, verify_limit: u64, state_limit: u64, sends: bool, blobs: usize) -> TxRequest {
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None, execution_limit: verify_limit, state_limit,
+        value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    if sends {
+        core::assert(frames.try_push(TxFrame {
+            mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(0x2222), execution_limit: 30_000,
+            state_limit: 0, value: 0, data: MemBuffer::empty(),
+        }).is_ok())
+    }
+    var hashes: MemVec<u256> = MemVec::new()
+    for i in 0..blobs { core::assert(hashes.try_push(((1 as u256) << 248) | i as u256).is_ok()) }
+    TxRequest::frame(FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce, sender: 0x1111, frames, max_fee: 10_000_000, max_priority_fee_per_gas: 0,
+        blob_versioned_hashes: hashes,
+    })
+}
+
+#[test]
+fn bogota_block_refuses_frame_transactions_that_exceed_its_gas_capacity() {
+    // The block has 100000 gas for execution and 100000 for state (EIP-8037). A frame transaction is
+    // included only if its intrinsic gas plus its execution limits fit the first and its state limits
+    // fit the second, whatever it would use.
+    //   Intrinsic gas: 12000 + 475 per frame, so 12950 for two frames and 12475 for one, and no data.
+    //   Frames VERIFY (limit 10000) and SENDER (limit 30000): 12950 + 40000 = 52950 execution gas needed.
+    //   What the transaction uses: 12950 + 107 (the approval) + 3000 (the cold access of 0x2222, which has
+    //   no code) = 16057, and no state gas.
+    // So three fit (100000 - 3 * 16057 = 51829 left) and a fourth, which needs 52950, does not.
+    var block = Block::begin(Evm::new(frame_world(), Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)
+    var tracer = ()
+    for nonce in [0 as u64, 1, 2] {
+        let receipt = block.transact(frame_request(nonce, verify_limit: 10_000, state_limit: 0, sends: true, blobs: 0), mut tracer)
+        core::assert(receipt.invalid == VALID && receipt.status == OK && receipt.execution_gas_used == 16_057
+            && receipt.state_gas_used == 0)
+    }
+    core::assert(block.available().gas == 51_829 && block.available().state_gas == 100_000)
+    let refused = block.transact(frame_request(nonce: 3, verify_limit: 10_000, state_limit: 0, sends: true, blobs: 0), mut tracer)
+    core::assert(refused.invalid == INVALID_GAS_LIMIT && refused.payer.is_none())
+    // Nothing of it was kept: the block's capacity and the sender's nonce are as they were.
+    core::assert(block.available().gas == 51_829 && block.world().nonce(0x1111) == 3)
+    // A transaction that needs less, 12475 + 10000 = 22475 for one frame, is included. Its execution
+    // total is 12475 + 107 = 12582, so the 11-byte frame floor (12000 + 64 * 11 = 12704) applies.
+    let smaller = block.transact(frame_request(nonce: 3, verify_limit: 10_000, state_limit: 0, sends: false, blobs: 0), mut tracer)
+    core::assert(smaller.invalid == VALID && smaller.execution_gas_used == 12_704)
+    core::assert(block.available().gas == 51_829 - 12_704)
+
+    // State gas: a state limit of 100001 is above the 100000 the block has, and 100000 is not.
+    var block = Block::begin(Evm::new(frame_world(), Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)
+    let over = block.transact(frame_request(nonce: 0, verify_limit: 10_000, state_limit: 100_001, sends: false, blobs: 0), mut tracer)
+    core::assert(over.invalid == INVALID_GAS_LIMIT)
+    let exact = block.transact(frame_request(nonce: 0, verify_limit: 10_000, state_limit: 100_000, sends: false, blobs: 0), mut tracer)
+    core::assert(exact.invalid == VALID && exact.state_gas_used == 0)
+}
+
+#[test]
+fn bogota_block_refuses_frame_transactions_that_exceed_its_blob_gas() {
+    // Bogota keeps Amsterdam's blob schedule: at most 21 blobs a block, each 131072 blob gas. A frame
+    // transaction carries up to 6 blobs, and is included if its blobs fit what the block has left.
+    //   Three transactions of 6 blobs take 18; 3 blobs are left, 393216 blob gas.
+    //   A fourth of 6 needs 786432 and is refused; one of 3 fits and leaves nothing;
+    //   then a transaction of one blob is refused and one with none is included.
+    var env = env()
+    env.gaslimit = 30_000_000
+    env.blobbasefee = 1
+    var block = Block::begin(Evm::new(frame_world(), Config::hegota_devnet_0()), env, parent_hash: 1, parent_beacon_block_root: 2)
+    var tracer = ()
+    core::assert(block.available().blob_gas == 21 * GAS_PER_BLOB)
+    for nonce in [0 as u64, 1, 2] {
+        let receipt = block.transact(frame_request(nonce, verify_limit: 10_000, state_limit: 0, sends: true, blobs: 6), mut tracer)
+        core::assert(receipt.invalid == VALID && receipt.status == OK)
+    }
+    core::assert(block.available().blob_gas == 3 * GAS_PER_BLOB)
+    let six = block.transact(frame_request(nonce: 3, verify_limit: 10_000, state_limit: 0, sends: true, blobs: 6), mut tracer)
+    core::assert(six.invalid == INVALID_BLOB_GAS)
+    core::assert(block.available().blob_gas == 3 * GAS_PER_BLOB && block.world().nonce(0x1111) == 3)
+    let three = block.transact(frame_request(nonce: 3, verify_limit: 10_000, state_limit: 0, sends: true, blobs: 3), mut tracer)
+    core::assert(three.invalid == VALID)
+    core::assert(block.available().blob_gas == 0)
+    let one = block.transact(frame_request(nonce: 4, verify_limit: 10_000, state_limit: 0, sends: true, blobs: 1), mut tracer)
+    core::assert(one.invalid == INVALID_BLOB_GAS)
+    let none = block.transact(frame_request(nonce: 4, verify_limit: 10_000, state_limit: 0, sends: true, blobs: 0), mut tracer)
+    core::assert(none.invalid == VALID)
+    let (_, finished) = block.finish(MemVec::new())
+    let Result::Ok(output) = finished else { return core::assert(false) }
+    core::assert(output.blob_gas_used == 21 * GAS_PER_BLOB)
+}
+
+// The bytes of `needle` among those of `haystack`.
+fn contains(_ haystack: MemSpan, _ needle: MemSpan) -> bool {
+    if haystack.len() < needle.len() { return false }
+    for start in 0..(haystack.len() - needle.len() + 1) {
+        var same = true
+        for i in 0..needle.len() {
+            if haystack[start + i] != needle[i] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+// The EIP-8298 code change `[index, b"", hash]` of the block access list, which is 0xe3 0x<index> 0x80 0xa0 <hash>.
+fn adoption_entry(index: u8, hash: u256) -> MemBuffer {
+    var entry = MemBuffer::empty()
+    core::assert(entry.try_resize(36))
+    entry[0] = 0xe3
+    entry[1] = index
+    entry[2] = 0x80
+    entry[3] = 0xa0
+    entry.write_word(offset: 4, value: hash)
+    entry
+}
+
+fn legacy_call(_ nonce: u256, _ to: u256) -> TxRequest {
+    let env = TxEnv {
+        kind: TX_LEGACY, chain_id: Option::Some(1), sender: SENDER, to, creates: false, nonce,
+        gas_limit: 100_000, gas_price: 1, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    TxRequest::new(env, data: empty_bytes())
+}
+
+#[test]
+fn bogota_block_lists_an_adoption_by_a_transaction_and_abandon_restores_the_replaced_code() {
+    // Account 0xaa holds PUSH1 0xbb, SETCODEFROM, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN, and 0xbb holds
+    // PUSH1 0x77, STOP. A transaction that calls 0xaa makes it adopt the code of 0xbb at the end of the
+    // transaction, and its call returns the result 1.
+    //   Gas: 12000 + 3000 (the cold recipient, EIP-2780) = 15000, and the code: PUSH1 3 + SETCODEFROM
+    //   (cold source 3000 + warm read 100 + warm account 100 + write 9000 = 12200) + PUSH0 2 + MSTORE 3 +
+    //   expansion 3 + PUSH1 3 + PUSH0 2 + RETURN 0 = 12216. So 27216.
+    //   The block access list has the change at index 1 as the three-element entry [1, b"", keccak256(new code)].
+    //   Abandoning the block gives back the world before it, with the 9 bytes of 0xaa's code.
+    let old_code: [u8; 9] = [0x60, 0xbb, 0xa7, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]
+    let new_code: [u8; 3] = [0x60, 0x77, 0x00]
+    var world = bogota_world()
+    core::assert(world.set_code(address: 0xaa, code: old_code) == OK)
+    core::assert(world.set_code(address: 0xbb, code: new_code) == OK)
+    var b_env = env()
+    b_env.gaslimit = 30_000_000
+    b_env.coinbase = 0xc0ffee
+    var block = Block::begin(Evm::new(world, Config::bogota_eip8298()), b_env, parent_hash: 1, parent_beacon_block_root: 2)
+    var tracer = ()
+    let receipt = block.transact(legacy_call(0, 0xaa), mut tracer)
+    core::assert(receipt.invalid == VALID && receipt.status == OK && receipt.gas_used == 27_216)
+    core::assert(receipt.output.len() == 32 && receipt.output.span().read_word(0) == 1)
+    core::assert(block.world().code_size(0xaa) == 3 && block.world().code(0xaa)[1] == 0x77)
+    let entry = adoption_entry(index: 1, hash: keccak256_word(new_code))
+
+    // The same block, finished: its access list holds the entry.
+    let (_, finished) = block.finish(MemVec::new())
+    let Result::Ok(output) = finished else { return core::assert(false) }
+    let Option::Some(list) = output.access_list else { return core::assert(false) }
+    core::assert(contains(list.rlp.span(), entry.span()))
+
+    // Abandoning another run of the block restores the code: the bytes, not just the length.
+    var world = bogota_world()
+    core::assert(world.set_code(address: 0xaa, code: old_code) == OK)
+    core::assert(world.set_code(address: 0xbb, code: new_code) == OK)
+    var block = Block::begin(Evm::new(world, Config::bogota_eip8298()), b_env, parent_hash: 1, parent_beacon_block_root: 2)
+    core::assert(block.transact(legacy_call(0, 0xaa), mut tracer).invalid == VALID)
+    core::assert(block.world().code_size(0xaa) == 3)
+    let evm = block.abandon()
+    let restored = evm.world().code(0xaa)
+    core::assert(evm.world().code_size(0xaa) == 9)
+    for i in 0..9 { core::assert(restored[i] == old_code[i]) }
+    core::assert(evm.world().code_size(0xbb) == 3 && evm.world().nonce(SENDER) == 0)
+    core::assert(evm.world().balance(SENDER) == 1_000_000_000_000)
+}
+
+#[test]
+fn bogota_block_lists_no_code_change_for_an_adoption_of_the_same_code() {
+    // 0xdd and 0xcc hold the same code: PUSH1 0xcc, SETCODEFROM, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN. So
+    // 0xcc is a valid source whose code hash is the current account's. The instruction pushes 1, charges
+    // no write (EIP-8298: the write charge is for a hash that differs from the current one), and the
+    // end of the transaction writes nothing, so the block access list has no code change for 0xdd.
+    //   Gas: 15000 + PUSH1 3 + SETCODEFROM (3000 + 100 + 100) + PUSH0 2 + MSTORE 3 + expansion 3
+    //   + PUSH1 3 + PUSH0 2 = 15000 + 3216 = 18216.
+    let code: [u8; 9] = [0x60, 0xcc, 0xa7, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]
+    var world = bogota_world()
+    core::assert(world.set_code(address: 0xdd, code) == OK)
+    core::assert(world.set_code(address: 0xcc, code) == OK)
+    var b_env = env()
+    b_env.gaslimit = 30_000_000
+    b_env.coinbase = 0xc0ffee
+    var block = Block::begin(Evm::new(world, Config::bogota_eip8298()), b_env, parent_hash: 1, parent_beacon_block_root: 2)
+    var tracer = ()
+    let receipt = block.transact(legacy_call(0, 0xdd), mut tracer)
+    core::assert(receipt.invalid == VALID && receipt.status == OK && receipt.gas_used == 18_216)
+    core::assert(receipt.output.len() == 32 && receipt.output.span().read_word(0) == 1)
+    core::assert(block.world().code_size(0xdd) == 9)
+    let (_, finished) = block.finish(MemVec::new())
+    let Result::Ok(output) = finished else { return core::assert(false) }
+    let Option::Some(list) = output.access_list else { return core::assert(false) }
+    core::assert(!contains(list.rlp.span(), adoption_entry(index: 1, hash: keccak256_word(code)).span()))
+}
+
+#[test]
+fn setcodefrom_halts_in_each_eip8483_registration_contract() {
+    // EIP-8298: SETCODEFROM halts exceptionally "when the current account is a system contract, i.e. an
+    // account that the protocol calls from SYSTEM_ADDRESS during block processing", and EIP-8483 makes
+    // both registration contracts such. A contract whose code is PUSH1 0xbb, SETCODEFROM, STOP, called
+    // by the system call, halts with all its gas gone, ERR_CODE_ADOPTION, and the block that makes the
+    // call is invalid because the call failed.
+    for registration in [PQ_VALIDATOR_REGISTRATION_ADDR, PQ_BUILDER_REGISTRATION_ADDR] {
+        let adopter: [u8; 4] = [0x60, 0xbb, 0xa7, 0x00]
+        var world = bogota_world()
+        core::assert(world.set_code(address: 0xbb, code: [0x60 as u8, 0x77, 0x00]) == OK)
+        core::assert(world.set_code(address: registration, code: adopter) == OK)
+        let (evm, result) = system_call_on(world, Config::bogota_eip8298(), target: registration, empty_bytes())
+        core::assert(result.status == ERR_CODE_ADOPTION && result.gas_remaining == 0)
+        core::assert(evm.world().code_size(registration) == 4 && evm.world().code_size(0xbb) == 3)
+
+        var world = bogota_world()
+        core::assert(world.set_code(address: 0xbb, code: [0x60 as u8, 0x77, 0x00]) == OK)
+        core::assert(world.set_code(address: registration, code: adopter) == OK)
+        let block = Block::begin(Evm::new(world, Config::bogota_eip8298()), env(), parent_hash: 1, parent_beacon_block_root: 2)
+        core::assert(match block.finish(MemVec::new()).1 {
+            Result::Err(BlockError::RequestCallFailed) => true,
+            _ => false,
+        })
+    }
+}
+
+#[test]
+fn registration_contract_that_returns_nothing_adds_no_request() {
+    // EIP-7685 and EIP-8483: a request contract's empty output is no request. The withdrawal contract of
+    // `bogota_world` returns 0xab, so the requests are [0x01ab] and then those of the registration contracts that
+    // return something: the validator contract returns 0x11 (type 5), the builder contract 0x22 (type 6).
+    let stop: [u8; 1] = [0x00]
+    let withdrawal: [u8; 2] = [1, 0xab]
+    let validator_request: [u8; 2] = [5, 0x11]
+    let builder_request: [u8; 2] = [6, 0x22]
+
+    // Validator contract returns nothing: [withdrawal, builder].
+    var world = bogota_world()
+    core::assert(world.set_code(address: PQ_VALIDATOR_REGISTRATION_ADDR, code: stop) == OK)
+    let block = Block::begin(Evm::new(world, Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)
+    let Result::Ok(output) = block.finish(MemVec::new()).1 else { return core::assert(false) }
+    core::assert(output.requests.len() == 2 && output.requests[0].len() == 2 && output.requests[1].len() == 2)
+    core::assert(output.requests[1][0] == PQ_BUILDER_REGISTRATION_REQUEST && output.requests[1][1] == 0x22)
+    var expected: MemBuffer = MemBuffer::empty()
+    core::assert(expected.try_reserve(64))
+    expected.extend_from_word(sha256(withdrawal, offset: 0, len: 2), len: 32)
+    expected.extend_from_word(sha256(builder_request, offset: 0, len: 2), len: 32)
+    core::assert(output.requests_hash == sha256(expected.span(), offset: 0, len: 64))
+
+    // Builder contract returns nothing: [withdrawal, validator].
+    var world = bogota_world()
+    core::assert(world.set_code(address: PQ_BUILDER_REGISTRATION_ADDR, code: stop) == OK)
+    let block = Block::begin(Evm::new(world, Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)
+    let Result::Ok(output) = block.finish(MemVec::new()).1 else { return core::assert(false) }
+    core::assert(output.requests.len() == 2 && output.requests[1][0] == PQ_VALIDATOR_REGISTRATION_REQUEST
+        && output.requests[1][1] == 0x11)
+    var expected: MemBuffer = MemBuffer::empty()
+    core::assert(expected.try_reserve(64))
+    expected.extend_from_word(sha256(withdrawal, offset: 0, len: 2), len: 32)
+    expected.extend_from_word(sha256(validator_request, offset: 0, len: 2), len: 32)
+    core::assert(output.requests_hash == sha256(expected.span(), offset: 0, len: 64))
+
+    // Neither returns anything: only the withdrawal request, whose hash is sha256 of its own hash.
+    var world = bogota_world()
+    core::assert(world.set_code(address: PQ_VALIDATOR_REGISTRATION_ADDR, code: stop) == OK)
+    core::assert(world.set_code(address: PQ_BUILDER_REGISTRATION_ADDR, code: stop) == OK)
+    let block = Block::begin(Evm::new(world, Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)
+    let Result::Ok(output) = block.finish(MemVec::new()).1 else { return core::assert(false) }
+    core::assert(output.requests.len() == 1 && output.requests[0][0] == 1)
+    var expected: MemBuffer = MemBuffer::empty()
+    core::assert(expected.try_reserve(32))
+    expected.extend_from_word(sha256(withdrawal, offset: 0, len: 2), len: 32)
+    core::assert(output.requests_hash == sha256(expected.span(), offset: 0, len: 32))
+
+    // And all three return nothing: no request, and the hash of no bytes (it is the EIP-7685 value for an empty list).
+    var world = bogota_world()
+    core::assert(world.set_code(address: WITHDRAWAL_REQUESTS, code: stop) == OK)
+    core::assert(world.set_code(address: PQ_VALIDATOR_REGISTRATION_ADDR, code: stop) == OK)
+    core::assert(world.set_code(address: PQ_BUILDER_REGISTRATION_ADDR, code: stop) == OK)
+    let block = Block::begin(Evm::new(world, Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)
+    let Result::Ok(output) = block.finish(MemVec::new()).1 else { return core::assert(false) }
+    core::assert(output.requests.len() == 0)
+    core::assert(output.requests_hash == 0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)
+}
+
+#[test]
+fn bogota_block_holds_a_type_2_transaction_and_a_frame_transaction() {
+    // A type 0x02 transaction (fee market) from 0x1000 to 0xbb, then a frame transaction from 0x1111.
+    //   Type 2: max fee 10, tip 1, base fee 0: the price is 0 + min(1, 10) = 1. Gas: 12000 + 3000 (the
+    //   cold recipient, no value) = 15000, charged at 1: the coinbase 0xc0ffee gets 15000 and the sender
+    //   pays 15000.
+    //   Frame transaction (VERIFY approval + SENDER to 0x2222, price 0): execution gas
+    //   12950 + 107 + 3000 = 16057, and no payment.
+    //   Cumulative gas: 15000, then 31057. The block's gas used is 31057 (no state gas). The requests are
+    //   the three of `bogota_world`, and the access list has the 8 request and system contracts with the two slots
+    //   they write (10 entries), the type 2 transaction's sender, recipient and the coinbase (3), and the
+    //   frame transaction's sender and its target (2): 15.
+    var b_env = env()
+    b_env.gaslimit = 30_000_000
+    b_env.coinbase = 0xc0ffee
+    var block = Block::begin(Evm::new(frame_world(), Config::hegota_devnet_0()), b_env, parent_hash: 1, parent_beacon_block_root: 2)
+    var tracer = ()
+    let ordinary = TxEnv {
+        kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender: SENDER, to: 0xbb, creates: false, nonce: 0,
+        gas_limit: 50_000, gas_price: 10, max_priority_fee_per_gas: 1, max_fee_per_blob_gas: 0, value: 0,
+    }
+    let first = block.transact(TxRequest::new(ordinary, data: empty_bytes()), mut tracer)
+    core::assert(first.invalid == VALID && first.status == OK && first.gas_used == 15_000
+        && first.cumulative_gas_used == 15_000 && first.payer.is_none())
+    let second = block.transact(frame_request(nonce: 0, verify_limit: 10_000, state_limit: 0, sends: true, blobs: 0), mut tracer)
+    core::assert(second.invalid == VALID && second.status == OK && second.payer == Option::Some(0x1111))
+    core::assert(second.gas_used == 16_057 && second.cumulative_gas_used == 31_057)
+    core::assert(second.frame_receipts.len() == 2)
+    core::assert(block.world().balance(0xc0ffee) == 15_000)
+    core::assert(block.world().nonce(SENDER) == 1 && block.world().balance(SENDER) == 1_000_000_000_000 - 15_000)
+    core::assert(block.world().nonce(0x1111) == 1 && block.world().balance(0x1111) == 1_000_000_000_000)
+    let (_, finished) = block.finish(MemVec::new())
+    let Result::Ok(output) = finished else { return core::assert(false) }
+    core::assert(output.gas_used == 31_057 && output.requests.len() == 3)
+    let Option::Some(list) = output.access_list else { return core::assert(false) }
+    core::assert(list.items == 15)
+}
+
+#[test]
+fn a_system_call_writes_the_indicator_that_setselfdelegate_recorded() {
+    // EIP-7851 names the transaction and each frame of a frame transaction. The Lean reference writes at the end of a system
+    // call as well, a choice beyond the text (`Transactions/Process.lean:212`). BEACON_ROOTS holds the indicator of 0xd5, whose code is
+    // PUSH1 0xbb, SETSELFDELEGATE, STOP: the block's first system call runs it in BEACON_ROOTS and the indicator `0xef0101 || 0xbb`
+    // is written when the call ends.
+    var w = bogota_world()
+    core::assert(w.set_code(address: BEACON_ROOTS, code: designator(0xd5)) == OK)
+    core::assert(w.set_code(address: 0xd5, code: [0x60 as u8, 0xbb, 0xa7, 0x00]) == OK)
+    let block = Block::begin(Evm::new(w, Config::hegota_devnet_0()), env(), parent_hash: 1, parent_beacon_block_root: 2)
+    let code = block.world().code(BEACON_ROOTS)
+    core::assert(code.len() == 23 && code[2] == 1 && code[22] == 0xbb && code[21] == 0)
+}
+
+#[test]
+fn rejected_frame_tx_does_not_leak_reads_into_block_access_list() {
+    // Regression for H1: a frame transaction rejected after reading accounts/storage
+    // must not leave those reads in the block's EIP-7928 access list.
+    var b_env = env()
+    b_env.gaslimit = 30_000_000
+    b_env.coinbase = 0xc0ffee
+
+    // Baseline: empty block access list (only system & request contracts).
+    let base_block = Block::begin(Evm::new(frame_world(), Config::hegota_devnet_0()), b_env, parent_hash: 1, parent_beacon_block_root: 2)
+    let Result::Ok(base_out) = base_block.finish(MemVec::new()).1 else { return core::assert(false) }
+    let Option::Some(base_bal) = base_out.access_list else { return core::assert(false) }
+
+    // Same block, but submit a frame transaction that runs a DEFAULT frame reading
+    // target 0x2222 and a storage slot, then fails validation with INVALID_NO_PAYER.
+    var world = frame_world()
+    core::assert(world.set_code(address: 0x2222, code: [0x5f as u8, 0x54, 0x50, 0x00]) == OK)
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0x2222),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    let bad_tx = FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 0, sender: 0x1111,
+        frames, max_fee: 0, max_priority_fee_per_gas: 0, blob_versioned_hashes: MemVec::new(),
+    }
+    var block = Block::begin(Evm::new(world, Config::hegota_devnet_0()), b_env, parent_hash: 1, parent_beacon_block_root: 2)
+    var tracer = ()
+    let rejected = block.transact(TxRequest::frame(bad_tx), mut tracer)
+    core::assert(rejected.invalid == INVALID_NO_PAYER && rejected.status == OK)
+    let Result::Ok(after_out) = block.finish(MemVec::new()).1 else { return core::assert(false) }
+    let Option::Some(after_bal) = after_out.access_list else { return core::assert(false) }
+    core::assert(after_bal.items == base_bal.items && after_bal.hash == base_bal.hash)
 }

@@ -1,0 +1,121 @@
+use core::{MemBuffer, MemSpan, Option}
+use fevm::{BlockEnv, Config, Evm, Fork, InputData, ProofVerifiers, Receipt, Trace, TxEnv, TxRequest, WorldState, default_block_env}
+use fevm::frame::{FLOOR_GAS_PER_BYTE, FRAME_TX_INTRINSIC_COST}
+use fevm::frame_builder::{FrameTxBuilder, PRIV1_ADDRESS, lean_sphincs_test_signature}
+use fevm::processor::TX_FEE_MARKET
+use fevm::status::{OK, VALID}
+use fevm::testing::TEST_COINBASE as COINBASE
+use ingot::transaction::decode_transaction_at
+use std::text::decode_hex
+
+pub(ingot) const ACCOUNT: u256 = 0xacc0
+pub(ingot) const SPONSOR: u256 = PRIV1_ADDRESS
+pub(ingot) const ACCOUNT_BALANCE: u256 = 1_000_000_000
+pub(ingot) const BASE_FEE: u256 = 10
+pub(ingot) const PRIORITY_FEE: u256 = 2
+pub(ingot) const PK1: u256 = 0x11111111111111111111111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+pub(ingot) const CALLER: u256 = 0x1000
+pub(ingot) const CALLER_BALANCE: u256 = 1_000_000_000_000
+pub(ingot) const CALL_GAS_LIMIT: u64 = 200_000
+
+pub(ingot) fn bytes_of(_ span: MemSpan) -> MemBuffer {
+    MemBuffer::try_from_span(span).unwrap()
+}
+
+pub(ingot) fn validate_data() -> MemBuffer {
+    let bytes = decode_hex("0x6901f668").unwrap()
+    bytes_of(bytes.span())
+}
+
+pub(ingot) fn record_data() -> MemBuffer {
+    let bytes = decode_hex("0x266cf109").unwrap()
+    bytes_of(bytes.span())
+}
+
+pub(ingot) fn same_bytes(_ a: MemSpan, _ b: MemSpan) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub(ingot) fn world_with(_ code: MemSpan, _ key: u256) -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_balance(ACCOUNT, ACCOUNT_BALANCE))
+    core::assert(world.set_balance(SPONSOR, ACCOUNT_BALANCE))
+    core::assert(world.set_code(address: ACCOUNT, code: code) == OK)
+    core::assert(world.storage_store(ACCOUNT, 0, key))
+    world
+}
+
+pub(ingot) fn send(_ evm: mut Evm, _ b: FrameTxBuilder, accepted_key: Option<u256>, _ trace: mut Trace) -> Receipt {
+    let raw = b.encode()
+    let hash = b.sig_hash()
+    let (request, _tx_hash) = decode_transaction_at(fork: Fork::HegotaDevnet0, raw.span()).unwrap()
+    if let Option::Some(key) = accepted_key {
+        let signature = lean_sphincs_test_signature()
+        var verifiers = ProofVerifiers::reject_all()
+        verifiers.accept_leansphincs(key: key, message: hash, signature: signature.span())
+        evm.set_proof_verifiers(verifiers)
+    }
+    evm.transact(request, frame_block(), mut trace)
+}
+
+pub(ingot) fn calldata_floor(_ content_bytes: u64) -> u64 {
+    (FRAME_TX_INTRINSIC_COST + FLOOR_GAS_PER_BYTE * (content_bytes as u128)).downcast_unchecked()
+}
+
+pub(ingot) fn check_paid(_ evm: Evm, _ rc: Receipt, payer: u256, gas_used: u64) {
+    core::assert(rc.invalid == VALID)
+    core::assert(rc.payer == Option::Some(payer))
+    core::assert(rc.gas_used == gas_used)
+    core::assert(evm.world().balance(payer) == ACCOUNT_BALANCE - gas_used as u256 * (BASE_FEE + PRIORITY_FEE))
+    core::assert(evm.world().balance(COINBASE) == gas_used as u256 * PRIORITY_FEE)
+}
+
+pub(ingot) fn call_account(_ evm: mut Evm, nonce: u256, _ data: MemSpan) -> Receipt {
+    let env = TxEnv {
+        kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender: CALLER, to: ACCOUNT, creates: false, nonce,
+        gas_limit: CALL_GAS_LIMIT, gas_price: BASE_FEE, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    let request = TxRequest::new(env, data: InputData::copy_bytes(data))
+    var tracer = ()
+    evm.transact(request, frame_block(), mut tracer)
+}
+
+pub(ingot) fn caller_world(_ code: MemSpan) -> WorldState {
+    var world = world_with(code, PK1)
+    core::assert(world.set_balance(CALLER, CALLER_BALANCE))
+    world
+}
+
+pub(ingot) fn frame_block() -> BlockEnv {
+    var block = default_block_env()
+    block.chainid = 1
+    block.number = 1
+    block.timestamp = 0x3f4
+    block.gaslimit = 0x1c9c380
+    block.basefee = BASE_FEE
+    block.blobbasefee = 0
+    block.coinbase = COINBASE
+    block
+}
+
+pub(ingot) fn set_acc(_ world: mut WorldState, _ addr: u256, nonce: u256, balance: u256, code: MemSpan) {
+    if nonce != 0 { core::assert(world.set_nonce(addr, nonce)) }
+    if balance != 0 { core::assert(world.set_balance(addr, balance)) }
+    if code.len() != 0 { core::assert(world.set_code(address: addr, code) == OK) }
+}
+
+pub(ingot) fn run_frame_tx(_ world: own WorldState, _ raw: MemSpan, _ block: BlockEnv) -> (Evm, Receipt) {
+    transact_fixture(Config::hegota_devnet_0(), world, raw, block)
+}
+
+pub(ingot) fn transact_fixture(_ config: Config, _ world: own WorldState, _ raw: MemSpan, _ block: BlockEnv) -> (Evm, Receipt) {
+    let (request, _hash) = decode_transaction_at(fork: config.fork, raw).unwrap()
+    var evm = Evm::new(world, config)
+    var tracer = ()
+    let receipt = evm.transact(request, block, mut tracer)
+    (evm, receipt)
+}

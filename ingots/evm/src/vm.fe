@@ -1,20 +1,55 @@
-use core::{Box, MemBuffer, MemVec, Option}
+use core::{Box, MemBuffer, MemVec, Option, Result}
 use keccak::Keccak256
 use ingot::memory::{MemoryExpansion, SMALL_EXTENT, memory_expansion, copy_expansion, copy_gas, small_growth_cost}
-use ingot::gas::{StateGas, account_access, base_cost}
-use ingot::state::{StorageKey, address_word}
+use ingot::gas::{ACCOUNT_WRITE, StateGas, account_access, base_cost}
+use ingot::state::{ECDSA_DISABLED_BIT, StorageKey, address_word, indicator}
 use swisstable::SwissTable
 use core::ops::{WrappingAdd, WrappingMul, WrappingSub}
 use ingot::constants::STACK_LIMIT
-use ingot::fork::{Amsterdam, Fork, Osaka, Rules}
-use ingot::journal::Journal
+use ingot::fork::{Amsterdam, BogotaEip8298, BogotaProvisional, Fork, HegotaDevnet0, Osaka, Rules, validate_proposals}
+use ingot::frame::{
+    APPROVE_EXECUTION, APPROVE_NONE, APPROVE_PAYMENT, APPROVE_SCOPE_MASK, FRAME_MODE_ASSERT,
+    is_impure_opcode, is_system_contract, load_word_padded,
+}
+use ingot::journal::{Journal, PendingCodeEntry}
 use ingot::source::StateSource
 use ingot::transaction::Transaction
 use ingot::trace::Tracer
 use ingot::types::{BlockEnv, InputData, CallEnv, ExecutionResult, Program, default_block_env, default_call_env}
-use ingot::status::{ERR_HOST_ALLOCATION, ERR_INVALID_OPCODE, ERR_OUT_OF_GAS, ERR_RETURN_DATA_OOB, ERR_REVERT, ERR_STACK_OVERFLOW, ERR_STACK_UNDERFLOW, ERR_STATIC_WRITE, OK, exceptional}
+use ingot::status::{
+    ERR_CODE_ADOPTION,
+    ERR_SELF_DELEGATE_WITHOUT_DELEGATION,
+    ERR_SELF_DELEGATE_ZERO_ADDRESS,
+    ERR_HOST_ALLOCATION,
+    ERR_IMPURE_INSTRUCTION,
+    ERR_INVALID_OPCODE,
+    ERR_OUT_OF_GAS,
+    ERR_RETURN_DATA_OOB,
+    ERR_REVERT,
+    ERR_STACK_OVERFLOW,
+    ERR_STACK_UNDERFLOW,
+    ERR_STATIC_WRITE,
+    ERR_UNAVAILABLE,
+    OK,
+    exceptional,
+}
 use frames::Frame
-pub use frames::{CALL_DEPTH_LIMIT, begin_create, run_precompile, status_result, transfer}
+pub use frames::{CALL_DEPTH_LIMIT, ECRECOVER_VOUCH_PREFIX, begin_create, run_precompile, status_result, transfer}
+
+/// Number of bytes allocated for a boxed child frame.
+pub const fn child_frame_size() -> usize { core::size_of<Frame>() }
+
+// EIP-8141, Introspection: base charges for frame and transaction reads.
+const TXPARAM_GAS: u128 = 2
+const FRAMEPARAM_GAS: u128 = 2
+const FRAMEDATALOAD_GAS: u128 = 3
+const FRAMEDATACOPY_GAS: u128 = 3
+const HASCLAIM_GAS: u128 = 3
+// EIP-7906, Transaction Trace Opcode and Event Data Copy Opcode.
+const TXTRACE_GAS: u128 = 100
+const EVENTDATACOPY_GAS: u128 = 3
+// EIP-8298, Gas Costs: reading the current account after a valid source.
+const SETCODEFROM_CURRENT_ACCESS_GAS: u128 = 100
 
 // Charges `cost` against `gas`, or fails without charging.
 pub(ingot) fn spend(_ gas: mut u64, _ cost: u64) -> bool {
@@ -48,6 +83,14 @@ pub struct Buffers {
     pub(ingot) marks: SwissTable<u256, u8>,
     pub(ingot) warm_storage: SwissTable<StorageKey, bool>,
     pub(ingot) originals: SwissTable<StorageKey, u256>,
+    // EIP-8298: deferred pending code map, saved bytes, adopted-code flags and
+    // same-BAL-index system-call created accounts.
+    pub(ingot) pending_code: SwissTable<u256, PendingCodeEntry>,
+    pub(ingot) pending_code_bytes: MemBuffer,
+    pub(ingot) adopted_code: SwissTable<u256, bool>,
+    pub(ingot) created_earlier: SwissTable<u256, bool>,
+    // EIP-8141: frame index that paid each storage slot's outstanding state gas.
+    pub(ingot) slot_owners: SwissTable<StorageKey, usize>,
 }
 
 impl Buffers {
@@ -61,6 +104,11 @@ impl Buffers {
             marks: SwissTable<u256, u8>::empty(),
             warm_storage: SwissTable<StorageKey, bool>::empty(),
             originals: SwissTable<StorageKey, u256>::empty(),
+            pending_code: SwissTable<u256, PendingCodeEntry>::empty(),
+            pending_code_bytes: MemBuffer::empty(),
+            adopted_code: SwissTable<u256, bool>::empty(),
+            created_earlier: SwissTable<u256, bool>::empty(),
+            slot_owners: SwissTable<StorageKey, usize>::empty(),
         }
     }
 }
@@ -97,6 +145,11 @@ pub struct Vm {
     // The transaction's blob hashes, for BLOBHASH.
     blob_hashes: *u256,
     blob_count: usize,
+    // EIP-8141 pure context (PROOF frame contract verifier) and EIP-8298 creation frame flag.
+    pure: bool,
+    creates: bool,
+    // EIP-8298: the frame was entered by DELEGATECALL or CALLCODE.
+    delegated: bool,
 }
 
 impl Vm {
@@ -124,6 +177,9 @@ impl Vm {
             block: default_block_env(),
             blob_hashes: (0 as usize) as *u256,
             blob_count: 0,
+            pure: false,
+            creates: false,
+            delegated: false,
         }
     }
 
@@ -593,7 +649,34 @@ impl Vm {
             if !self.ok() || !self.charge(charge.gas as u128) || (charge.state != 0 && !self.charge_state(charge.state)) {
                 return
             }
-            if charge.refill != 0 { self.state_gas.refund(mut self.gas_remaining, charge.refill) }
+            if F::FRAME_TX && state.in_frame_tx() {
+                let current_frame = match state.frame_context() {
+                    Option::Some(ref ctx) => ctx.index,
+                    Option::None => 0,
+                }
+                if charge.refill != 0 {
+                    match state.take_slot_owner(address: self.call.address, slot, current_frame) {
+                        Result::Ok(owner) => {
+                            if owner == current_frame {
+                                self.state_gas.refund(mut self.gas_remaining, charge.refill)
+                            } else {
+                                self.fault(state.add_frame_refund(frame: owner, amount: charge.refill))
+                                if !self.ok() { return }
+                            }
+                        },
+                        Result::Err(err) => {
+                            self.fault(err)
+                            return
+                        },
+                    }
+                }
+                if charge.state != 0 {
+                    self.fault(state.set_slot_owner(address: self.call.address, slot, frame: current_frame))
+                    if !self.ok() { return }
+                }
+            } else if charge.refill != 0 {
+                self.state_gas.refund(mut self.gas_remaining, charge.refill)
+            }
             self.fault(state.storage_store(address: self.call.address, slot, value))
             if self.ok() { state.add_refund(charge.refund) }
         }
@@ -694,6 +777,348 @@ impl Vm {
         }
     }
 
+    // EIP-8298: SETCODEFROM (0xa7), deferred code adoption.
+    fn setcodefrom<F: Rules, S: StateSource>(mut self, _ state: mut Transaction<S>) {
+        if state.is_static() {
+            self.fault(ERR_STATIC_WRITE)
+            return
+        }
+        if is_system_contract<F>(self.call.address) {
+            self.fault(ERR_CODE_ADOPTION)
+            return
+        }
+        let word = self.pop()
+        if !self.ok() { return }
+        let current = address_word(self.call.address)
+        // Before any gas charge the frame must be one that may adopt: EIP-8298 refuses a frame
+        // entered by DELEGATECALL or CALLCODE.
+        let runs_own = !self.delegated
+        if !runs_own {
+            self.fault(ERR_CODE_ADOPTION)
+            return
+        }
+        let source = address_word(word)
+        let warm = state.account_is_warm(source)
+        if !self.charge((account_access<F>(warm) + F::CODE_READ) as u128) { return }
+        self.fault(state.access_account(source, warm))
+        if !self.ok() { return }
+        self.fault(state.load_code(source))
+        if !self.ok() { return }
+        let valid = state.exists(source) && state.code_size(source) > 0 && state.code(source)[0] != 0xef
+            && !state.was_created(source) && !state.was_created_earlier(source)
+        if !valid {
+            self.push(0)
+            return
+        }
+        if !self.charge(SETCODEFROM_CURRENT_ACCESS_GAS) { return }
+        self.fault(state.record_read(current))
+        if !self.ok() { return }
+        self.fault(state.load_account(current))
+        if !self.ok() { return }
+        self.fault(state.load_code(current))
+        if !self.ok() { return }
+        let source_hash = state.raw_code_hash(source)
+        let replaced = match state.pending_code_hash(current) {
+            Option::Some(hash) => hash,
+            Option::None => state.raw_code_hash(current),
+        }
+        if replaced != source_hash && !self.charge(ACCOUNT_WRITE as u128) { return }
+        self.fault(state.set_pending_code(address: current, code_hash: source_hash, source))
+        if self.ok() { self.push(1) }
+    }
+
+    // EIP-7851 at 3e077bf4: SETSELFDELEGATE (0xa7). Static check, pop, access charge (100), raw code
+    // indicator check, non-zero delegate check, write charge (9000) when the indicator differs from the
+    // pending indicator (or raw code if none is pending), record pending indicator, then exit cleanly
+    // with empty return data.
+    fn setselfdelegate<F: Rules, S: StateSource>(mut self, _ state: mut Transaction<S>) {
+        if state.is_static() {
+            self.fault(ERR_STATIC_WRITE)
+            return
+        }
+        let word = self.pop()
+        if !self.ok() { return }
+        if !self.charge(F::SETSELFDELEGATE_ACCESS_GAS as u128) { return }
+        let current = address_word(self.call.address)
+        self.fault(state.load_account(current))
+        if !self.ok() { return }
+        self.fault(state.load_code(current))
+        if !self.ok() { return }
+        let Option::Some(raw_word) = indicator(state.code(current)) else {
+            self.fault(ERR_SELF_DELEGATE_WITHOUT_DELEGATION)
+            return
+        }
+        let delegate = address_word(word)
+        if delegate == 0 {
+            self.fault(ERR_SELF_DELEGATE_ZERO_ADDRESS)
+            return
+        }
+        let next_word = delegate | ECDSA_DISABLED_BIT
+        let prior_word = state.pending_delegation_word(current).unwrap_or(default: raw_word)
+        if next_word != prior_word && !self.charge(F::SETSELFDELEGATE_WRITE_GAS as u128) { return }
+        self.fault(state.set_pending_delegation(address: current, delegate))
+        if self.ok() {
+            self.output.clear()
+            self.output_valid = true
+            self.halted = true
+        }
+    }
+
+    // EIP-8141 / EIP-8250: TXPARAM (0xb0).
+    fn txparam<F: Rules, S: StateSource>(mut self, _ state: Transaction<S>) {
+        let param = self.pop()
+        if !self.ok() || !self.charge(TXPARAM_GAS) { return }
+        match state.frame_context() {
+            Option::Some(ref ctx) => match ctx.tx_param<F>(pool: self.state_gas.reservoir, param) {
+                Option::Some(value) => self.push(value),
+                Option::None => self.fault(ERR_UNAVAILABLE),
+            },
+            Option::None => self.fault(ERR_UNAVAILABLE),
+        }
+    }
+
+    // EIP-8141: FRAMEDATALOAD (0xb1).
+    fn framedataload<S: StateSource>(mut self, _ state: Transaction<S>) {
+        if !self.holds(2) { return }
+        let offset = self.take()
+        let index = self.take()
+        if !self.charge(FRAMEDATALOAD_GAS) { return }
+        match state.frame_context() {
+            Option::Some(ref ctx) => match ctx.frame_data_index(index) {
+                Option::Some(idx) => self.push(load_word_padded(ctx.tx.frames[idx].data.span(), offset)),
+                Option::None => self.fault(ERR_UNAVAILABLE),
+            },
+            Option::None => self.fault(ERR_UNAVAILABLE),
+        }
+    }
+
+    // EIP-8141: FRAMEDATACOPY (0xb2).
+    fn framedatacopy<S: StateSource>(mut self, _ state: Transaction<S>) {
+        if !self.holds(4) { return }
+        let dest = self.take()
+        let offset = self.take()
+        let len = self.take()
+        let index = self.take()
+        let plan = match memory_expansion(current: self.memory_size, offset: dest, len) {
+            Option::Some(plan) => plan,
+            Option::None => {
+                self.fault(ERR_OUT_OF_GAS)
+                return
+            },
+        }
+        let copy_cost = match copy_gas(len) {
+            Option::Some(cost) => cost,
+            Option::None => {
+                self.fault(ERR_OUT_OF_GAS)
+                return
+            },
+        }
+        if !self.charge(FRAMEDATACOPY_GAS + plan.gas as u128 + copy_cost as u128) { return }
+        let Option::Some(ref ctx) = state.frame_context() else {
+            self.fault(ERR_UNAVAILABLE)
+            return
+        }
+        let Option::Some(idx) = ctx.frame_data_index(index) else {
+            self.fault(ERR_UNAVAILABLE)
+            return
+        }
+        if !self.expand_memory(plan.size) || len == 0 { return }
+        let data = ctx.tx.frames[idx].data.span()
+        let count: u64 = len.downcast_unchecked()
+        let start: u64 = dest.downcast_unchecked()
+        let available: u256 = if offset < data.len() as u256 { data.len() as u256 - offset } else { 0 }
+        let copied: u64 = if (count as u256) < available { count } else { available.downcast_unchecked() }
+        if copied != 0 {
+            self.memory.slice(offset: start.downcast_truncate(), len: copied.downcast_truncate())
+                .copy_from(data.slice(offset: offset.downcast_unchecked(), len: copied.downcast_truncate()))
+        }
+        self.zero_memory(from: start + copied, to: start + count)
+    }
+
+    // EIP-8141: FRAMEPARAM (0xb3).
+    fn frameparam<S: StateSource>(mut self, _ state: Transaction<S>) {
+        if !self.holds(2) { return }
+        let index = self.take()
+        let param = self.take()
+        if !self.charge(FRAMEPARAM_GAS) { return }
+        match state.frame_context() {
+            Option::Some(ref ctx) => match ctx.frame_param(index, param, refunds: state.frame_refunds()) {
+                Option::Some(value) => self.push(value),
+                Option::None => self.fault(ERR_UNAVAILABLE),
+            },
+            Option::None => self.fault(ERR_UNAVAILABLE),
+        }
+    }
+
+    // EIP-8141: HASCLAIM (0xb4).
+    fn hasclaim<S: StateSource>(mut self, _ state: Transaction<S>) {
+        if !self.holds(3) { return }
+        let verifier = self.take()
+        let key = self.take()
+        let message = self.take()
+        if !self.charge(HASCLAIM_GAS) { return }
+        match state.frame_context() {
+            Option::Some(ref ctx) => self.push_bool(ctx.has_claim(verifier, key, message)),
+            Option::None => self.fault(ERR_UNAVAILABLE),
+        }
+    }
+
+    // EIP-7906: TXTRACE (0xb6). Pops param then index; 100 gas; halts outside ASSERT.
+    fn txtrace<S: StateSource>(mut self, _ state: mut Transaction<S>) {
+        if !self.holds(2) { return }
+        let param = self.take()
+        let index = self.take()
+        if !self.charge(TXTRACE_GAS) { return }
+        match state.tx_trace(param, index) {
+            Result::Ok(Option::Some(value)) => self.push(value),
+            Result::Ok(Option::None) => self.fault(ERR_UNAVAILABLE),
+            Result::Err(err) => self.fault(err),
+        }
+    }
+
+    // EIP-7906: EVENTDATACOPY (0xb7). Pops index, start, offset, size; halts outside ASSERT
+    // or if offset + size > event.data.len (even when size == 0).
+    fn eventdatacopy<S: StateSource>(mut self, _ state: Transaction<S>) {
+        if !self.holds(4) { return }
+        let index = self.take()
+        let start = self.take()
+        let offset = self.take()
+        let size = self.take()
+        let plan = match memory_expansion(current: self.memory_size, offset: start, len: size) {
+            Option::Some(plan) => plan,
+            Option::None => {
+                self.fault(ERR_OUT_OF_GAS)
+                return
+            },
+        }
+        let copy_cost = match copy_gas(size) {
+            Option::Some(cost) => cost,
+            Option::None => {
+                self.fault(ERR_OUT_OF_GAS)
+                return
+            },
+        }
+        if !self.charge(EVENTDATACOPY_GAS + plan.gas as u128 + copy_cost as u128) { return }
+        let Option::Some(ref ctx) = state.frame_context() else {
+            self.fault(ERR_UNAVAILABLE)
+            return
+        }
+        if !ctx.in_assert_frame() {
+            self.fault(ERR_UNAVAILABLE)
+            return
+        }
+        if index >= ctx.events.len() as u256 {
+            self.fault(ERR_UNAVAILABLE)
+            return
+        }
+        let data = ctx.events.payload(index.downcast_unchecked())
+        let data_len = data.len() as u256
+        if offset > data_len || size > data_len - offset {
+            self.fault(ERR_UNAVAILABLE)
+            return
+        }
+        if !self.expand_memory(plan.size) || size == 0 { return }
+        let dest: usize = start.downcast_unchecked()
+        let src: usize = offset.downcast_unchecked()
+        let count: usize = size.downcast_unchecked()
+        self.memory.slice(offset: dest, len: count).copy_from(data.slice(offset: src, len: count))
+    }
+
+    // EIP-8141: APPROVE (0xaa). Approves execution, payment or both, then stops
+    // like RETURN; a refused approval reverts with empty output keeping gas.
+    fn approve<F: Rules, S: StateSource>(mut self, _ state: mut Transaction<S>) {
+        if !self.holds(3) { return }
+        let start = self.take()
+        let size = self.take()
+        let scope = self.take()
+        let plan = match self.plan_memory(offset: start, len: size, copying: false) {
+            Option::Some(plan) => plan,
+            Option::None => return,
+        }
+        if !self.expand_memory(plan.size) { return }
+        let (has_frame, frame_mode, tx_sender, max_cost, frame_target, frame_flags) = match state.frame_context() {
+            Option::Some(ref ctx) => if ctx.index < ctx.tx.frames.len() {
+                let frame = ref ctx.tx.frames[ctx.index]
+                (true, frame.mode, address_word(ctx.tx.sender), ctx.max_cost,
+                 frame.resolve_target(sender: ctx.tx.sender), frame.flags)
+            } else {
+                (false, 0, 0, 0, 0, 0)
+            },
+            Option::None => (false, 0, 0, 0, 0, 0),
+        }
+        if !has_frame {
+            self.fault(ERR_UNAVAILABLE)
+            return
+        }
+        // EIP-7906: an ASSERT frame writes nothing, so APPROVE halts exceptionally.
+        if F::TX_ASSERTIONS && frame_mode == FRAME_MODE_ASSERT {
+            self.fault(ERR_STATIC_WRITE)
+            return
+        }
+        // Refused approval reverts keeping remaining gas and empty output.
+        if address_word(self.call.address) != frame_target || scope > APPROVE_SCOPE_MASK as u256 {
+            self.output.clear()
+            self.output_valid = true
+            self.status = ERR_REVERT
+            self.halted = true
+            return
+        }
+        let sc: u8 = scope.downcast_unchecked()
+        let payment = sc & APPROVE_PAYMENT != APPROVE_NONE
+        let execution = sc & APPROVE_EXECUTION != APPROVE_NONE
+        if payment {
+            self.fault(state.load_account(frame_target))
+            if !self.ok() { return }
+        }
+        let refused = sc == APPROVE_NONE
+            || (payment && frame_flags & APPROVE_PAYMENT == APPROVE_NONE)
+            || (execution && frame_flags & APPROVE_EXECUTION == APPROVE_NONE)
+            || (execution && (state.sender_approved() || frame_target != tx_sender))
+            || (payment && (state.payer().is_some() || !(state.sender_approved() || execution)
+                || state.balance(frame_target) < max_cost))
+        if refused {
+            self.output.clear()
+            self.output_valid = true
+            self.status = ERR_REVERT
+            self.halted = true
+            return
+        }
+        let approval = if payment {
+            match state.frame_payment<F>(sender: tx_sender, state_budget: self.state_gas.reservoir) {
+                Result::Ok(Option::Some(approval)) => Option::Some(approval),
+                Result::Ok(Option::None) => {
+                    self.fault(ERR_OUT_OF_GAS)
+                    return
+                },
+                Result::Err(err) => {
+                    self.fault(err)
+                    return
+                },
+            }
+        } else {
+            Option::None
+        }
+        if execution {
+            self.fault(state.set_sender_approved())
+            if !self.ok() { return }
+        }
+        if let Option::Some(approval) = approval {
+            if approval.state_gas != 0 && !self.charge_state(approval.state_gas) { return }
+            self.fault(state.approve_payment_for_frame(approval, sender: tx_sender, payer: frame_target, max_cost))
+            if !self.ok() { return }
+        }
+        let count: usize = size.downcast_unchecked()
+        if !self.output.try_resize(count) {
+            self.fault(ERR_HOST_ALLOCATION)
+            return
+        }
+        if count != 0 {
+            self.output.span().copy_from(self.memory.slice(offset: start.downcast_unchecked(), len: count))
+        }
+        self.output_valid = true
+        self.halted = true
+    }
+
     fn run_until_child<F: Rules, S: StateSource, T: Tracer>(mut self, _ program: Program, _ calldata: InputData,
                                   _ state: mut Transaction<S>, depth: usize, _ tracer: mut T) -> Option<Box<Frame>> {
         // Pushes skip the capacity check, so the stack holds its limit first.
@@ -715,6 +1140,7 @@ impl Vm {
         self.calldata_len = calldata.len()
         self.blob_hashes = state.blob_hash_ptr()
         self.blob_count = state.blob_count()
+        self.pure = F::FRAME_TX && state.is_pure()
         var pc = self.pc
         var gas = self.gas_remaining
         if self.ok() {
@@ -731,6 +1157,11 @@ impl Vm {
                 let op = unsafe { code.read_be_unchecked<u8>(pc) } as i32
                 // `pc` stays within the code and its padding, far from overflow.
                 pc = pc.wrapping_add(1)
+                // EIP-8141 pure context: reject valid impure opcodes before gas or pops.
+                if F::FRAME_TX && self.pure && is_impure_opcode<F>(op) {
+                    self.fault(ERR_IMPURE_INSTRUCTION)
+                    break
+                }
                 match op {
                     // The rest charge their base cost from the table and dispatch
                     // again; those that call out charge more through `self`.
@@ -829,6 +1260,92 @@ impl Vm {
                             gas = self.gas_remaining
                             if !self.ok() { break }
                         },
+                        0xa7 => if F::SETCODEFROM {
+                            self.gas_remaining = gas
+                            self.setcodefrom<F>(mut state)
+                            gas = self.gas_remaining
+                            if !self.ok() { break }
+                        } else if F::SETSELFDELEGATE {
+                            self.gas_remaining = gas
+                            self.setselfdelegate<F>(mut state)
+                            gas = self.gas_remaining
+                            break
+                        } else {
+                            self.fault(ERR_INVALID_OPCODE)
+                            break
+                        },
+                        0xaa => if F::FRAME_TX {
+                            self.gas_remaining = gas
+                            self.approve<F>(mut state)
+                            gas = self.gas_remaining
+                            break
+                        } else {
+                            self.fault(ERR_INVALID_OPCODE)
+                            break
+                        },
+                        0xb0 => if F::FRAME_TX {
+                            self.gas_remaining = gas
+                            self.txparam<F>(state)
+                            gas = self.gas_remaining
+                            if !self.ok() { break }
+                        } else {
+                            self.fault(ERR_INVALID_OPCODE)
+                            break
+                        },
+                        0xb1 => if F::FRAME_TX {
+                            self.gas_remaining = gas
+                            self.framedataload(state)
+                            gas = self.gas_remaining
+                            if !self.ok() { break }
+                        } else {
+                            self.fault(ERR_INVALID_OPCODE)
+                            break
+                        },
+                        0xb2 => if F::FRAME_TX {
+                            self.gas_remaining = gas
+                            self.framedatacopy(state)
+                            gas = self.gas_remaining
+                            if !self.ok() { break }
+                        } else {
+                            self.fault(ERR_INVALID_OPCODE)
+                            break
+                        },
+                        0xb3 => if F::FRAME_TX {
+                            self.gas_remaining = gas
+                            self.frameparam(state)
+                            gas = self.gas_remaining
+                            if !self.ok() { break }
+                        } else {
+                            self.fault(ERR_INVALID_OPCODE)
+                            break
+                        },
+                        0xb4 => if F::FRAME_TX {
+                            self.gas_remaining = gas
+                            self.hasclaim(state)
+                            gas = self.gas_remaining
+                            if !self.ok() { break }
+                        } else {
+                            self.fault(ERR_INVALID_OPCODE)
+                            break
+                        },
+                        0xb6 => if F::TX_ASSERTIONS {
+                            self.gas_remaining = gas
+                            self.txtrace(mut state)
+                            gas = self.gas_remaining
+                            if !self.ok() { break }
+                        } else {
+                            self.fault(ERR_INVALID_OPCODE)
+                            break
+                        },
+                        0xb7 => if F::TX_ASSERTIONS {
+                            self.gas_remaining = gas
+                            self.eventdatacopy(state)
+                            gas = self.gas_remaining
+                            if !self.ok() { break }
+                        } else {
+                            self.fault(ERR_INVALID_OPCODE)
+                            break
+                        },
                         0xf3 => {
                             self.gas_remaining = gas
                             self.finish_from_memory(OK)
@@ -887,6 +1404,9 @@ impl Vm {
         match state.config().fork {
             Fork::Osaka => self.run_root<Osaka>(program, calldata, call, block, mut state, mut tracer, creates: false),
             Fork::Amsterdam => self.run_root<Amsterdam>(program, calldata, call, block, mut state, mut tracer, creates: false),
+            Fork::HegotaDevnet0 => self.run_root<HegotaDevnet0>(program, calldata, call, block, mut state, mut tracer, creates: false),
+            Fork::BogotaEip8298 => self.run_root<BogotaEip8298>(program, calldata, call, block, mut state, mut tracer, creates: false),
+            Fork::BogotaProvisional => self.run_root<BogotaProvisional>(program, calldata, call, block, mut state, mut tracer, creates: false),
         }
     }
 
@@ -897,7 +1417,10 @@ impl Vm {
     pub(ingot) fn run_root<F: Rules, S: StateSource, T: Tracer>(mut self, _ program: Program, _ calldata: InputData,
                            _ call: CallEnv, _ block: BlockEnv, _ state: mut Transaction<S>, _ tracer: mut T,
                            creates: bool) {
+        validate_proposals<F>()
         self.adopt(mut state.buffers())
+        self.creates = creates
+        self.delegated = false
         if program.status != OK || calldata.status != OK {
             self.fault(if program.status != OK { program.status } else { calldata.status })
             return
@@ -911,6 +1434,7 @@ impl Vm {
             Option::None => {},
         }
         if creates && self.status == OK { self.deposit_code<F>(address: call.address, mut state) }
+        if (F::SETCODEFROM || F::SETSELFDELEGATE) && self.status == OK { self.fault(state.write_pending_code<F>()) }
         if self.status == OK {
             state.commit(checkpoint)
             self.refund_delta = state.refund() - refund_before

@@ -40,8 +40,8 @@ encodings and gas.
 
 ## Building
 
-fevm needs Fe master `792a9c0c0`
-([argotorg/fe#2070](https://github.com/argotorg/fe/pull/2070)) with its pinned
+fevm needs Fe master `c7224f72a`
+([argotorg/fe#2129](https://github.com/argotorg/fe/pull/2129)) with its pinned
 Sonatina and Rust 1.99.0.
 [`native/toolchain.json`](native/toolchain.json) records the revisions and lock
 hash, and bootstrap builds that compiler. Native hosts are x86_64 Linux and
@@ -54,9 +54,9 @@ native/out/toolchain/bin/fe build . --backend native --ingot fevm -O 2 --out-dir
 
 ## CLI
 
-`fevm [--fork osaka|amsterdam] <hex-bytecode> [hex-calldata]` runs the code
-once in an empty world with default call and block values, by the rules of
-the fork it names (Osaka without `--fork`). It prints the returned bytes, or
+`fevm [--fork osaka|amsterdam|bogota[+EIP|-EIP]...] <hex-bytecode> [hex-calldata]`
+runs the code once in an empty world with default call and block values, by
+the rules of the fork or pin it names (Osaka without `--fork`). It prints the returned bytes, or
 the top of the stack as a 32-byte word, or `empty`. On failure it prints the
 status name (`revert` with the revert data) and exits with the status code.
 
@@ -74,6 +74,23 @@ block values, account and storage writes and reads, transactions that commit
 or only simulate, snapshots and reverts. It is how programs not written in Fe
 use fevm; [`native/client`](native/client/README.md) has a Rust client and
 the protocol.
+
+### Bogota proposals
+
+`bogota` enables the hegota-devnet-0 proposals. Use `+EIP` to add a proposal
+and `-EIP` to remove one. The resulting set must match a compiled rule set.
+
+```sh
+./out/fevm --fork bogota 0x00
+./out/fevm --fork bogota+7906 0x00       # Reports the built rule sets.
+./out/fevm --fork bogota-7851+8298 0x00
+```
+
+| Built rule set | Alias |
+|---|---|
+| `bogota` | `hegota-devnet-0` |
+| `bogota-7851+8298` | `bogota-eip8298` |
+| `bogota+4758+7906+8250+8253+8272` | `bogota-provisional` |
 
 ## Library
 
@@ -328,8 +345,8 @@ block used. It uses no file, process, network or clock.
 
 ### Forks
 
-The fork is a type. `Rules` gives a fork's rules as constants, each defined
-once from the fork it begins in, so a fork is one line:
+`Rules` gives each fork's rules as associated constants. Osaka and Amsterdam
+select their defaults through `FORK`.
 
 ```fe
 pub trait Rules {
@@ -351,6 +368,42 @@ compiles to its own interpreter, with its rules folded into its code: Osaka's
 dispatch table sends SLOTNUM and DUPN to the invalid opcode path, and its code
 has no state gas in it. A host may switch forks between transactions; the
 world and the `Evm`'s allocations are the same for every fork.
+
+#### Pins
+
+Each pin after Amsterdam names a set of proposal revisions. In
+`ingots/evm/src/fork.fe`, each `Proposal` implementation declares the rules and
+resources of one revision. The pin lists those types over the Amsterdam base
+and supplies its selector through `AmsterdamAt`.
+
+```fe
+pub type HegotaDevnet0 =
+    With<Eip8141At4ac9c0fd, With<Eip7851At3e077bf4, With<Eip8151At78597b80, With<Eip8483At05c188b0,
+    AmsterdamAt<{Fork::HegotaDevnet0}>>>>>
+```
+
+`With` takes the union of enabled switches and resource claims. Two revisions
+cannot claim the same opcode, transaction type, execution request type, address
+or EIP number. Nonzero settings for the same scalar must agree. The
+interpreter checks those constraints during compile-time evaluation. For
+example, composing EIP-7851 and EIP-8298 fails because both claim opcode `0xa7`.
+The standalone [negative example](compile-fail/proposal-opcode-conflict) shows
+the compiler error.
+
+To pin a different revision, add its `Proposal` implementation and list it in
+the new pin. The interpreter reads the resulting `Rules` constants, such as
+`FRAME_TX`, `SETSELFDELEGATE` and the registration contract addresses.
+
+| Pin | Proposals | Selector (`--fork`, session and case byte) |
+|---|---|---|
+| `HegotaDevnet0` | the execution scope of hegota-devnet-0: EIP-8141 (4ac9c0fd), EIP-7851 (3e077bf4), EIP-8151 (78597b80), EIP-8483 (05c188b0 / sys-asm#60 e00c527) | `hegota-devnet-0`, 2 |
+| `BogotaEip8298` | `HegotaDevnet0` with EIP-8298 (SETCODEFROM, 43032fdb) in place of EIP-7851 | `bogota-eip8298`, 3 |
+| `BogotaProvisional` | `HegotaDevnet0` with EIP-7906, EIP-8250, EIP-4758, EIP-8253 and EIP-8272 | `bogota-provisional`, 4 |
+
+The session and case bytes 0 and 1 are Osaka and Amsterdam.
+
+`ingots/evm/src/frame.fe` holds the encoding of a frame transaction, which is RLP with keccak256,
+behind `FrameTx::decode`, `encode`, `sig_hash` and `tx_hash`.
 
 ### Tracing
 
@@ -427,6 +480,40 @@ a build of `fevm_tools`, the session client's tests and the arithmetic matrix
 separate; the 25 state tests of each fork it does not count have malformed
 signatures, which fevm, given a recovered sender, never sees. [Benchmarks](native/bench/README.md) time the
 evm-benchmarks state tests against revm and evmone.
+
+### Frame transaction test facilities
+
+Tests of EIP-8141 frame transactions have three helpers, exercised by
+`ingots/chain/src/frame_sdk_tests.fe`:
+
+- `FrameTxBuilder` (`fevm::frame_builder`) builds a type 0x06 transaction frame
+  by frame, gives its signature hash, signs a secp256k1 proof frame with the
+  fixed test key (private key 1, address `PRIV1_ADDRESS`) and encodes it with the
+  `HegotaDevnet0` rules. It does not build keyed-nonce transactions. An ASSERT frame
+  (`assert_frame`, `BogotaProvisional` only) cannot be encoded; such a
+  transaction runs through `TxRequest::frame(builder.into_tx())`.
+- `ProofVerifiers` is the check behind protocol verifier 0x81a3 (leanSPHINCS).
+  A new `Evm` rejects every proof. A test opts in with
+  `evm.set_proof_verifiers(...)` after recording claims with
+  `accept_leansphincs(key, message, signature)`. This is a test oracle: it
+  accepts exactly the recorded `(key, message, keccak256(signature))` and does
+  not verify a signature.
+- `ingot::artifacts` holds compiled contracts as hex with the source, compiler
+  commit, build command, length and keccak256 of each. Fe has no compile-time
+  file inclusion, and these tests avoid runtime filesystem dependencies.
+  Refresh an artifact by replacing its bytes, length and hash.
+
+`ingots/chain/src/pq_wallet_tests.fe` runs `PqWallet` in self-paid and sponsored
+frame transactions, through its entry checks, and in an ordinary transaction.
+It covers Fe, classic Solidity with the frame library or native `tx` members,
+and Core Solidity with its typed frame library. The classic Solidity fixtures
+cover the IR and legacy code generators. The Core Solidity fixtures cover
+Sonatina O2 and optimized Yul, including their dispatcher errors.
+
+Each build keeps its own bytecode-derived gas expectations. The suite also
+exercises each language's earlier sample account and uses the proof oracle
+described above. The [embedded artifacts](ingots/chain/src/artifacts/) record
+the source and compiler used to produce the bytecode.
 
 ## License
 

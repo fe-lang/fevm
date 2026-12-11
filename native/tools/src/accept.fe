@@ -107,6 +107,17 @@ impl Stage {
     }
 }
 
+// The tested workspace ingots, run in separate processes so peak compiler
+// memory stays bounded on 16 GiB CI runners.
+const TEST_INGOTS: [(String<16>, String<31>); 6] = [
+    ("rlp", "ingots/rlp"),
+    ("precompiles", "ingots/precompiles"),
+    ("evm", "ingots/evm"),
+    ("chain", "ingots/chain"),
+    ("conformance", "native/conformance/driver"),
+    ("tools", "native/tools"),
+]
+
 // The acceptance stages, in order.
 fn stages(
     compiler: MemSpan,
@@ -117,19 +128,22 @@ fn stages(
     build_timeout: Option<u64>,
 ) -> MemVec<Stage> {
     var stages = MemVec::new()
+    stages.push(Stage::new("workspace-check", compiler).arg("check").arg("--backend").arg("native").arg("."))
     for level in [0 as u8, 1, 2] {
-        stages
-            .push(
-                Stage::new(format!("workspace-O", level), compiler)
-                    .arg("test")
-                    .arg("--backend")
-                    .arg("native")
-                    .arg("--jobs")
-                    .arg(jobs)
-                    .arg("-O")
-                    .arg(level)
-                    .arg("."),
-            )
+        for (name, path) in TEST_INGOTS {
+            stages
+                .push(
+                    Stage::new(format!("test-", name, "-O", level), compiler)
+                        .arg("test")
+                        .arg("--backend")
+                        .arg("native")
+                        .arg("--jobs")
+                        .arg(jobs)
+                        .arg("-O")
+                        .arg(level)
+                        .arg(path),
+                )
+        }
     }
     stages
         .push(
@@ -400,9 +414,25 @@ fn test_stages(check_only: bool, build_timeout: Option<u64>) -> MemVec<Stage> {
 fn stages_run_in_order() {
     let stages = test_stages(check_only: false, build_timeout: Option::None)
     let names = [
-        "workspace-O0",
-        "workspace-O1",
-        "workspace-O2",
+        "workspace-check",
+        "test-rlp-O0",
+        "test-precompiles-O0",
+        "test-evm-O0",
+        "test-chain-O0",
+        "test-conformance-O0",
+        "test-tools-O0",
+        "test-rlp-O1",
+        "test-precompiles-O1",
+        "test-evm-O1",
+        "test-chain-O1",
+        "test-conformance-O1",
+        "test-tools-O1",
+        "test-rlp-O2",
+        "test-precompiles-O2",
+        "test-evm-O2",
+        "test-chain-O2",
+        "test-conformance-O2",
+        "test-tools-O2",
         "cli-smoke",
         "osaka-frames",
         "osaka-state",
@@ -410,8 +440,8 @@ fn stages_run_in_order() {
         "session",
         "arithmetic",
     ]
-    assert!(stages.len() == 9)
-    for i in 0 .. 9 {
+    assert!(stages.len() == 25)
+    for i in 0 .. 25 {
         assert!(stages[i].name.span() == format!(names[i]).span())
     }
 }
@@ -420,10 +450,13 @@ fn stages_run_in_order() {
 fn workspace_stages_run_at_each_level() {
     let stages = test_stages(check_only: false, build_timeout: Option::None)
     let jobs = format!("4")
-    for (i, level) in [(0 as usize, "0"), (1, "1"), (2, "2")] {
+    for (level_idx, level) in [(0 as usize, "0"), (1, "1"), (2, "2")] {
         let level = format!(level)
-        assert!(has_option(stages[i], "-O", level.span()))
-        assert!(has_option(stages[i], "--jobs", jobs.span()))
+        for ingot_idx in 0 .. TEST_INGOTS.len() {
+            let stage_idx = 1 + level_idx * TEST_INGOTS.len() + ingot_idx
+            assert!(has_option(stages[stage_idx], "-O", level.span()))
+            assert!(has_option(stages[stage_idx], "--jobs", jobs.span()))
+        }
     }
 }
 
@@ -440,7 +473,7 @@ fn build_timeout_reaches_the_runners_that_build() {
             ),
         )
     }
-    for stage in ["workspace-O0", "tools", "arithmetic"] {
+    for stage in ["workspace-check", "test-evm-O0", "tools", "arithmetic"] {
         assert!(
             !has_flag(named_stage(stages, format!(stage)), "--build-timeout"),
         )

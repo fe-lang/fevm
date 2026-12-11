@@ -1,0 +1,74 @@
+// Assembles the exact push widths used by interpreter tests.
+use core::MemBuffer
+use super::helpers::push_byte
+
+pub(ingot) const OP_STOP: u8 = 0x00
+pub(ingot) const OP_ADD: u8 = 0x01
+pub(ingot) const OP_SUB: u8 = 0x03
+pub(ingot) const OP_EQ: u8 = 0x14
+pub(ingot) const OP_SHL: u8 = 0x1b
+pub(ingot) const OP_SHR: u8 = 0x1c
+pub(ingot) const OP_ORIGIN: u8 = 0x32
+pub(ingot) const OP_CALLER: u8 = 0x33
+pub(ingot) const OP_CALLDATALOAD: u8 = 0x35
+pub(ingot) const OP_CALLDATACOPY: u8 = 0x37
+pub(ingot) const OP_EXTCODESIZE: u8 = 0x3b
+pub(ingot) const OP_RETURNDATASIZE: u8 = 0x3d
+pub(ingot) const OP_POP: u8 = 0x50
+pub(ingot) const OP_MLOAD: u8 = 0x51
+pub(ingot) const OP_MSTORE: u8 = 0x52
+pub(ingot) const OP_SLOAD: u8 = 0x54
+pub(ingot) const OP_SSTORE: u8 = 0x55
+pub(ingot) const OP_JUMPI: u8 = 0x57
+pub(ingot) const OP_GAS: u8 = 0x5a
+pub(ingot) const OP_JUMPDEST: u8 = 0x5b
+pub(ingot) const OP_TLOAD: u8 = 0x5c
+pub(ingot) const OP_PUSH0: u8 = 0x5f
+pub(ingot) const OP_DUP1: u8 = 0x80
+pub(ingot) const OP_SWAP1: u8 = 0x90
+pub(ingot) const OP_LOG0: u8 = 0xa0
+pub(ingot) const OP_LOG2: u8 = 0xa2
+pub(ingot) const OP_LOG4: u8 = 0xa4
+pub(ingot) const OP_SETSELFDELEGATE: u8 = 0xa7
+pub(ingot) const OP_APPROVE: u8 = 0xaa
+pub(ingot) const OP_TXPARAM: u8 = 0xb0
+pub(ingot) const OP_FRAMEDATALOAD: u8 = 0xb1
+pub(ingot) const OP_FRAMEDATACOPY: u8 = 0xb2
+pub(ingot) const OP_FRAMEPARAM: u8 = 0xb3
+pub(ingot) const OP_HASCLAIM: u8 = 0xb4
+pub(ingot) const OP_TXTRACE: u8 = 0xb6
+pub(ingot) const OP_CREATE: u8 = 0xf0
+pub(ingot) const OP_RETURN: u8 = 0xf3
+pub(ingot) const OP_STATICCALL: u8 = 0xfa
+pub(ingot) const OP_REVERT: u8 = 0xfd
+
+pub(ingot) struct Asm { code: MemBuffer }
+
+impl Asm {
+    pub(ingot) fn new() -> Self { Asm { code: MemBuffer::empty() } }
+
+    pub(ingot) fn op(var own self, _ opcode: u8) -> Self {
+        push_byte(mut self.code, opcode)
+        self
+    }
+
+    pub(ingot) fn push(var own self, width: usize, value: u256) -> Self {
+        core::assert(width > 0 && width <= 32)
+        core::assert(width == 32 || value >> ((width * 8) as u256) == 0)
+        push_byte(mut self.code, OP_PUSH0 + width.downcast_unchecked())
+        for i in 0..width {
+            let shift = ((width - i - 1) * 8) as u256
+            push_byte(mut self.code, (value >> shift).downcast_truncate())
+        }
+        self
+    }
+
+    pub(ingot) fn bytes(own self) -> MemBuffer { self.code }
+
+    pub(ingot) fn array<const N: usize>(self) -> [u8; N] {
+        core::assert(self.code.len() == N)
+        var result: [u8; N] = [0; N]
+        for i in 0..N { result[i] = self.code[i] }
+        result
+    }
+}

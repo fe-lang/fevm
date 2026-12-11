@@ -1,0 +1,161 @@
+// Exercise the compiled Fe and Core Solidity selector accounts with the same signed transactions.
+use ingot::artifacts::wire::{proved_selector_transaction, unproved_selector_transaction}
+use core::{MemSpan, MemBuffer, Option}
+use fevm::{BlockEnv, HegotaDevnet0, Config, Evm, FrameTx, InputData, Receipt, TxEnv, TxRequest, WorldState}
+use fevm::frame::{FRAME_STATUS_SUCCESS}
+use fevm::gas::STORAGE_SET
+use fevm::processor::TX_FEE_MARKET
+use fevm::status::{ERR_UNAVAILABLE, INVALID_VERIFY_FRAME, OK, VALID}
+use fevm::testing::TEST_COINBASE as COINBASE
+use ingot::artifacts::{frame_e2e_account_fe, solcore_frame_account_sonatina, solcore_frame_account_yul}
+use ingot::test_support::{frame_block, run_frame_tx}
+use std::text::decode_hex
+
+const ACCOUNT: u256 = 0xacc0
+// keccak256 of the elided payload of the transaction with the PROOF frame, by `cast keccak`.
+const SIG_HASH_PROOF_TX: u256 = 0xa825a7baeb9aaded1af99a7a792881f8ed14ce86b87defdef50d631885ae018b
+const RECORD_SELECTOR: u256 = 0x266cf109
+const ACCOUNT_BALANCE: u256 = 0x3b9aca00
+const BASE_FEE: u256 = 10
+const PRIORITY_FEE: u256 = 2
+
+struct SelectorAccountBuild {
+    code: MemBuffer,
+    block: BlockEnv,
+    validate_gas: u64,
+    record_gas: u64,
+}
+
+fn selector_account(_ code: own MemBuffer, blob_base_fee: u256, validate_gas: u64, record_gas: u64) -> SelectorAccountBuild {
+    var block = frame_block()
+    block.blobbasefee = blob_base_fee
+    SelectorAccountBuild { code, block, validate_gas, record_gas }
+}
+
+fn world_with_account(_ build: ref SelectorAccountBuild) -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_balance(ACCOUNT, ACCOUNT_BALANCE))
+    core::assert(world.set_code(address: ACCOUNT, code: build.code.span()) == OK)
+    world
+}
+
+fn fe_selector_account() -> SelectorAccountBuild {
+    selector_account(frame_e2e_account_fe(), blob_base_fee: 0, validate_gas: 265, record_gas: 24397)
+}
+
+fn solcore_sonatina_selector_account() -> SelectorAccountBuild {
+    selector_account(solcore_frame_account_sonatina(), blob_base_fee: 1, validate_gas: 299, record_gas: 24538)
+}
+
+fn solcore_yul_selector_account() -> SelectorAccountBuild {
+    selector_account(solcore_frame_account_yul(), blob_base_fee: 1, validate_gas: 2992, record_gas: 28571)
+}
+
+// Settlement: payment approval adds one to the nonce of the account, which pays the base fee 10
+// and the priority fee 2 per unit of gas used; the coinbase gets the priority fee. Nothing else is
+// paid. The frame gas figures are those derived in the header.
+fn check_proved_run(_ build: ref SelectorAccountBuild) {
+    let world = world_with_account(build)
+    let raw = proved_selector_transaction()
+    // The signature hash of the codec equals the one computed outside fevm.
+    let decoded = FrameTx::decode<HegotaDevnet0>(raw.span()).unwrap()
+    core::assert(decoded.sig_hash<HegotaDevnet0>().unwrap() == SIG_HASH_PROOF_TX)
+
+    let (evm, rc) = run_frame_tx(world, raw.span(), build.block)
+    core::assert(rc.invalid == VALID)
+    core::assert(rc.payer == Option::Some(ACCOUNT))
+    core::assert(rc.frame_receipts.len() == 3)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[0].execution_gas == 3100)
+    core::assert(rc.frame_receipts[1].execution_gas == build.validate_gas)
+    core::assert(rc.frame_receipts[2].execution_gas == build.record_gas)
+    core::assert(rc.frame_receipts[0].state_gas == 0)
+    core::assert(rc.frame_receipts[1].state_gas == 0)
+    core::assert(rc.frame_receipts[2].state_gas == 2 * STORAGE_SET)
+    core::assert(evm.world().nonce(ACCOUNT) == 1)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == 3)
+    core::assert(evm.world().storage_load(ACCOUNT, 1) == RECORD_SELECTOR << 224)
+    let used = rc.gas_used as u256
+    core::assert(used > 195840)
+    core::assert(evm.world().balance(ACCOUNT) == ACCOUNT_BALANCE - used * (BASE_FEE + PRIORITY_FEE))
+    core::assert(evm.world().balance(COINBASE) == used * PRIORITY_FEE)
+}
+
+// Without a PROOF frame HASCLAIM is false, so validate() takes its revert. A VERIFY frame that
+// does not succeed makes the transaction invalid (Lean FrameProcess.runFrames, `verifyFailed`;
+// fevm `INVALID_VERIFY_FRAME`), and an invalid transaction changes no state and has no payer or
+// frame receipts.
+fn check_unproved_run(_ build: ref SelectorAccountBuild) {
+    let world = world_with_account(build)
+    let raw = unproved_selector_transaction()
+    let (evm, rc) = run_frame_tx(world, raw.span(), build.block)
+    core::assert(rc.invalid == INVALID_VERIFY_FRAME)
+    core::assert(rc.payer.is_none())
+    core::assert(rc.frame_receipts.len() == 0)
+    core::assert(evm.world().nonce(ACCOUNT) == 0)
+    core::assert(evm.world().balance(ACCOUNT) == ACCOUNT_BALANCE)
+    core::assert(evm.world().balance(COINBASE) == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 1) == 0)
+}
+
+fn call_account(_ evm: mut Evm, nonce: u256, _ data: MemSpan, _ block: BlockEnv) -> Receipt {
+    let env = TxEnv {
+        kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender: 0x1000, to: ACCOUNT, creates: false, nonce,
+        gas_limit: 200_000, gas_price: BASE_FEE, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    let request = TxRequest::new(env, data: InputData::copy_bytes(data))
+    var tracer = ()
+    evm.transact(request, block, mut tracer)
+}
+
+// TXPARAM is the first frame instruction on both entries (validate() reads the current frame
+// index, record() the frame count), and outside a frame transaction it halts exceptionally
+// (EIP-8141; Lean `available`, fevm `ERR_UNAVAILABLE`). The transaction is valid, so the sender
+// pays and its nonce advances; the halt undoes the call's effects.
+fn check_ordinary_run(_ build: ref SelectorAccountBuild) {
+    var world = world_with_account(build)
+    core::assert(world.set_balance(0x1000, 1_000_000_000_000))
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    let validate_data = decode_hex("0x6901f668").unwrap()
+    let validate = call_account(mut evm, nonce: 0, validate_data.span(), build.block)
+    core::assert(validate.invalid == VALID)
+    core::assert(validate.status == ERR_UNAVAILABLE)
+    let record_data = decode_hex("0x266cf109").unwrap()
+    let record = call_account(mut evm, nonce: 1, record_data.span(), build.block)
+    core::assert(record.invalid == VALID)
+    core::assert(record.status == ERR_UNAVAILABLE)
+    core::assert(evm.world().nonce(0x1000) == 2)
+    core::assert(evm.world().nonce(ACCOUNT) == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 1) == 0)
+}
+
+#[test]
+fn compiled_account_approves_a_proved_claim_and_records_in_a_sender_frame() { check_proved_run(fe_selector_account()) }
+
+#[test]
+fn compiled_account_does_not_approve_without_a_proof_frame() { check_unproved_run(fe_selector_account()) }
+
+#[test]
+fn compiled_account_halts_in_an_ordinary_transaction() { check_ordinary_run(fe_selector_account()) }
+
+#[test]
+fn solcore_sonatina_account_approves_a_proved_claim_and_records_in_a_sender_frame() { check_proved_run(solcore_sonatina_selector_account()) }
+
+#[test]
+fn solcore_sonatina_account_does_not_approve_without_a_proof_frame() { check_unproved_run(solcore_sonatina_selector_account()) }
+
+#[test]
+fn solcore_sonatina_account_halts_in_an_ordinary_transaction() { check_ordinary_run(solcore_sonatina_selector_account()) }
+
+#[test]
+fn solcore_yul_account_approves_a_proved_claim_and_records_in_a_sender_frame() { check_proved_run(solcore_yul_selector_account()) }
+
+#[test]
+fn solcore_yul_account_does_not_approve_without_a_proof_frame() { check_unproved_run(solcore_yul_selector_account()) }
+
+#[test]
+fn solcore_yul_account_halts_in_an_ordinary_transaction() { check_ordinary_run(solcore_yul_selector_account()) }

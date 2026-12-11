@@ -6,12 +6,22 @@ struct Activation { timestamp: u64, config: Config }
 
 impl Copy for Activation {}
 
-/// The forks of a chain: the genesis's `Config`, and each later fork's from
-/// its activation timestamp on.
-pub struct Schedule { genesis: Config, forks: MemVec<Activation> }
+/// The forks of a chain: the genesis's `Config`, each later fork's from
+/// its activation timestamp on, and the EIP-8253 zero-nonce accounts list
+/// upgraded on the first `BogotaProvisional` block.
+pub struct Schedule { genesis: Config, forks: MemVec<Activation>, zero_nonce_accounts: MemVec<u256> }
 
 impl Schedule {
-    pub fn new(_ genesis: Config) -> Self { Schedule { genesis, forks: MemVec::new() } }
+    pub fn new(_ genesis: Config) -> Self {
+        Schedule { genesis, forks: MemVec::new(), zero_nonce_accounts: MemVec::new() }
+    }
+
+    /// Sets the EIP-8253 zero-nonce accounts to upgrade on the first `BogotaProvisional` block.
+    pub fn set_zero_nonce_accounts(mut self, _ accounts: own MemVec<u256>) {
+        self.zero_nonce_accounts = accounts
+    }
+
+    pub fn zero_nonce_accounts(self) -> ref MemVec<u256> { ref self.zero_nonce_accounts }
 
     /// Adds a fork activating at `timestamp`, which must be after the last
     /// fork's. False if allocation fails.
@@ -64,4 +74,13 @@ fn schedule_gives_the_config_at_a_timestamp() {
     core::assert(chain.add(timestamp: 15000, increase) && chain.add(timestamp: 30000, Config::amsterdam()))
     core::assert(chain.config_at(14999).blob_schedule.max == 21 && chain.config_at(15000).blob_schedule.max == 32)
     core::assert(chain.config_at(29999).blob_schedule.max == 32 && chain.config_at(30000).blob_schedule.max == 21)
+}
+
+#[test]
+fn hegota_devnet_0_schedule_activates_after_amsterdam() {
+    var chain = Schedule::new(Config::amsterdam())
+    core::assert(chain.add(timestamp: 15000, Config::hegota_devnet_0()))
+    core::assert(chain.config_at(14999).fork.since(Fork::Amsterdam))
+    core::assert(!chain.config_at(14999).fork.frame_tx())
+    core::assert(chain.config_at(15000).fork.frame_tx())
 }

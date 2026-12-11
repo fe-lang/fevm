@@ -1,0 +1,190 @@
+// Stage 3 chain tests: EIP-8253 fork-block transition in Chain::import and Schedule.
+use core::{MemBuffer, MemSpan, MemVec}
+use fevm::{Bloom, Block, Config, Evm, Fork, OK, WorldState, default_block_env}
+use fevm::frame::{
+    BEACON_ROOTS_ADDR,
+    BUILDER_DEPOSIT_REQUESTS_ADDR,
+    BUILDER_EXIT_REQUESTS_ADDR,
+    CONSOLIDATION_REQUESTS_ADDR,
+    HISTORY_STORAGE_ADDR,
+    PQ_BUILDER_REGISTRATION_ADDR,
+    PQ_VALIDATOR_REGISTRATION_ADDR,
+    WITHDRAWAL_REQUESTS_ADDR,
+}
+use fevm_rlp::Encoder
+use ingot::chain::{Chain, Import}
+use ingot::header::Header
+use ingot::schedule::Schedule
+use ingot::state_trie::StateTrie
+
+use ingot::trie::EMPTY_ROOT
+const EMPTY_OMMERS: u256 = 0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347
+const EMPTY_REQUESTS_HASH: u256 = 0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+const EMPTY_BAL_HASH: u256 = 0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347
+
+fn encode_header(
+    parent_hash: u256,
+    coinbase: u256,
+    state_root_word: u256,
+    number: u64,
+    gas_limit: u64,
+    gas_used: u64,
+    timestamp: u64,
+    base_fee: u256,
+    requests_hash: u256,
+    bal_hash: u256,
+    slot_number: u64,
+) -> MemBuffer {
+    var rlp = Encoder::new()
+    let list = rlp.begin()
+    rlp.fixed(parent_hash, len: 32)
+    rlp.fixed(EMPTY_OMMERS, len: 32)
+    rlp.fixed(coinbase, len: 20)
+    rlp.fixed(state_root_word, len: 32)
+    rlp.fixed(EMPTY_ROOT, len: 32)
+    rlp.fixed(EMPTY_ROOT, len: 32)
+    rlp.words(Bloom::new().words)
+    rlp.uint(0)
+    rlp.uint(number as u256)
+    rlp.uint(gas_limit as u256)
+    rlp.uint(gas_used as u256)
+    rlp.uint(timestamp as u256)
+    rlp.fixed(0, len: 0)
+    rlp.fixed(0, len: 32)
+    rlp.fixed(0, len: 8)
+    rlp.uint(base_fee)
+    rlp.fixed(EMPTY_ROOT, len: 32)
+    rlp.uint(0)
+    rlp.uint(0)
+    rlp.fixed(0, len: 32)
+    rlp.fixed(requests_hash, len: 32)
+    rlp.fixed(bal_hash, len: 32)
+    rlp.uint(slot_number as u256)
+    rlp.end(list)
+    rlp.finish().unwrap()
+}
+
+fn encode_empty_block(_ header_rlp: MemSpan) -> MemBuffer {
+    var rlp = Encoder::new()
+    let block = rlp.begin()
+    rlp.raw(header_rlp)
+    let txs = rlp.begin()
+    rlp.end(txs)
+    let ommers = rlp.begin()
+    rlp.end(ommers)
+    let withdrawals = rlp.begin()
+    rlp.end(withdrawals)
+    rlp.end(block)
+    rlp.finish().unwrap()
+}
+
+fn world_with_zero_nonce_storage_account(_ addr: u256) -> WorldState {
+    var w = WorldState::empty()
+    let stop: [u8; 1] = [0x00]
+    let sys_addrs: [u256; 8] = [
+        BEACON_ROOTS_ADDR,
+        HISTORY_STORAGE_ADDR,
+        WITHDRAWAL_REQUESTS_ADDR,
+        CONSOLIDATION_REQUESTS_ADDR,
+        BUILDER_DEPOSIT_REQUESTS_ADDR,
+        BUILDER_EXIT_REQUESTS_ADDR,
+        PQ_VALIDATOR_REGISTRATION_ADDR,
+        PQ_BUILDER_REGISTRATION_ADDR,
+    ]
+    for sys in sys_addrs { core::assert(w.set_code(address: sys, code: stop) == OK) }
+    core::assert(w.storage_store(addr, slot: 5, value: 0x1234))
+    w
+}
+
+#[test]
+fn provisional_chain_import_eip8253_runs_only_on_fork_transition_block() {
+    // Lean: `Blocks/Transition.lean:112-116` (`zeroNonceAccountsAt`), `Blocks/SystemCall.lean:326-360`.
+    let target: u256 = 0xbbbb
+    var list: MemVec<u256> = MemVec::new()
+    core::assert(list.try_push(target).is_ok())
+
+    // --- Chain 1: Bogota genesis (ts=1000) -> BogotaProvisional Block 1 (ts=1012) ---
+    // Must bump `target` nonce 0 -> 1 on Block 1, keeping storage[5] = 0x1234.
+    var gen_world = world_with_zero_nonce_storage_account(target)
+    var gen_clone = gen_world.try_clone().unwrap()
+    let gen_root = StateTrie::new(mut gen_clone).root().unwrap()
+    let gen_rlp = encode_header(
+        parent_hash: 0, coinbase: 0, state_root_word: gen_root, number: 0,
+        gas_limit: 30_000_000, gas_used: 15_000_000, timestamp: 1000, base_fee: 10,
+        requests_hash: EMPTY_REQUESTS_HASH, bal_hash: EMPTY_BAL_HASH, slot_number: 0,
+    )
+    let gen_header = Header::decode(gen_rlp.span()).unwrap()
+
+    // Compute expected Block 1 post-state root and BAL hash directly from expected post-state!
+    var expected_post = world_with_zero_nonce_storage_account(target)
+    core::assert(expected_post.set_nonce(target, 1))
+    let expected_b1_root = StateTrie::new(mut expected_post).root().unwrap()
+
+    // Expected Block 1 BAL hash: BAL with index-0 bump of `target` + 8 STOP system contracts.
+    var b1_env = default_block_env()
+    b1_env.chainid = 1
+    b1_env.number = 1
+    b1_env.timestamp = 1012
+    b1_env.gaslimit = 30_000_000
+    b1_env.basefee = 10
+    b1_env.coinbase = 0xc01b
+    b1_env.slot_number = 1
+    var sim_list: MemVec<u256> = MemVec::new()
+    core::assert(sim_list.try_push(target).is_ok())
+    let b1_sim = Block::begin_with_zero_nonce_accounts(
+        Evm::new(gen_world.try_clone().unwrap(), Config::bogota_provisional()),
+        b1_env, parent_hash: gen_header.hash, parent_beacon_block_root: 0,
+        parent_fork: core::Option::Some(Fork::HegotaDevnet0), zero_nonce_accounts: sim_list,
+    )
+    let (_sim_evm, sim_out) = b1_sim.finish(MemVec::new())
+    let expected_b1_bal_hash = sim_out.unwrap().access_list.unwrap().hash
+
+    let b1_header_rlp = encode_header(
+        parent_hash: gen_header.hash, coinbase: 0xc01b, state_root_word: expected_b1_root, number: 1,
+        gas_limit: 30_000_000, gas_used: 0, timestamp: 1012, base_fee: 10,
+        requests_hash: EMPTY_REQUESTS_HASH, bal_hash: expected_b1_bal_hash, slot_number: 1,
+    )
+    let b1_rlp = encode_empty_block(b1_header_rlp.span())
+
+    var sched = Schedule::new(Config::hegota_devnet_0())
+    core::assert(sched.add(timestamp: 1012, Config::bogota_provisional()))
+    sched.set_zero_nonce_accounts(list)
+    var chain = Chain::new(gen_world.try_clone().unwrap(), sched, chain_id: 1, genesis: gen_header)
+    var tr = ()
+    match chain.import(b1_rlp.span(), mut tr) {
+        Import::Valid(_) => {},
+        _ => core::assert(false),
+    }
+    core::assert(chain.world().nonce(target) == 1)
+    core::assert(chain.world().storage_load(target, 5) == 0x1234)
+
+    // --- Chain 2: Genesis ALREADY at BogotaProvisional (ts=1000) -> Block 1 (ts=1012) ---
+    // Must NOT bump `target` because parent_fork == BogotaProvisional!
+    let gen_header2 = Header::decode(gen_rlp.span()).unwrap()
+    let b1_nobump_sim = Block::begin(
+        Evm::new(gen_world.try_clone().unwrap(), Config::bogota_provisional()),
+        b1_env, parent_hash: gen_header2.hash, parent_beacon_block_root: 0,
+    )
+    let (_sim_evm2, sim_out2) = b1_nobump_sim.finish(MemVec::new())
+    let expected_nobump_bal_hash = sim_out2.unwrap().access_list.unwrap().hash
+    core::assert(expected_nobump_bal_hash != expected_b1_bal_hash)
+
+    let b1_nobump_header = encode_header(
+        parent_hash: gen_header2.hash, coinbase: 0xc01b, state_root_word: gen_root, number: 1,
+        gas_limit: 30_000_000, gas_used: 0, timestamp: 1012, base_fee: 10,
+        requests_hash: EMPTY_REQUESTS_HASH, bal_hash: expected_nobump_bal_hash, slot_number: 1,
+    )
+    let b1_nobump_rlp = encode_empty_block(b1_nobump_header.span())
+
+    var list2: MemVec<u256> = MemVec::new()
+    core::assert(list2.try_push(target).is_ok())
+    var sched2 = Schedule::new(Config::bogota_provisional())
+    sched2.set_zero_nonce_accounts(list2)
+    var chain2 = Chain::new(gen_world, sched2, chain_id: 1, genesis: gen_header2)
+    match chain2.import(b1_nobump_rlp.span(), mut tr) {
+        Import::Valid(_) => {},
+        _ => core::assert(false),
+    }
+    core::assert(chain2.world().nonce(target) == 0)
+    core::assert(chain2.world().storage_load(target, 5) == 0x1234)
+}

@@ -15,13 +15,14 @@ use ingot::types::{BlockEnv, ExecutionResult, InputData}
 // The system contracts a block calls: EIP-4788's beacon roots and EIP-2935's
 // block hashes before its transactions; EIP-7002's withdrawal requests,
 // EIP-7251's consolidation requests and, from Amsterdam, EIP-8282's builder
-// deposit and exit requests after.
-const BEACON_ROOTS: u256 = 0x000f3df6d732807ef1319fb7b8bb8522d0beac02
-const HISTORY_STORAGE: u256 = 0x0000f90827f1c53a10cb7a02335b175320002935
-const WITHDRAWAL_REQUESTS: u256 = 0x00000961ef480eb55e80d19ad83579a64c007002
-const CONSOLIDATION_REQUESTS: u256 = 0x0000bbddc7ce488642fb579f8b00f3a590007251
-const BUILDER_DEPOSIT_REQUESTS: u256 = 0x0000bff46984e3725691fa540a8c7589300d8282
-const BUILDER_EXIT_REQUESTS: u256 = 0x000064d678505ad48f8ccb093bc65613800e8282
+// deposit and exit requests after. The devnet rules with EIP-8483 also
+// collect validator and builder registration requests.
+pub(ingot) const BEACON_ROOTS: u256 = 0x000f3df6d732807ef1319fb7b8bb8522d0beac02
+pub(ingot) const HISTORY_STORAGE: u256 = 0x0000f90827f1c53a10cb7a02335b175320002935
+pub(ingot) const WITHDRAWAL_REQUESTS: u256 = 0x00000961ef480eb55e80d19ad83579a64c007002
+pub(ingot) const CONSOLIDATION_REQUESTS: u256 = 0x0000bbddc7ce488642fb579f8b00f3a590007251
+pub(ingot) const BUILDER_DEPOSIT_REQUESTS: u256 = 0x0000bff46984e3725691fa540a8c7589300d8282
+pub(ingot) const BUILDER_EXIT_REQUESTS: u256 = 0x000064d678505ad48f8ccb093bc65613800e8282
 
 // EIP-7685 request types.
 const DEPOSIT_REQUEST: u8 = 0
@@ -29,6 +30,9 @@ const WITHDRAWAL_REQUEST: u8 = 1
 const CONSOLIDATION_REQUEST: u8 = 2
 const BUILDER_DEPOSIT_REQUEST: u8 = 3
 const BUILDER_EXIT_REQUEST: u8 = 4
+// EIP-8483, Constants: EIP-7685 types for validator and builder key registration.
+pub const PQ_VALIDATOR_REGISTRATION_REQUEST: u8 = 5
+pub const PQ_BUILDER_REGISTRATION_REQUEST: u8 = 6
 
 // EIP-6110: the deposit contract's DepositEvent topic, and its data's length.
 const DEPOSIT_EVENT: u256 = 0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5
@@ -43,9 +47,9 @@ const BLOCK_HASHES: u256 = 256
 /// Why a block is invalid, apart from an invalid transaction, which its
 /// receipt reports.
 pub enum BlockError {
-    /// EIP-7002, EIP-7251, EIP-8282: a request contract has no code.
+    /// EIP-7002, EIP-7251, EIP-8282, EIP-8483: a request contract has no code.
     RequestContractMissing,
-    /// EIP-7002, EIP-7251, EIP-8282: a request contract's call failed.
+    /// EIP-7002, EIP-7251, EIP-8282, EIP-8483: a request contract's call failed.
     RequestCallFailed,
     /// EIP-6110: the deposit contract logged a malformed deposit event.
     MalformedDeposit,
@@ -134,6 +138,45 @@ fn requests_hash(_ requests: MemVec<MemBuffer>) -> Option<u256> {
     Option::Some(sha256(hashes.span(), offset: 0, len: hashes.len()))
 }
 
+/// EIP-8253: the 28 Ethereum mainnet zero-nonce storage accounts in file order
+/// (`EthLib/Base/ChainConfig.lean:307-335`).
+pub fn mainnet_zero_nonce_accounts() -> MemVec<u256> {
+    let addrs: [u256; 28] = [
+        0xf468bcbc4a0bfdb06336e773382c5202e674db71,
+        0xd8253352f6044cfe55bcc0748c3fa37b7df81f98,
+        0x5983c6ac846dcf85fbbc4303f43eb91c379f79ae,
+        0xde425ad4b8d2d9e0e12f65cbcd6d55f447b44083,
+        0x50b1497068bae652df3562eb8ea7677ff84477fa,
+        0x8398ff6c618e9515468c1c4b198d53666cbe8462,
+        0x6f156dbf8ed30e53f7c9df73144e69f65cbb7e94,
+        0x2c081ed1949d7dd9447f9d96e509befe576d4461,
+        0xdb7c577b93baeb56dab50af4d6f86f99a06b96a2,
+        0x14725085d004f1b10ee07234a4ab28c5ad2a7b9e,
+        0xae3703584494ade958ad27ec2d289b7a67c19e90,
+        0x7d6ae067de8d44ae1a08750e7d626d61a623c44a,
+        0x4d149eb99bdeefc1f858f8fd22289c6beae99f2c,
+        0x361d7a60b43587c7f6bba4f9fd9642747f65210a,
+        0xb619f45637c39ca49a41ac64c11637a0a194455e,
+        0x5071cb62aa170b7f66b26cae8004d90e6078bb1e,
+        0xadd92e0650457c5db0c4c08cbf7ca580175d33d2,
+        0x3311c08066580cb906a7287b6786e504c2ebd09f,
+        0x02820e4bee488c40f7455fdca53125565148708f,
+        0xe62dc49c92fa799033644d2a9afd7e3babe5a80a,
+        0x5cc182fabfb81a056b6080d4200bc5150673d06f,
+        0xf4a835ec1364809003de3925685f24cd360bdffe,
+        0xfc4465f84b29a1f8794dc753f41bef1f4b025ed2,
+        0x40490c9c468622d5c89646d6f3097f8eaf80c411,
+        0xa21b22389bfc1cd6bc7ba19a4fc96adc3d0fe074,
+        0x59ec0410867828e3b8c23dd8a29d9796ef523b17,
+        0x19272418753b90d9a3e3efc8430b1612c55fcb3a,
+        0xfee7707fa4b8c0a923a0e40399db3e7ce26069c6,
+    ]
+    var out: MemVec<u256> = MemVec::new()
+    core::assert(out.try_reserve(28))
+    for i in 0..28 { out.push(addrs[i]) }
+    out
+}
+
 impl<S: StateSource> Block<S> {
     /// Begins the block `env` describes on `evm`'s world. Unless it is the
     /// genesis block, which has no parent, records `parent_hash` for
@@ -141,6 +184,25 @@ impl<S: StateSource> Block<S> {
     /// `parent_beacon_block_root` (EIP-4788) and `parent_hash` (EIP-2935).
     /// A source other than `()` needs the type argument, `Block<S>::begin`.
     pub fn begin(_ evm: own Evm<S>, _ env: BlockEnv, parent_hash: u256, parent_beacon_block_root: u256) -> Self {
+        Self::begin_with_zero_nonce_accounts(
+            evm, env, parent_hash, parent_beacon_block_root,
+            parent_fork: Option::None, zero_nonce_accounts: MemVec::new(),
+        )
+    }
+
+    /// As `begin`, additionally running the EIP-8253 zero-nonce account upgrade
+    /// at BAL index 0 before start system calls when `env.number != 0`, this
+    /// block's pin includes EIP-8253, `parent_fork`'s does not, and
+    /// `zero_nonce_accounts` is non-empty
+    /// (`Blocks/Transition.lean:112-116`, `Blocks/SystemCall.lean:326-360`).
+    pub fn begin_with_zero_nonce_accounts(
+        _ evm: own Evm<S>,
+        _ env: BlockEnv,
+        parent_hash: u256,
+        parent_beacon_block_root: u256,
+        parent_fork: Option<Fork>,
+        zero_nonce_accounts: MemVec<u256>,
+    ) -> Self {
         let limit = Capacity::of(env, evm.config())
         var block = Self {
             evm, env, limit, gas_used: 0, state_gas_used: 0, blob_gas_used: 0, cumulative_gas_used: 0,
@@ -155,13 +217,24 @@ impl<S: StateSource> Block<S> {
             block.set_block_hash(env.number - 1, parent_hash)
             // The hash this block is the first not to reach.
             if env.number > BLOCK_HASHES { block.set_block_hash(env.number - BLOCK_HASHES - 1, 0) }
+            block.evm.clear_created_earlier()
+            let is_upgrade = block.evm.config().fork.zero_nonce_storage_upgrade() && match parent_fork {
+                Option::Some(pf) => !pf.zero_nonce_storage_upgrade(),
+                Option::None => false,
+            }
+            if is_upgrade && zero_nonce_accounts.len() != 0 {
+                let bumped = block.evm.bump_zero_nonce_accounts(zero_nonce_accounts)
+                if bumped != OK { block.fail(BlockError::Host(bumped)) }
+            }
             let _ = block.system_call(BEACON_ROOTS, word_input(parent_beacon_block_root))
             let _ = block.system_call(HISTORY_STORAGE, word_input(parent_hash))
+            block.evm.clear_created_earlier()
         }
         block
     }
 
     pub fn env(self) -> BlockEnv { self.env }
+    pub fn fork(self) -> Fork { self.evm.config().fork }
     /// The world, between the block's transactions.
     pub fn world(self) -> ref WorldState { self.evm.world() }
     /// The gas and blob gas the block has left for its next transaction.
@@ -290,12 +363,20 @@ impl<S: StateSource> Block<S> {
         var requests: MemVec<MemBuffer> = MemVec::new()
         let deposits = core::mem::replace(mut block.deposits, MemBuffer::empty())
         block.add_request(mut requests, kind: DEPOSIT_REQUEST, deposits.span())
+        block.evm.clear_created_earlier()
         block.collect_requests(mut requests, kind: WITHDRAWAL_REQUEST, from: WITHDRAWAL_REQUESTS)
         block.collect_requests(mut requests, kind: CONSOLIDATION_REQUEST, from: CONSOLIDATION_REQUESTS)
         if block.evm.config().fork.since(Fork::Amsterdam) {
             block.collect_requests(mut requests, kind: BUILDER_DEPOSIT_REQUEST, from: BUILDER_DEPOSIT_REQUESTS)
             block.collect_requests(mut requests, kind: BUILDER_EXIT_REQUEST, from: BUILDER_EXIT_REQUESTS)
         }
+        if block.evm.config().fork.pq_registration_system_calls() {
+            block.collect_requests(mut requests, kind: PQ_VALIDATOR_REGISTRATION_REQUEST,
+                                   from: block.evm.config().fork.pq_validator_registration_address())
+            block.collect_requests(mut requests, kind: PQ_BUILDER_REGISTRATION_REQUEST,
+                                   from: block.evm.config().fork.pq_builder_registration_address())
+        }
+        block.evm.clear_created_earlier()
         let hash = requests_hash(requests)
         if hash.is_none() { block.fail(BlockError::Host(ERR_HOST_ALLOCATION)) }
         var access_list: Option<BlockAccessList> = Option::None
@@ -326,6 +407,7 @@ impl<S: StateSource> Block<S> {
     /// it was before `begin`.
     pub fn abandon(own self) -> Evm<S> {
         var evm = self.evm
+        evm.clear_created_earlier()
         evm.access().stop()
         evm.take_changes().undo(mut evm.transaction().state_mut())
         evm

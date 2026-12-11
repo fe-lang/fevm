@@ -55,6 +55,9 @@ pub enum Fork {
     #[default]
     Osaka = 0,
     Amsterdam = 1,
+    HegotaDevnet0 = 2,
+    BogotaEip8298 = 3,
+    BogotaProvisional = 4,
 }
 
 /// Host settings: the fork, limits and checks. `Config::osaka()` and
@@ -179,6 +182,12 @@ pub enum Status {
     HostAllocation,
     BalanceOverflow,
     StateUnavailable,
+    ImpureInstruction,
+    Unavailable,
+    CodeAdoption,
+    ProtocolVerifierCall,
+    SelfDelegateWithoutDelegation,
+    SelfDelegateZeroAddress,
     Unknown(u8),
 }
 
@@ -201,6 +210,12 @@ impl Status {
             21 => Status::HostAllocation,
             26 => Status::BalanceOverflow,
             29 => Status::StateUnavailable,
+            30 => Status::ImpureInstruction,
+            31 => Status::Unavailable,
+            32 => Status::CodeAdoption,
+            33 => Status::ProtocolVerifierCall,
+            34 => Status::SelfDelegateWithoutDelegation,
+            35 => Status::SelfDelegateZeroAddress,
             code => Status::Unknown(code),
         }
     }
@@ -228,6 +243,13 @@ pub enum Invalid {
     ChainId,
     NoAuthorizations,
     BlobGas,
+    FrameCount,
+    Frame,
+    Claim,
+    VerifyFrame,
+    SenderNotApproved,
+    NoPayer,
+    NonceKeys,
     Unknown(u8),
 }
 
@@ -254,6 +276,13 @@ impl Invalid {
             17 => Invalid::ChainId,
             18 => Invalid::NoAuthorizations,
             19 => Invalid::BlobGas,
+            20 => Invalid::FrameCount,
+            21 => Invalid::Frame,
+            22 => Invalid::Claim,
+            23 => Invalid::VerifyFrame,
+            24 => Invalid::SenderNotApproved,
+            25 => Invalid::NoPayer,
+            26 => Invalid::NonceKeys,
             code => Invalid::Unknown(code),
         })
     }

@@ -1,7 +1,13 @@
 use core::{MemBuffer, MemVec, Option, Result}
 use ingot::address::create_address
-use ingot::block::{Block, BlockError}
+use ingot::block::{
+    BEACON_ROOTS, BUILDER_DEPOSIT_REQUESTS, BUILDER_EXIT_REQUESTS, Block, BlockError,
+    CONSOLIDATION_REQUESTS, HISTORY_STORAGE, WITHDRAWAL_REQUESTS,
+}
 use ingot::changes::BlockChanges
+use ingot::journal::{Change, ChangeKind, Journal}
+use ingot::state::StorageKey
+use swisstable::SwissTable
 use ingot::evm::Evm
 use ingot::processor::{Authorization, TX_LEGACY, TX_SET_CODE, TxEnv, TxRequest, Withdrawal}
 use ingot::state::{WorldState, designator}
@@ -10,12 +16,6 @@ use ingot::types::{BlockEnv, Config, InputData, default_block_env, empty_bytes}
 
 const SENDER: u256 = 0x1000
 const COINBASE: u256 = 0xc0ffee
-const BEACON_ROOTS: u256 = 0x000f3df6d732807ef1319fb7b8bb8522d0beac02
-const HISTORY_STORAGE: u256 = 0x0000f90827f1c53a10cb7a02335b175320002935
-const WITHDRAWAL_REQUESTS: u256 = 0x00000961ef480eb55e80d19ad83579a64c007002
-const CONSOLIDATION_REQUESTS: u256 = 0x0000bbddc7ce488642fb579f8b00f3a590007251
-const BUILDER_DEPOSIT_REQUESTS: u256 = 0x0000bff46984e3725691fa540a8c7589300d8282
-const BUILDER_EXIT_REQUESTS: u256 = 0x000064d678505ad48f8ccb093bc65613800e8282
 // Stores its second calldata word in the slot its first names, then
 // reverts if its third is not zero.
 const STORE: u256 = 0x5704e
@@ -352,4 +352,52 @@ fn delegations_set_replaced_and_cleared_are_undone() {
             core::assert(same(world, before))
         }
     }
+}
+
+#[test]
+fn code_adopted_followed_by_delegation_restores_original_code() {
+    // Regression test: if an account's first code change in a block is CodeAdopted (stored in
+    // BlockChanges::saved_codes), a subsequent Delegation/Code change in the same block must NOT
+    // overwrite AccountBefore::code and clobber saved_codes during BlockChanges::undo.
+    let addr: u256 = 0xaaaa
+    let original: [u8; 4] = [0x60, 0x42, 0x50, 0x00]
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: addr, code: designator(0xde1e)) == OK)
+
+    var orig_buf = MemBuffer::new(4)
+    for i in 0..4 { orig_buf[i] = original[i] }
+    var journal = Journal::new()
+    let prev_offset = journal.save_code(orig_buf.span()).unwrap()
+    let originals = SwissTable<StorageKey, u256>::empty()
+
+    var changes = BlockChanges::new()
+    changes.start()
+    core::assert(changes.keep(
+        Change {
+            address: addr,
+            kind: ChangeKind::CodeAdopted {
+                prev_offset,
+                prev_len: 4,
+                prev_hash: 0,
+                existed: true,
+                prev_adopted: false,
+            },
+        },
+        world,
+        originals,
+        journal,
+    ))
+    core::assert(changes.keep(
+        Change {
+            address: addr,
+            kind: ChangeKind::Delegation { previous: Option::Some(0xbeef), existed: true },
+        },
+        world,
+        originals,
+        journal,
+    ))
+
+    changes.undo(mut world)
+    core::assert(world.code_size(addr) == 4)
+    for i in 0..4 { core::assert(world.code(addr)[i] == original[i]) }
 }

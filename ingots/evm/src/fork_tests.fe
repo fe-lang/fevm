@@ -1,0 +1,63 @@
+use ingot::constants::MAX_U256
+use ingot::fork::{BogotaEip8298, BogotaProvisional, Fork, HegotaDevnet0, Rules, validate_proposals}
+use ingot::frame::{EXPIRY_VERIFIER, NONCE_MANAGER, RECENT_ROOT_ADDRESS}
+
+fn assert_amsterdam_rules<R: Rules>() {
+    core::assert(R::SLOTNUM && R::STACK_IMMEDIATES && R::TRANSFER_LOGS && !R::SELFDESTRUCT_BURNS)
+    core::assert(R::STATE_GAS && R::TX_REPRICING && R::BLOCK_ACCESS_LIST && R::WARM_SYSTEM_CALLS && R::FIELDS_FIRST)
+    core::assert(R::COLD_ACCOUNT_ACCESS == 3000 && R::CODE_READ == 100 && R::CALL_VALUE == 11300 && R::CREATE == 12000)
+}
+
+fn assert_shared_pin_rules<R: Rules>() {
+    assert_amsterdam_rules<R>()
+    validate_proposals<R>()
+    core::assert(R::FRAME_TX && R::RESTRICTED_ECRECOVER && R::PQ_REGISTRATION_SYSTEM_CALLS)
+    core::assert(R::LEANSPHINCS_SIGNATURE_LENGTH == 7740 && R::LEANSPHINCS_VERIFICATION_GAS == 13200)
+    core::assert(R::PQ_VALIDATOR_REGISTRATION_ADDRESS == 0x0000A087e18201ADFAb5f03b33Cb571F7E158344)
+    core::assert(R::PQ_BUILDER_REGISTRATION_ADDRESS == 0x00001d225e8c1148b8f9C412a514727f9808ee20)
+    core::assert(R::TRANSACTION_TYPES == 1 << 0x06)
+    core::assert(R::REQUEST_TYPES == ((1 << 0x05) | (1 << 0x06)))
+}
+
+fn assert_no_provisional_rules<R: Rules>() {
+    core::assert(!R::TX_ASSERTIONS && !R::KEYED_NONCES && !R::SELFDESTRUCT_SENDALL)
+    core::assert(!R::ZERO_NONCE_STORAGE_UPGRADE && !R::RECENT_ROOTS)
+}
+
+#[test]
+fn composed_pins_preserve_rules() {
+    // Expected behavior from the hand-written pins.
+    let devnet = HegotaDevnet0::FORK
+    let eip8298 = BogotaEip8298::FORK
+    let provisional = BogotaProvisional::FORK
+    core::assert(match devnet { Fork::HegotaDevnet0 => true, _ => false })
+    core::assert(match eip8298 { Fork::BogotaEip8298 => true, _ => false })
+    core::assert(match provisional { Fork::BogotaProvisional => true, _ => false })
+
+    assert_shared_pin_rules<HegotaDevnet0>()
+    assert_no_provisional_rules<HegotaDevnet0>()
+    core::assert(!HegotaDevnet0::SETCODEFROM && HegotaDevnet0::SETSELFDELEGATE)
+    core::assert(HegotaDevnet0::SETSELFDELEGATE_ACCESS_GAS == 100 && HegotaDevnet0::SETSELFDELEGATE_WRITE_GAS == 9000)
+
+    assert_shared_pin_rules<BogotaEip8298>()
+    assert_no_provisional_rules<BogotaEip8298>()
+    core::assert(BogotaEip8298::SETCODEFROM && !BogotaEip8298::SETSELFDELEGATE)
+    core::assert(BogotaEip8298::SETSELFDELEGATE_ACCESS_GAS == 0 && BogotaEip8298::SETSELFDELEGATE_WRITE_GAS == 0)
+
+    assert_shared_pin_rules<BogotaProvisional>()
+    core::assert(!BogotaProvisional::SETCODEFROM && BogotaProvisional::SETSELFDELEGATE)
+    core::assert(BogotaProvisional::SETSELFDELEGATE_ACCESS_GAS == 100 && BogotaProvisional::SETSELFDELEGATE_WRITE_GAS == 9000)
+    core::assert(BogotaProvisional::TX_ASSERTIONS && BogotaProvisional::KEYED_NONCES)
+    core::assert(BogotaProvisional::SELFDESTRUCT_SENDALL && BogotaProvisional::ZERO_NONCE_STORAGE_UPGRADE)
+    core::assert(BogotaProvisional::RECENT_ROOTS)
+
+    let base_opcodes: u256 = (1 << 0xa7) | (1 << 0xaa) | (0x1f << 0xb0)
+    core::assert(HegotaDevnet0::OPCODES == base_opcodes && BogotaEip8298::OPCODES == base_opcodes)
+    core::assert(BogotaProvisional::OPCODES == (base_opcodes | (1 << 0xb6) | (1 << 0xb7) | (1 << 0xff)))
+    let addresses = BogotaProvisional::ADDRESSES
+    core::assert(addresses[0] == 1 && addresses[1] == 0x81a1 && addresses[2] == 0x81a2 && addresses[3] == 0x81a3)
+    core::assert(addresses[4] == 0x00001d225e8c1148b8f9C412a514727f9808ee20)
+    core::assert(addresses[5] == 0x0000A087e18201ADFAb5f03b33Cb571F7E158344)
+    core::assert(addresses[6] == EXPIRY_VERIFIER && addresses[7] == NONCE_MANAGER && addresses[8] == RECENT_ROOT_ADDRESS)
+    core::assert(addresses[9] == MAX_U256)
+}

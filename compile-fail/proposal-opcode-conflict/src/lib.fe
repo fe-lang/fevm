@@ -1,0 +1,8 @@
+use fevm::{Amsterdam, Eip7851At3e077bf4, Eip8298At43032fdb, Rules, With}
+
+type Conflicting = With<Eip8298At43032fdb, With<Eip7851At3e077bf4, Amsterdam>>
+
+#[test]
+fn overlapping_opcode_is_rejected() {
+    core::assert(Conflicting::NO_OPCODE_CONFLICT == 1)
+}

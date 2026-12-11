@@ -1,0 +1,261 @@
+// EIP-8298 at 43032fdb: SETCODEFROM halts exceptionally in a frame entered by DELEGATECALL or CALLCODE.
+//
+// Every scenario runs under `BogotaEip8298`. A root program at the account `root` is started
+// directly, as the transaction processor starts the code of its target, and the results are
+// read from the root's stack and from the world after the top-level frame ends, which writes the
+// pending code hashes. The programs are written out in bytes; each comment gives their opcodes.
+use ingot::address::create_address
+use ingot::state::{WorldState, designator}
+use ingot::status::OK
+use ingot::transaction::Transaction
+use ingot::types::{Config, Program, default_block_env, default_call_env, empty_bytes}
+use ingot::vm::{Buffers, Vm}
+
+// The code that SETCODEFROM adopts, at 0xbb: PUSH1 0x77, STOP.
+const SOURCE: u256 = 0xbb
+const SOURCE_CODE: [u8; 3] = [0x60, 0x77, 0x00]
+
+// What a scenario leaves behind.
+struct Run {
+    status: i32,
+    // The top of the root's stack when the root stopped: the result of the call or creation it made.
+    flag: u256,
+    // The code of `watched` after the top-level frame, and whether the source was accessed.
+    code_len: usize,
+    code_byte: u8,
+    source_warm: bool,
+}
+
+fn run_root<const N: usize>(_ world: own WorldState, root: u256, _ code: [u8; N], watched: u256, _ config: Config) -> Run {
+    var tx = Transaction::new(world, sender: 0x1000, destination: root, coinbase: 0, config, buffers: Buffers::new())
+    var call = default_call_env()
+    call.address = root
+    call.gas_limit = 1_000_000
+    var vm = Vm::new()
+    var tracer = ()
+    vm.run(Program::copy_from(code, len: N), empty_bytes(), call, default_block_env(), mut tx, mut tracer)
+    let stack_len = vm.stack.len()
+    let result = Run {
+        status: vm.status,
+        flag: if stack_len == 0 { 99 } else { vm.stack[stack_len - 1] },
+        code_len: tx.code_size(watched),
+        code_byte: if tx.code_size(watched) > 1 { tx.code(watched)[1] } else { 0 },
+        source_warm: tx.account_is_warm(SOURCE),
+    }
+    tx.finish(commit: true, gas_spent: 0)
+    result
+}
+
+fn world_with_source() -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: SOURCE, code: SOURCE_CODE) == OK)
+    world
+}
+
+// The code of an account that adopts: PUSH1 0xbb, SETCODEFROM, STOP.
+const ADOPTER: [u8; 4] = [0x60, 0xbb, 0xa7, 0x00]
+
+// An account whose code calls itself with one byte of calldata and adopts when it has calldata:
+//   CALLDATASIZE, PUSH1 dest, JUMPI                 branch to the adoption when there is calldata
+//   PUSH0 PUSH0 PUSH1 1 PUSH0 <target> GAS DELEGATECALL, STOP   the call, with the result left on the stack
+//   JUMPDEST, PUSH1 0xbb, SETCODEFROM, STOP         the adoption
+// `ADDRESS` is the target here.
+const SELF_DELEGATECALL: [u8; 18] = [
+    0x36, 0x60, 0x0d, 0x57,
+    0x5f, 0x5f, 0x60, 0x01, 0x5f, 0x30, 0x5a, 0xf4, 0x00,
+    0x5b, 0x60, 0xbb, 0xa7, 0x00,
+]
+
+// As above with CALLCODE, which takes a value (PUSH0) after the target.
+const SELF_CALLCODE: [u8; 19] = [
+    0x36, 0x60, 0x0e, 0x57,
+    0x5f, 0x5f, 0x60, 0x01, 0x5f, 0x5f, 0x30, 0x5a, 0xf2, 0x00,
+    0x5b, 0x60, 0xbb, 0xa7, 0x00,
+]
+
+// As SELF_DELEGATECALL, with the target PUSH1 0xab, for two accounts that hold this same code.
+const CLONE_DELEGATECALL: [u8; 19] = [
+    0x36, 0x60, 0x0e, 0x57,
+    0x5f, 0x5f, 0x60, 0x01, 0x5f, 0x60, 0xab, 0x5a, 0xf4, 0x00,
+    0x5b, 0x60, 0xbb, 0xa7, 0x00,
+]
+
+// DELEGATECALL of the account whose address is pushed, with no calldata: PUSH0 x4, PUSH1 target, GAS, DELEGATECALL, STOP.
+const DELEGATECALL_0XAA: [u8; 9] = [0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xaa, 0x5a, 0xf4, 0x00]
+const DELEGATECALL_0XAD: [u8; 9] = [0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xad, 0x5a, 0xf4, 0x00]
+
+// CALL of 0xaa with no calldata or value: PUSH0 x5, PUSH1 0xaa, GAS, CALL, STOP.
+const CALL_0XAA: [u8; 10] = [0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xaa, 0x5a, 0xf1, 0x00]
+
+// Whether the scenario's adoption took place: the watched account then holds SOURCE_CODE.
+fn adopted(_ run: Run) -> bool { run.code_len == 3 && run.code_byte == 0x77 }
+
+// A frame that DELEGATECALLs the account's own address with calldata, or the account that is the
+// current one through CALLCODE: the current account's own code runs in a frame that is not a call
+// to it. The frame halts before any charge, so the source is not accessed.
+#[test]
+fn setcodefrom_in_a_delegatecall_or_callcode_to_the_account_itself() {
+    // Derivation. Root frame at 0xaa: the calldata is empty, so it takes the call path and the
+    // call frame (current account 0xaa, code the same bytes) has one byte of calldata and takes the
+    // adoption path. DELEGATECALL and CALLCODE push 1 when the frame ends without halting.
+    // The frame is entered by DELEGATECALL or CALLCODE, so SETCODEFROM halts before
+    //     any charge. The frame consumes its gas, the call pushes 0, 0xbb is not accessed, and 0xaa
+    //     keeps its code (its length is that of the program).
+    var world = world_with_source()
+    core::assert(world.set_code(address: 0xaa, code: SELF_DELEGATECALL) == OK)
+    let current = run_root(world, root: 0xaa, code: SELF_DELEGATECALL, watched: 0xaa, Config::bogota_eip8298())
+    core::assert(current.status == OK && current.flag == 0 && current.code_len == 18 && current.code_byte == 0x60)
+    core::assert(!current.source_warm)
+
+    // The same with CALLCODE.
+    var world = world_with_source()
+    core::assert(world.set_code(address: 0xaa, code: SELF_CALLCODE) == OK)
+    let current = run_root(world, root: 0xaa, code: SELF_CALLCODE, watched: 0xaa, Config::bogota_eip8298())
+    core::assert(current.status == OK && current.flag == 0 && current.code_len == 19 && current.code_byte == 0x60)
+    core::assert(!current.source_warm)
+}
+
+// An account cannot adopt through another account that holds the same code: every DELEGATECALL frame is refused.
+#[test]
+fn setcodefrom_in_a_delegatecall_to_another_account_with_the_same_code() {
+    // Root frame at 0xaa runs CLONE_DELEGATECALL, which DELEGATECALLs 0xab, which holds the same
+    // bytes. The frame's current account is 0xaa and its code hash equals 0xaa's.
+    //   halts before any charge (flag 0, 0xaa unchanged, 0xbb not accessed).
+
+    var world = world_with_source()
+    core::assert(world.set_code(address: 0xaa, code: CLONE_DELEGATECALL) == OK)
+    core::assert(world.set_code(address: 0xab, code: CLONE_DELEGATECALL) == OK)
+    let current = run_root(world, root: 0xaa, code: CLONE_DELEGATECALL, watched: 0xaa, Config::bogota_eip8298())
+    core::assert(current.status == OK && current.flag == 0 && current.code_len == 19 && !current.source_warm)
+}
+
+// Code that differs from the account's own, such as a library, never adopts for the account.
+#[test]
+fn setcodefrom_in_a_delegatecall_to_a_library_halts_under_eip8298() {
+    // Root frame at 0xaa (code DELEGATECALL_0XAD) DELEGATECALLs 0xad, which holds ADOPTER. The
+    // frame halts because of the way it was entered.
+    {
+        let config = Config::bogota_eip8298()
+        var world = world_with_source()
+        core::assert(world.set_code(address: 0xaa, code: DELEGATECALL_0XAD) == OK)
+        core::assert(world.set_code(address: 0xad, code: ADOPTER) == OK)
+        let run = run_root(world, root: 0xaa, code: DELEGATECALL_0XAD, watched: 0xaa, config)
+        core::assert(run.status == OK && run.flag == 0 && run.code_len == 9 && !run.source_warm)
+    }
+}
+
+// A direct call to the account runs its own code in a CALL frame, which is allowed.
+#[test]
+fn setcodefrom_in_a_plain_call_adopts_under_eip8298() {
+    // Root frame at 0xcc CALLs 0xaa, which holds ADOPTER: the frame has current account 0xaa and
+    // its own code. SETCODEFROM pushes 1, the call pushes 1, and the end of the root writes
+    // SOURCE_CODE as the code of 0xaa.
+    {
+        let config = Config::bogota_eip8298()
+        var world = world_with_source()
+        core::assert(world.set_code(address: 0xaa, code: ADOPTER) == OK)
+        core::assert(world.set_code(address: 0xcc, code: CALL_0XAA) == OK)
+        let run = run_root(world, root: 0xcc, code: CALL_0XAA, watched: 0xaa, config)
+        core::assert(run.status == OK && run.flag == 1 && adopted(run) && run.source_warm)
+    }
+}
+
+// An EIP-7702 delegated account that is called runs the code it delegates to in a CALL frame. That
+// code adopts for the account, which then holds regular code.
+#[test]
+fn setcodefrom_in_a_call_to_a_delegated_account_adopts_under_eip8298() {
+    // 0xaa holds the indicator of 0xdd, which holds ADOPTER. Root frame at 0xcc CALLs 0xaa.
+    {
+        let config = Config::bogota_eip8298()
+        var world = world_with_source()
+        core::assert(world.set_code(address: 0xaa, code: designator(0xdd)) == OK)
+        core::assert(world.set_code(address: 0xdd, code: ADOPTER) == OK)
+        core::assert(world.set_code(address: 0xcc, code: CALL_0XAA) == OK)
+        let run = run_root(world, root: 0xcc, code: CALL_0XAA, watched: 0xaa, config)
+        core::assert(run.status == OK && run.flag == 1 && adopted(run) && run.source_warm)
+    }
+}
+
+// The delegate's code reached by DELEGATECALL belongs to the caller's frame, not to the delegated
+// account: it halts.
+#[test]
+fn setcodefrom_in_a_delegatecall_to_a_delegated_account_halts_under_eip8298() {
+    // Root frame at 0xcc DELEGATECALLs 0xaa, which delegates to 0xdd (ADOPTER). The frame runs
+    // ADOPTER with current account 0xcc, whose own code is not ADOPTER.
+    {
+        let config = Config::bogota_eip8298()
+        var world = world_with_source()
+        core::assert(world.set_code(address: 0xaa, code: designator(0xdd)) == OK)
+        core::assert(world.set_code(address: 0xdd, code: ADOPTER) == OK)
+        core::assert(world.set_code(address: 0xcc, code: DELEGATECALL_0XAA) == OK)
+        let run = run_root(world, root: 0xcc, code: DELEGATECALL_0XAA, watched: 0xaa, config)
+        core::assert(run.status == OK && run.flag == 0 && run.code_len == 23 && !run.source_warm)
+    }
+}
+
+// A delegated account whose delegate DELEGATECALLs the account's own address: the call resolves the
+// delegation again, so the frame runs the delegate's code with the account as the current one. The
+// DELEGATECALL frame is refused.
+#[test]
+fn setcodefrom_in_a_delegatecall_by_a_delegated_account_to_itself() {
+    // 0xaa holds the indicator of 0xdd, which holds SELF_DELEGATECALL. A transaction to 0xaa runs
+    // that code as the root frame (current account 0xaa); it DELEGATECALLs 0xaa, whose delegation
+    // resolves to the same code, with one byte of calldata, and that frame adopts.
+    //   halts; 0xaa keeps its 23-byte indicator.
+
+    var world = world_with_source()
+    core::assert(world.set_code(address: 0xaa, code: designator(0xdd)) == OK)
+    core::assert(world.set_code(address: 0xdd, code: SELF_DELEGATECALL) == OK)
+    let current = run_root(world, root: 0xaa, code: SELF_DELEGATECALL, watched: 0xaa, Config::bogota_eip8298())
+    core::assert(current.status == OK && current.flag == 0 && current.code_len == 23 && !current.source_warm)
+}
+
+// The creation frame of an account is entered by CREATE, not by DELEGATECALL, so the initcode may
+// adopt. Code that the initcode runs through DELEGATECALL may not.
+#[test]
+fn setcodefrom_in_creation_frames_and_in_their_delegatecalls() {
+    // 0xaa runs: PUSH4 <initcode>, PUSH0, MSTORE, PUSH1 4, PUSH1 28, PUSH0, CREATE, STOP.
+    // The initcode PUSH1 0xbb, SETCODEFROM, STOP leaves no return data, so the pending code hash
+    // is written when the creation completes: the new account holds SOURCE_CODE and the
+    // creation pushes its address.
+    let creates_adopter: [u8; 15] = [0x63, 0x60, 0xbb, 0xa7, 0x00, 0x5f, 0x52, 0x60, 4, 0x60, 28, 0x5f, 0xf0, 0x00, 0x00]
+    let created = create_address(sender: 0xaa, nonce: 0)
+    {
+        let config = Config::bogota_eip8298()
+        var world = world_with_source()
+        core::assert(world.set_code(address: 0xaa, code: creates_adopter) == OK)
+        let run = run_root(world, root: 0xaa, code: creates_adopter, watched: created, config)
+        core::assert(run.status == OK && run.flag == created && adopted(run) && run.source_warm)
+    }
+
+    // The initcode PUSH0 x4, PUSH1 0xbd, GAS, DELEGATECALL, STOP runs ADOPTER (held by 0xbd) in a
+    // DELEGATECALL frame whose current account is the account being created. The frame halts
+    // because of the way it was entered. The creation completes with no code, and 0xbb is not accessed.
+    //   PUSH9 <initcode>, PUSH0, MSTORE, PUSH1 9, PUSH1 23, PUSH0, CREATE, STOP.
+    let creates_delegator: [u8; 18] = [
+        0x68, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xbd, 0x5a, 0xf4, 0x00,
+        0x5f, 0x52, 0x60, 9, 0x60, 23, 0x5f, 0xf0,
+    ]
+    {
+        let config = Config::bogota_eip8298()
+        var world = world_with_source()
+        core::assert(world.set_code(address: 0xbd, code: ADOPTER) == OK)
+        core::assert(world.set_code(address: 0xaa, code: creates_delegator) == OK)
+        let run = run_root(world, root: 0xaa, code: creates_delegator, watched: created, config)
+        core::assert(run.status == OK && run.flag == created && run.code_len == 0 && !run.source_warm)
+    }
+}
+
+// The rule depends on how the frame was entered, not on the code it runs. A harness can start a root
+// frame with a program other than the account's code; a transaction cannot, since it runs the code
+// that its target holds.
+#[test]
+fn setcodefrom_in_a_root_frame_that_runs_other_code_than_the_account_holds() {
+    //   the root frame was not entered by DELEGATECALL or CALLCODE, so it runs: it
+    //     pushes 1 and the end of the frame writes SOURCE_CODE as the code of 0xaa.
+
+    var world = world_with_source()
+    core::assert(world.set_code(address: 0xaa, code: [0x00 as u8]) == OK)
+    let current = run_root(world, root: 0xaa, code: ADOPTER, watched: 0xaa, Config::bogota_eip8298())
+    core::assert(current.status == OK && current.flag == 1 && adopted(current) && current.source_warm)
+}

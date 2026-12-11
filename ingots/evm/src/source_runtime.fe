@@ -1,12 +1,22 @@
 // A world over a lazy source: what it loads, and where.
-use core::{MemSpan, Option, Result}
+use core::{MemBuffer, MemSpan, MemVec, Option, Result}
+use keccak::Keccak256
+use std::text::decode_hex
 use ingot::address::create_address
+use ingot::block::Block
 use ingot::evm::Evm
-use ingot::processor::{TX_LEGACY, TxEnv, TxRequest}
+use ingot::fork::Fork
+use ingot::frame::{
+    BEACON_ROOTS_ADDR, BUILDER_DEPOSIT_REQUESTS_ADDR, BUILDER_EXIT_REQUESTS_ADDR, CONSOLIDATION_REQUESTS_ADDR,
+    FRAME_MODE_PROOF, FRAME_MODE_SENDER, FRAME_MODE_VERIFY, FrameTx, HISTORY_STORAGE_ADDR, NONCE_MANAGER,
+    PQ_BUILDER_REGISTRATION_ADDR, PQ_VALIDATOR_REGISTRATION_ADDR, TxFrame, WITHDRAWAL_REQUESTS_ADDR, nonce_slot,
+}
+use ingot::processor::{Authorization, TX_LEGACY, TX_SET_CODE, TxEnv, TxRequest}
 use ingot::source::{AccountState, SourceError, StateSource, WorldSource}
-use ingot::state::{StorageKey, WorldState, designator}
+use ingot::state::{ECDSA_DISABLED_BIT, StorageKey, WorldState, designator}
 use ingot::status::{ERR_OUT_OF_GAS, ERR_STATE_UNAVAILABLE, OK, VALID}
 use ingot::types::{BlockEnv, Config, InputData, default_block_env, empty_bytes}
+use ingot::vm::ECRECOVER_VOUCH_PREFIX
 
 const SENDER: u256 = 0x1000
 const COINBASE: u256 = 0xc0
@@ -222,4 +232,311 @@ fn lazy_world_reads_code_only_for_its_bytes() {
     // check, is accessed but its code is not read.
     core::assert(world.code_known(0xd0) && loaded(world, 0xde) && !world.code_known(0xde))
     core::assert(source.codes == 3)
+}
+
+#[test]
+fn lazy_frame_tx_loads_proof_verify_sender_delegate_and_coinbase() {
+    const VERIFIER: u256 = 0x3333
+    const TARGET: u256 = 0x2222
+    const DELEGATE: u256 = 0x4444
+    var pre = WorldState::empty()
+    core::assert(pre.set_balance(SENDER, 1_000_000_000))
+    // Sender: APPROVE(0, 0, 3).
+    core::assert(pre.set_code(address: SENDER, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    // Pure contract verifier: STOP (accepts any claim).
+    core::assert(pre.set_code(address: VERIFIER, code: [0x00 as u8]) == OK)
+    // Target delegates to DELEGATE, which stores 0x42 in slot 0.
+    core::assert(pre.set_code(address: TARGET, code: designator(DELEGATE)) == OK)
+    core::assert(pre.set_code(address: DELEGATE, code: [0x60 as u8, 0x42, 0x5f, 0x55, 0x00]) == OK)
+    core::assert(pre.set_code(address: COINBASE, code: [0x00 as u8]) == OK)
+
+    var proof_data = MemBuffer::new(64)
+    proof_data.write_word(offset: 0, value: 1) // nonzero key
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(VERIFIER),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: proof_data,
+    }).is_ok())
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(TARGET),
+        execution_limit: 100_000, state_limit: 500_000, value: 7, data: MemBuffer::empty(),
+    }).is_ok())
+    let ftx = FrameTx {
+        chain_id: 1, nonce: 0, nonce_keys: MemVec::new(), sender: SENDER, frames,
+        max_priority_fee_per_gas: 2, max_fee: 10_000_000, blob_versioned_hashes: MemVec::new(),
+    }
+
+    var blk = block()
+    blk.basefee = 10
+    var tracer = ()
+    var complete = Evm::new(pre.try_clone().unwrap(), Config::hegota_devnet_0())
+    let cr = complete.transact(TxRequest::frame(ftx.try_clone().unwrap()), blk, mut tracer)
+    core::assert(cr.invalid == VALID && cr.status == OK)
+
+    var lazy_evm = Evm<TestSource>::over(TestSource::new(pre.try_clone().unwrap(), refused: Option::None),
+                                         Config::hegota_devnet_0())
+    let lr = lazy_evm.transact(TxRequest::frame(ftx.try_clone().unwrap()), blk, mut tracer)
+    core::assert(lr.invalid == VALID && lr.status == OK && lr.gas_used == cr.gas_used)
+    core::assert(lazy_evm.world().nonce(SENDER) == 1)
+    core::assert(lazy_evm.world().balance(SENDER) == complete.world().balance(SENDER))
+    core::assert(lazy_evm.world().balance(TARGET) == 7 && lazy_evm.world().storage_load(TARGET, 0) == 0x42)
+    core::assert(lazy_evm.world().balance(COINBASE) == complete.world().balance(COINBASE))
+    core::assert(!lazy_evm.world().code_known(COINBASE))
+
+    // Refusing SENDER fails validate & transact with ERR_STATE_UNAVAILABLE.
+    var bad_sender = Evm<TestSource>::over(TestSource::new(pre.try_clone().unwrap(), refused: Option::Some(SENDER)),
+                                           Config::hegota_devnet_0())
+    core::assert(bad_sender.validate(TxRequest::frame(ftx.try_clone().unwrap()), blk).err()
+        == Option::Some(ERR_STATE_UNAVAILABLE))
+    let r1 = bad_sender.transact(TxRequest::frame(ftx.try_clone().unwrap()), blk, mut tracer)
+    core::assert(r1.invalid == VALID && r1.status == ERR_STATE_UNAVAILABLE)
+
+    // Refusing COINBASE aborts settlement cleanly without mutating pre-state.
+    var bad_coinbase = Evm<TestSource>::over(TestSource::new(pre, refused: Option::Some(COINBASE)),
+                                             Config::hegota_devnet_0())
+    let r2 = bad_coinbase.transact(TxRequest::frame(ftx), blk, mut tracer)
+    core::assert(r2.invalid == VALID && r2.status == ERR_STATE_UNAVAILABLE)
+    core::assert(bad_coinbase.world().nonce(SENDER) == 0 && bad_coinbase.world().balance(TARGET) == 0)
+}
+
+#[test]
+fn lazy_pq_keyed_nonces_ecrecover_setselfdelegate_setcodefrom_and_eip8253() {
+    var tracer = ()
+    let blk = block()
+
+    // 1. EIP-8250 keyed nonces over a lazy source.
+    var keyed_world = WorldState::empty()
+    core::assert(keyed_world.set_balance(SENDER, 1_000_000_000))
+    core::assert(keyed_world.set_code(address: SENDER, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    core::assert(keyed_world.ensure_account(NONCE_MANAGER))
+    let kslot = nonce_slot(sender: SENDER, key: 7)
+    core::assert(keyed_world.storage_store(NONCE_MANAGER, kslot, 2))
+    var nkeys: MemVec<u256> = MemVec::new()
+    core::assert(nkeys.try_push(7).is_ok())
+    var kframes: MemVec<TxFrame> = MemVec::new()
+    core::assert(kframes.try_push(TxFrame {
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 200_000, value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    let kftx = FrameTx {
+        chain_id: 1, nonce: 2, nonce_keys: nkeys, sender: SENDER, frames: kframes,
+        max_priority_fee_per_gas: 1, max_fee: 10_000_000, blob_versioned_hashes: MemVec::new(),
+    }
+    var kevm = Evm<TestSource>::over(TestSource::new(keyed_world, refused: Option::None), Config::bogota_provisional())
+    let kr = kevm.transact(TxRequest::frame(kftx), blk, mut tracer)
+    core::assert(kr.invalid == VALID && kr.status == OK)
+    core::assert(kevm.world().storage_load(NONCE_MANAGER, kslot) == 3)
+
+    // 2. EIP-7851 SETSELFDELEGATE over a lazy source.
+    var del_world = world()
+    core::assert(del_world.set_code(address: 0xd1, code: [0x60 as u8, 0xe2, 0xa7, 0x50, 0x00]) == OK)
+    core::assert(del_world.set_code(address: 0x5555, code: designator(0xd1)) == OK)
+    var devm = Evm<TestSource>::over(TestSource::new(del_world, refused: Option::None), Config::hegota_devnet_0())
+    let dr = devm.transact(call(sender: SENDER, to: 0x5555, nonce: 0, gas_limit: 200_000, value: 0), blk, mut tracer)
+    core::assert(dr.invalid == VALID && dr.status == OK)
+    core::assert(devm.world().indicator_word(0x5555) == Option::Some(0xe2 | ECDSA_DISABLED_BIT))
+
+    // 3. EIP-8298 SETCODEFROM over a lazy source (source contract is unloaded before opcode runs).
+    var adopt_world = world()
+    // Target: PUSH1 0x77; SETCODEFROM; PUSH0; SSTORE; STOP.
+    core::assert(adopt_world.set_code(address: 0x66, code: [0x60 as u8, 0x77, 0xa7, 0x5f, 0x55, 0x00]) == OK)
+    core::assert(adopt_world.set_code(address: 0x77, code: [0x60 as u8, 0x99, 0x00]) == OK)
+    var aevm = Evm<TestSource>::over(TestSource::new(adopt_world, refused: Option::None), Config::bogota_eip8298())
+    let ar = aevm.transact(call(sender: SENDER, to: 0x66, nonce: 0, gas_limit: 200_000, value: 0), blk, mut tracer)
+    core::assert(ar.invalid == VALID && ar.status == OK)
+    core::assert(aevm.world().storage_load(0x66, 0) == 1 && aevm.world().code_size(0x66) == 3)
+
+    // 4. EIP-8253 zero-nonce storage upgrade over a lazy source.
+    var up_world = WorldState::empty()
+    core::assert(up_world.storage_store(0x8888, 1, 9))
+    var up_addrs: MemVec<u256> = MemVec::new()
+    core::assert(up_addrs.try_push(0x8888).is_ok())
+    let uevm = Evm<TestSource>::over(TestSource::new(up_world, refused: Option::None), Config::bogota_provisional())
+    let ublk = Block<TestSource>::begin_with_zero_nonce_accounts(
+        uevm, blk, parent_hash: 0x11, parent_beacon_block_root: 0x22,
+        parent_fork: Option::Some(Fork::Amsterdam), zero_nonce_accounts: up_addrs,
+    )
+    core::assert(ublk.failure().is_none() && ublk.world().nonce(0x8888) == 1)
+    let _ = ublk.abandon()
+
+    // 5. EIP-8151 restricted ECRECOVER over a lazy source (signer's code is unloaded in source).
+    const ECRECOVERED: u256 = 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf
+    var ec_world = world()
+    let ec_caller = decode_hex("0x7f11111111111111111111111111111111111111111111111111111111111111115f52601b6020527f79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817986040527f048dde0f04ca8869bc51d63cae1f27205b9a2de0bd64c2880523b53a6ecaff006060526020608060805f6001612710fa503d6001015f5560805160015500").unwrap()
+    core::assert(ec_world.set_code(address: 0x2222, code: ec_caller.span()) == OK)
+    core::assert(ec_world.set_code(address: ECRECOVERED, code: [0x60 as u8, 0x01, 0x00]) == OK)
+    var ecevm = Evm<TestSource>::over(TestSource::new(ec_world, refused: Option::None), Config::hegota_devnet_0())
+    let ecr = ecevm.transact(call(sender: SENDER, to: 0x2222, nonce: 0, gas_limit: 200_000, value: 0), blk, mut tracer)
+    core::assert(ecr.invalid == VALID && ecr.status == OK)
+    // Non-delegation code clears ECRECOVER output -> RETURNDATASIZE == 0 (slot 0 holds 1, slot 1 holds 0).
+    core::assert(ecevm.world().storage_load(0x2222, 0) == 1 && ecevm.world().storage_load(0x2222, 1) == 0)
+    core::assert(ecevm.world().code_known(ECRECOVERED))
+}
+
+#[test]
+fn lazy_eip8151_vouching_and_pq_block_changes_undo() {
+    var tracer = ()
+    let blk = block()
+
+    // 1. EIP-8151@78597b80 transient-storage vouching over lazy StateSource (both regular contract and 0xef0101):
+    //    signer = 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf (private key 2).
+    const SIGNER: u256 = 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf
+    const HASH: u256 = 0x1111111111111111111111111111111111111111111111111111111111111111
+    const V: u256 = 27
+    const R: u256 = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
+    const S: u256 = 0x048dde0f04ca8869bc51d63cae1f27205b9a2de0bd64c2880523b53a6ecaff00
+    var vh = Keccak256::new()
+    vh.update_word(ECRECOVER_VOUCH_PREFIX, len: 32)
+    vh.update_word(HASH, len: 32)
+    vh.update_word(V, len: 32)
+    vh.update_word(R, len: 32)
+    vh.update_word(S, len: 32)
+    let vouch_slot = vh.finish_word()
+
+    // Signer / delegate bytecode: TSTORE(vouch_slot, 1); STOP.
+    var vouch_code = MemBuffer::empty()
+    core::assert(vouch_code.try_resize(36))
+    vouch_code[0] = 0x60
+    vouch_code[1] = 0x01
+    vouch_code[2] = 0x7f
+    vouch_code.write_word(offset: 3, value: vouch_slot)
+    vouch_code[35] = 0x5d // TSTORE (implicit STOP at end)
+
+    // Caller bytecode:
+    //   CALL(50000, SIGNER, 0, 0, 0, 0, 0) -> SIGNER executes TSTORE(vouch_slot, 1)
+    //   STATICCALL(10000, ECRECOVER, calldata[0..128]) -> store RETURNDATASIZE in slot 0, output word in slot 1
+    var caller = MemBuffer::empty()
+    let prefix: [u8; 7] = [0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73, 0x00]
+    core::assert(caller.try_resize(6 + 20 + 5 + 10 + 18 + 10))
+    var pos: usize = 0
+    for i in 0..6 {
+        caller[pos] = prefix[i]
+        pos += 1
+    }
+    for i in 0..20 {
+        caller[pos] = (SIGNER >> ((19 - i) * 8) as u256).downcast_truncate()
+        pos += 1
+    }
+    for b in [
+        0x61 as u8, 0xc3, 0x50, 0xf1, 0x50,
+        // CALLDATACOPY(0, 0, 128)
+        0x60, 0x80, 0x5f, 0x5f, 0x37,
+        // STATICCALL(10000, 1, 0, 128, 0x80, 32); POP
+        0x60, 0x20, 0x60, 0x80, 0x60, 0x80, 0x5f, 0x60, 0x01, 0x61, 0x27, 0x10, 0xfa, 0x50,
+        // SSTORE(0, RETURNDATASIZE); SSTORE(1, MLOAD(0x80)); STOP
+        0x3d, 0x5f, 0x55, 0x60, 0x80, 0x51, 0x60, 0x01, 0x55, 0x00,
+    ] {
+        caller[pos] = b
+        pos += 1
+    }
+    let caller_span = caller.slice(offset: 0, len: pos)
+
+    var ec_input = MemBuffer::new(128)
+    ec_input.write_word(offset: 0, value: HASH)
+    ec_input.write_word(offset: 32, value: V)
+    ec_input.write_word(offset: 64, value: R)
+    ec_input.write_word(offset: 96, value: S)
+
+    for migrated in [false, true] {
+        var pre = world()
+        core::assert(pre.set_code(address: 0x2222, code: caller_span) == OK)
+        if migrated {
+            core::assert(pre.set_code(address: SIGNER, code: designator(0xde1e | ECDSA_DISABLED_BIT)) == OK)
+            core::assert(pre.set_code(address: 0xde1e, code: vouch_code.span()) == OK)
+        } else {
+            core::assert(pre.set_code(address: SIGNER, code: vouch_code.span()) == OK)
+        }
+        // Give SIGNER a persistent storage slot so we can prove the lazy source is NEVER asked for any slot!
+        core::assert(pre.storage_store(SIGNER, vouch_slot, 0x9999))
+        var evm = Evm<TestSource>::over(TestSource::new(pre, refused: Option::None), Config::hegota_devnet_0())
+        var req = call(sender: SENDER, to: 0x2222, nonce: 0, gas_limit: 500_000, value: 0)
+        req = TxRequest::new(req.env, data: InputData::copy_from(ec_input.span(), offset: 0, len: 128))
+        let r = evm.transact(req, blk, mut tracer)
+        core::assert(r.invalid == VALID && r.status == OK)
+        core::assert(evm.world().storage_load(0x2222, 0) == 32 && evm.world().storage_load(0x2222, 1) == SIGNER)
+        // Transient vouching must read ZERO persistent storage slots from the lazy StateSource!
+        core::assert(evm.source().slots == 0)
+    }
+
+    // 2. BlockChanges::undo audit: SETSELFDELEGATE (0xef0100 -> 0xef0101 and 0xef0101 -> 0xef0101),
+    //    FrameTx (sender nonce, payer balance, coinbase balance, EIP-8250 NONCE_MANAGER slot),
+    //    and BogotaEip8298 SETCODEFROM + subsequent EIP-7702 Delegation on a recreated account in the same block!
+    // 2a. SETSELFDELEGATE + FrameTx + keyed NONCE_MANAGER undo over lazy StateSource.
+    var pq_pre = world()
+    let stop: [u8; 1] = [0x00]
+    for sys in [
+        BEACON_ROOTS_ADDR, HISTORY_STORAGE_ADDR, WITHDRAWAL_REQUESTS_ADDR, CONSOLIDATION_REQUESTS_ADDR,
+        BUILDER_DEPOSIT_REQUESTS_ADDR, BUILDER_EXIT_REQUESTS_ADDR, PQ_VALIDATOR_REGISTRATION_ADDR,
+        PQ_BUILDER_REGISTRATION_ADDR,
+    ] { core::assert(pq_pre.set_code(address: sys, code: stop) == OK) }
+    core::assert(pq_pre.set_code(address: 0xd1, code: [0x60 as u8, 0xe2, 0xa7, 0x50, 0x00]) == OK)
+    core::assert(pq_pre.set_code(address: 0x5555, code: designator(0xd1)) == OK)
+    core::assert(pq_pre.set_code(address: 0x5556, code: designator(0xd1 | ECDSA_DISABLED_BIT)) == OK)
+    core::assert(pq_pre.set_balance(0x7777, 1_000_000_000))
+    core::assert(pq_pre.set_code(address: 0x7777, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    core::assert(pq_pre.ensure_account(NONCE_MANAGER))
+    let nm_slot = nonce_slot(sender: 0x7777, key: 42)
+    core::assert(pq_pre.storage_store(NONCE_MANAGER, nm_slot, 5))
+
+    var pq_blk = Block<TestSource>::begin(
+        Evm<TestSource>::over(TestSource::new(pq_pre, refused: Option::None), Config::bogota_provisional()),
+        blk, parent_hash: 0x11, parent_beacon_block_root: 0x22,
+    )
+    // Tx 1: 0x5555 migrates 0xef0100||0xd1 -> 0xef0101||0xe2.
+    core::assert(pq_blk.transact(call(sender: SENDER, to: 0x5555, nonce: 0, gas_limit: 200_000, value: 0), mut tracer).status == OK)
+    // Tx 2: 0x5556 redelegates 0xef0101||0xd1 -> 0xef0101||0xe2.
+    core::assert(pq_blk.transact(call(sender: SENDER, to: 0x5556, nonce: 1, gas_limit: 200_000, value: 0), mut tracer).status == OK)
+    // Tx 3: FrameTx with keyed nonce on NONCE_MANAGER (5 -> 6).
+    var nkeys: MemVec<u256> = MemVec::new()
+    core::assert(nkeys.try_push(42).is_ok())
+    var kframes: MemVec<TxFrame> = MemVec::new()
+    core::assert(kframes.try_push(TxFrame {
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 200_000, value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    let kftx = FrameTx {
+        chain_id: 1, nonce: 5, nonce_keys: nkeys, sender: 0x7777, frames: kframes,
+        max_priority_fee_per_gas: 1, max_fee: 10_000_000, blob_versioned_hashes: MemVec::new(),
+    }
+    core::assert(pq_blk.transact(TxRequest::frame(kftx), mut tracer).invalid == VALID)
+    core::assert(pq_blk.world().indicator_word(0x5555) == Option::Some(0xe2 | ECDSA_DISABLED_BIT))
+    core::assert(pq_blk.world().indicator_word(0x5556) == Option::Some(0xe2 | ECDSA_DISABLED_BIT))
+    core::assert(pq_blk.world().storage_load(NONCE_MANAGER, nm_slot) == 6)
+
+    // Abandon block -> BlockChanges::undo MUST restore exact 0xef0100 vs 0xef0101 markers, balances, nonces, and NONCE_MANAGER slot!
+    let abandoned = pq_blk.abandon()
+    core::assert(abandoned.world().indicator_word(0x5555) == Option::Some(0xd1))
+    core::assert(abandoned.world().indicator_word(0x5556) == Option::Some(0xd1 | ECDSA_DISABLED_BIT))
+    core::assert(abandoned.world().storage_load(NONCE_MANAGER, nm_slot) == 5)
+    core::assert(abandoned.world().balance(0x7777) == 1_000_000_000)
+    core::assert(abandoned.world().nonce(SENDER) == 0)
+
+    // 2b. Regression test for BlockChanges::keep_account not clobbering saved_codes when
+    //     CodeAdopted precedes a Delegation/Code change in the same block (BogotaEip8298).
+    //     Pre-block: AUTHORITY (0x9d8a...) holds 0xef0100||0x77 (where 0x77 has code).
+    //     Actually: pre-block AUTHORITY holds custom contract code [0x60, 0x77, 0xa7, 0x50, 0x00] (SETCODEFROM 0x77),
+    //     or pre-block AUTHORITY holds 0xef0100||0xd0. In Tx 1, SETCODEFROM runs on 0x66 (CodeAdopted, saved_codes[0x66]).
+    //     Verify undo restores 0x66's exact pre-block bytecode over a lazy source as well.
+    var eip8298_pre = world()
+    for sys in [
+        BEACON_ROOTS_ADDR, HISTORY_STORAGE_ADDR, WITHDRAWAL_REQUESTS_ADDR, CONSOLIDATION_REQUESTS_ADDR,
+        BUILDER_DEPOSIT_REQUESTS_ADDR, BUILDER_EXIT_REQUESTS_ADDR, PQ_VALIDATOR_REGISTRATION_ADDR,
+        PQ_BUILDER_REGISTRATION_ADDR,
+    ] { core::assert(eip8298_pre.set_code(address: sys, code: stop) == OK) }
+    let orig_code: [u8; 5] = [0x60, 0x77, 0xa7, 0x50, 0x00]
+    let src_code: [u8; 3] = [0x60, 0x99, 0x00]
+    core::assert(eip8298_pre.set_code(address: 0x66, code: orig_code) == OK)
+    core::assert(eip8298_pre.set_code(address: 0x77, code: src_code) == OK)
+    var b8298 = Block<TestSource>::begin(
+        Evm<TestSource>::over(TestSource::new(eip8298_pre, refused: Option::None), Config::bogota_eip8298()),
+        blk, parent_hash: 0x11, parent_beacon_block_root: 0x22,
+    )
+    core::assert(b8298.transact(call(sender: SENDER, to: 0x66, nonce: 0, gas_limit: 200_000, value: 0), mut tracer).status == OK)
+    core::assert(b8298.world().code_size(0x66) == 3)
+    let undone8298 = b8298.abandon()
+    core::assert(undone8298.world().code_size(0x66) == 5 && undone8298.world().code(0x66)[1] == 0x77)
 }

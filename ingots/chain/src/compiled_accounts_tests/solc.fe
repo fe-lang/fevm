@@ -1,0 +1,449 @@
+// Output of the classic Solidity draft compiler (solc, EVM version Bogota) run in a frame transaction
+// (EIP-8141, draft). Three artifacts, each in `ingot::artifacts` with its source, compiler commit, build
+// command, length and keccak256:
+//   YUL      frame_account.yul, 76 bytes (the optimised and the unoptimised build are identical)
+//   SOL_OPT  FrameAccount.sol with --optimize, 415 bytes (311 of code and 104 of metadata)
+//   SOL_UNOPT FrameAccount.sol without --optimize, 553 bytes (449 of code and 104 of metadata)
+// All three do the same: they read the mode of the frame they run in (TXPARAM 0x0a, FRAMEPARAM mode 2) and
+//   VERIFY (mode 1)  if HASCLAIM(0x81a1, 0x7e5f...5bdf, TXPARAM 0x08) holds, APPROVE(0, 0, 3), otherwise
+//                    REVERT(0, 0)
+//   SENDER (mode 2)  SSTORE(0, TXPARAM 0x09) and SSTORE(1, FRAMEDATALOAD(0, current frame)), then stop
+//   any other mode   REVERT(0, 0)
+// They dispatch on the frame mode, not on a function selector, which the Fe and solcore-rs contracts of
+// compiled_accounts_tests.fe do (validate() and record()); the gas
+// figures of those files are therefore not figures for identical programs. The Solidity contract also has
+// two public getters, firstWord() 0x20cb3a4a (slot 1) and framesSeen() 0x36af4cfd (slot 0), reached by
+// call data of an ordinary transaction. The key 0x7e5f...5bdf is the address of the secp256k1 private key
+// 1, the signer of `FrameTxBuilder::sign_secp256k1_priv1`; the account is 0xacc0.
+//
+// The transactions are made by `FrameTxBuilder` and go through the encoder and the decoder of the Bogota
+// rules. With a proof (and 3 frames):
+//   frame 0 PROOF   target 0x81a1, limit 3100, claim key 0x7e5f...5bdf, message the signature hash
+//   frame 1 VERIFY  target the account, flags 3, limit 100000, no data
+//   frame 2 SENDER  target the account, limits 100000 and 400000, data 32 bytes 0xc0ffee01 || 28 * 0x11
+// "Without a proof" omits frame 0. "With a DEFAULT frame" puts a frame 2, DEFAULT with flags 0, limit
+// 100000 and no data, to the account between VERIFY and SENDER (4 frames, the SENDER frame is frame 3).
+// Chain 1, nonce 0, sender the account, fee budget 100000000, priority fee 2, base fee 10.
+//
+// Expected from the rules, derived before the first run. The instruction path of each frame was read from
+// the annotated listings of the samples (the disassembly of the artifact) and summed with the prices
+// below by a small awk program over that disassembly and a list of pc ranges (not fevm, not Python).
+// The list of pc ranges is part of the derivation and is given in the table below.
+//  - A frame's execution gas is the warm access of its target, 100 (the account is the sender, which the
+//    transaction warms), plus its instructions (EIP-8141, Behavior). Prices: PUSH0 2, PUSHn/DUP/SWAP/EQ/
+//    LT/ISZERO/SUB/ADD/SHR/AND/MLOAD/MSTORE/CALLDATALOAD 3, POP 2, CALLVALUE and CALLDATASIZE 2, JUMP 8,
+//    JUMPI 10, JUMPDEST 1, TXPARAM 2, FRAMEPARAM 2, FRAMEDATALOAD 3, HASCLAIM 3, STOP, REVERT, RETURN and
+//    APPROVE 0 (APPROVE has no base cost; its memory region is empty), memory 3 per word (and the words
+//    squared over 512), an SSTORE of a new slot 2100 (cold) + 10000 (write, EIP-8038), an SLOAD of a cold
+//    slot 2100.
+//  - A revert returns the unspent gas (EIP-8141, Gas Accounting): the frame is charged what it used.
+//  - The first MSTORE of the Solidity free memory pointer, mstore(0x40, 0x80), grows memory to 3 words: 9.
+//  - A SENDER frame with two new slots charges 2 * 97920 = 195840 state gas (EIP-8037).
+//  - A PROOF frame is charged its whole limit, 3100.
+//  - Transaction gas: the intrinsic gas is 12000 + 475 per frame + 4 per token of frame data (a byte is 1
+//    token and 3 more when nonzero; a PROOF frame counts its 64 byte claim that way and each of the 65
+//    proof bytes as 4 tokens), and gas used is the intrinsic gas plus the execution gas and the state gas
+//    of the frames. With 3 frames: 13425 + 4 * (124 + 260 + 128) = 15473 (the claim has 20 nonzero bytes,
+//    the SENDER data 32). With 4 frames: 15948. The calldata floor (13425 or 13900 + 64 per data byte,
+//    161 bytes) is lower, 23729 and 24204.
+//  - Payment: the account pays the base fee 10 and the priority fee 2 per unit of gas used, the
+//    coinbase gets the priority fee, the account's nonce becomes 1.
+//
+// Instruction paths (pc ranges, every instruction inside each) and their static gas, with the
+// instruction count in brackets; add 100 for the access, 9 for the Solidity memory growth, and the
+// dynamic parts named:
+//   YUL    VERIFY (proved)  0000-000d 0023-0042 0046-004b                       72 [23]
+//          VERIFY (no proof) 0000-000d 0023-0042 0043-0045                      68 [21]
+//          SENDER           0000-0013 0017-0022                                 70 [24] + 2 SSTORE
+//          DEFAULT          0000-0016                                           59 [17]
+//   SOL_OPT  common (empty data)  0000-000c 0028-0030 00a1-00a9 0031-003c 00aa-00b4 003d-0047
+//          VERIFY (proved)  common 0048-004e 00b5-00d7 010c-0114 00d8-00dc 0115-0121 00dd-00eb   294 [91]
+//          VERIFY (no proof) common 0048-004e 00b5-00d7 010c-0114 00d8-00dc 0115-0121 00dd-00e2
+//                           0062-0065                                                            286 [89]
+//          SENDER (data of 32 bytes: the selector dispatch finds no entry and falls into the fallback)
+//                           0000-0030 00a1-00a9 0031-003c 00aa-00b4 003d-0047 0051-0061 00ef-00f6
+//                           0122-012a 00f7-0105 012b-0135 0106-010b 004f-0050            364 [112] + 2 SSTORE
+//          DEFAULT          common 0051-0059 0062-0065                                   181 [57]
+//          firstWord()      0000-001c 0066-006d 0071-007a 007b-008c                      145 [45] + SLOAD + 6
+//          framesSeen()     0000-0027 008d-0094 0098-00a0 007b-008c                      166 [50] + SLOAD + 6
+//   SOL_UNOPT common (empty data) 0000-000c 002c-0035 00ca-00d2 0036-0041 00d3-00de 0042-004c
+//          VERIFY (proved)  common 004d-0053 00df-0117 015c-0164 0118-011c 0165-0172 011d-0122
+//                           0123-012b 0173-0177                                          319 [99]
+//          VERIFY (no proof) common 004d-0053 00df-0117 015c-0164 0118-011c 0165-0172 011d-0122
+//                           012d-0130                                                    299 [94]
+//          SENDER           0000-002b 002d-0035 00ca-00d2 0036-0041 00d3-00de 0042-004c 0059-0061
+//                           0062-0069 0131-0138 017a-0182 0139-0147 0183-018e 0148-0150
+//                           006a-006e 0073-0075                                          402 [123] + 2 SSTORE
+//          DEFAULT          common 0059-0061 006f-0072                                   185 [59]
+//          firstWord()      0000-001c 0076-007d 0081-0089 0151-0156 008a-0096 01a7-01b9
+//                           0198-01a0 018f-0197 01a1-01a6 01ba-01bf 0097-009f            288 [89] + SLOAD + 6
+//          framesSeen()     0000-0027 00a0-00a7 00ab-00b3 0157-015b 00b4-00c0 01a7-01b9
+//                           0198-01a0 018f-0197 01a1-01a6 01ba-01bf 00c1-00c9            309 [94] + SLOAD + 6
+//   (a getter skips the revert branch of the callvalue check, which is why its ranges are split; + 6 is the growth
+//   of memory from 3 to 5 words for the returned word; SLOAD is a cold 2100)
+// Per frame execution gas (100 + static + 9 + dynamic):
+//                   VERIFY  VERIFY(no proof)  SENDER                    DEFAULT
+//   YUL               172        168          100 + 70 + 24200 = 24370     159
+//   SOL_OPT           403        395          100 + 364 + 9 + 24200 = 24673  290
+//   SOL_UNOPT         428        408          100 + 402 + 9 + 24200 = 24711  294
+// Per transaction gas used (3 frames and 4 frames):
+//   YUL        15473 + 3100 + 172 + 24370 + 195840 = 238955    15948 + 3100 + 172 + 159 + 24370 + 195840 = 239589
+//   SOL_OPT    15473 + 3100 + 403 + 24673 + 195840 = 239489    15948 + 3100 + 403 + 290 + 24673 + 195840 = 240254
+//   SOL_UNOPT  15473 + 3100 + 428 + 24711 + 195840 = 239552    15948 + 3100 + 428 + 294 + 24711 + 195840 = 240321
+// Ordinary transaction to a getter (12000 + the recipient's cold access 3000 + 4 * 16 tokens of the
+// 4 byte selector = 15064, plus the execution gas, 145 + 9 + 2100 + 6 for firstWord in SOL_OPT and so on):
+//   SOL_OPT    firstWord 15064 + 2260 = 17324    framesSeen 15064 + 2281 = 17345
+//   SOL_UNOPT  firstWord 15064 + 2403 = 17467    framesSeen 15064 + 2424 = 17488
+// The calldata floor of such a call, 15000 + 64 * 4 = 15256, is lower. The destination is warm and
+// the slot is cold. An ordinary transaction that halts uses all of its gas, here 200000.
+//
+// Comparison with the other compilers (VERIFY frame gas includes the 100 of the access; sizes are runtime
+// bytes; the figures come from this file and the two compiled-contract files of the same kind). The solc
+// samples choose their branch by the mode of the frame they run in, and the others by a four byte function
+// selector in the frame data (the Fe code also reverts on a call value), so these are not identical
+// programs and the figures show the cost of each compiler's output for similar work, not for one program.
+//                                   runtime bytes     VERIFY frame gas     SENDER frame gas
+//   Fe (FrameE2eAccount)                  117               265                 24397
+//   solcore-rs through Sonatina           205               299                 24538
+//   solcore-rs through Yul               2249              2992                 28571
+//   solc, Yul account                      76               172                 24370
+//   solc, Solidity, optimised         415 (311 + 104 metadata)   403             24673
+//   solc, Solidity, unoptimised       553 (449 + 104 metadata)   428             24711
+//
+// Corrections after the first run, which failed three tests; each was made from the disassembly and the
+// proposal text, not from the output of fevm. The first derivation of the getters took one pc range that
+// included the revert branch of the callvalue check (three instructions, 4 gas, never executed), so it was
+// 4 gas too high for each getter. The first derivation for the assertion sample at BogotaProvisional left
+// out the priced nonce calldata of EIP-8250 (see provisional_compiled_tests.fe). The per-frame figures of
+// all the frame transactions held at the first run.
+use fevm::testing::TEST_COINBASE as COINBASE
+use ingot::test_support::{
+    call_account, frame_block,
+}
+use fevm::gas::STORAGE_SET
+use fevm::frame::ENTRY_POINT
+use core::{MemBuffer, MemSpan, Option}
+use std::text::decode_hex
+use fevm::{BlockEnv, Config, Evm, Fork, FrameTxBuilder, InputData, Receipt, TxEnv, TxRequest, WorldState, default_block_env}
+use fevm::frame::{FRAME_STATUS_FAILURE, FRAME_STATUS_SUCCESS, SECP256K1_VERIFIER}
+use fevm::frame_builder::PRIV1_ADDRESS
+use fevm::processor::TX_FEE_MARKET
+use fevm::status::{ERR_REVERT, ERR_UNAVAILABLE, INVALID_VERIFY_FRAME, OK, VALID}
+use fevm::trace::Trace
+use ingot::artifacts::{
+    SOLC_FRAME_ACCOUNT_SOL_OPT_KECCAK256, SOLC_FRAME_ACCOUNT_SOL_OPT_LEN, SOLC_FRAME_ACCOUNT_SOL_UNOPT_KECCAK256,
+    SOLC_FRAME_ACCOUNT_SOL_UNOPT_LEN, SOLC_FRAME_ACCOUNT_YUL_KECCAK256, SOLC_FRAME_ACCOUNT_YUL_LEN,
+    solc_frame_account_sol_opt, solc_frame_account_sol_unopt, solc_frame_account_yul,
+}
+use ingot::transaction::decode_transaction_at
+use keccak::keccak256_word
+
+const ACCOUNT: u256 = 0xacc0
+const ACCOUNT_BALANCE: u256 = 1_000_000_000
+const BASE_FEE: u256 = 10
+const PRIORITY_FEE: u256 = 2
+// The first word of the SENDER frame's data: 0xc0ffee01 followed by 28 bytes of 0x11.
+const SENDER_WORD: u256 = 0xc0ffee0111111111111111111111111111111111111111111111111111111111
+const FRAME_LIMIT: u64 = 100_000
+const SENDER_STATE_GAS: u64 = 2 * STORAGE_SET
+const CALLER: u256 = 0x1000
+const CALLER_BALANCE: u256 = 1_000_000_000_000
+const CALL_GAS_LIMIT: u64 = 200_000
+// Words that the account's storage holds before the getter tests (slot 0 and slot 1).
+const SLOT0: u256 = 0x0a11
+const SLOT1: u256 = 0x0b22
+
+// The account with the compiled code, funded to pay for a frame transaction, with `slot0` and `slot1` in storage.
+fn world_with(_ code: MemSpan, slot0: u256, slot1: u256) -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_balance(ACCOUNT, ACCOUNT_BALANCE))
+    core::assert(world.set_code(address: ACCOUNT, code: code) == OK)
+    core::assert(world.storage_store(ACCOUNT, 0, slot0))
+    core::assert(world.storage_store(ACCOUNT, 1, slot1))
+    world
+}
+
+fn sender_data() -> MemBuffer {
+    let bytes = decode_hex("0xc0ffee0111111111111111111111111111111111111111111111111111111111").unwrap()
+    core::assert(bytes.len() == 32)
+    MemBuffer::try_from_span(bytes.span()).unwrap()
+}
+
+// The transaction of the header, encoded with the Bogota rules; the proof is signed with private key 1.
+fn raw_tx(proof: bool, default_frame: bool) -> MemBuffer {
+    var b = FrameTxBuilder::new(chain_id: 1, sender: ACCOUNT, nonce: 0, max_fee: 100_000_000,
+                                max_priority_fee_per_gas: 2)
+    if proof {
+        let _ = b.proof(verifier: SECP256K1_VERIFIER, key: PRIV1_ADDRESS, proof_len: 65, limit: 3_100)
+    }
+    let _ = b.verify(target: Option::Some(ACCOUNT), scope: 3, limit: FRAME_LIMIT, data: MemBuffer::empty())
+    if default_frame {
+        let _ = b.default_frame(target: Option::Some(ACCOUNT), flags: 0, limit: FRAME_LIMIT, state_limit: 0,
+                                data: MemBuffer::empty())
+    }
+    let _ = b.sender(target: Option::Some(ACCOUNT), limit: FRAME_LIMIT, state_limit: 400_000, value: 0,
+                     data: sender_data())
+    if proof { b.sign_secp256k1_priv1(index: 0) }
+    b.encode()
+}
+
+fn run_frame_tx(_ code: MemSpan, proof: bool, default_frame: bool, _ trace: mut Trace) -> (Evm, Receipt) {
+    let raw = raw_tx(proof, default_frame)
+    let (request, _hash) = decode_transaction_at(fork: Fork::HegotaDevnet0, raw.span()).unwrap()
+    var evm = Evm::new(world_with(code, slot0: 0, slot1: 0), Config::hegota_devnet_0())
+    let receipt = evm.transact(request, frame_block(), mut trace)
+    (evm, receipt)
+}
+
+// Checks of the paid frame transaction that the two transactions with a proof share. `gas_used` is the
+// derived total of the header; the payer pays 12 per unit and the coinbase gets 2.
+fn check_settled(_ evm: Evm, _ rc: Receipt, gas_used: u64) {
+    core::assert(rc.invalid == VALID)
+    core::assert(rc.payer == Option::Some(ACCOUNT))
+    core::assert(rc.gas_used == gas_used)
+    core::assert(rc.state_gas_used == SENDER_STATE_GAS)
+    core::assert(rc.execution_gas_used == gas_used - SENDER_STATE_GAS)
+    core::assert(evm.world().nonce(ACCOUNT) == 1)
+    core::assert(evm.world().balance(ACCOUNT) == ACCOUNT_BALANCE - gas_used as u256 * (BASE_FEE + PRIORITY_FEE))
+    core::assert(evm.world().balance(COINBASE) == gas_used as u256 * PRIORITY_FEE)
+}
+
+// 1. The proved transaction: the three frames succeed, the VERIFY frame approves execution and payment,
+// the SENDER frame records the frame count (3) in slot 0 and the first word of its data in slot 1.
+// The trace shows the VERIFY frame as a static call from the entry point that ends with the gas it did
+// not use (the limit less the derived frame gas), and the SENDER frame as a call from the account.
+fn check_approves_and_records(_ code: MemSpan, verify_gas: u64, sender_gas: u64, gas_used: u64) {
+    var trace = Trace::new(steps: false, calls: true)
+    let (evm, rc) = run_frame_tx(code, proof: true, default_frame: false, mut trace)
+    check_settled(evm, rc, gas_used)
+    core::assert(rc.frame_receipts.len() == 3)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[0].execution_gas == 3_100)
+    core::assert(rc.frame_receipts[1].execution_gas == verify_gas)
+    core::assert(rc.frame_receipts[2].execution_gas == sender_gas)
+    core::assert(rc.frame_receipts[0].state_gas == 0)
+    core::assert(rc.frame_receipts[1].state_gas == 0)
+    core::assert(rc.frame_receipts[2].state_gas == SENDER_STATE_GAS)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == 3)
+    core::assert(evm.world().storage_load(ACCOUNT, 1) == SENDER_WORD)
+    // The PROOF frame runs no code. Frame 1 and frame 2 each enter and leave once.
+    core::assert(trace.call_count() == 4)
+    core::assert(trace.call(0).enter && trace.call(0).kind == 0xfa && trace.call(0).from == ENTRY_POINT)
+    core::assert(trace.call(1).status == OK && trace.call_data(1).len() == 0)
+    core::assert(trace.call(1).gas == FRAME_LIMIT - verify_gas)
+    core::assert(trace.call(2).enter && trace.call(2).kind == 0xf1 && trace.call(2).from == ACCOUNT)
+    core::assert(trace.call(3).status == OK && trace.call(3).gas == FRAME_LIMIT - sender_gas)
+}
+
+// 2. Without the PROOF frame HASCLAIM is false, so the VERIFY frame reverts with no data and the
+// transaction is invalid (EIP-8141: a VERIFY frame that reverts or halts invalidates the transaction,
+// fevm `INVALID_VERIFY_FRAME`). An invalid transaction changes no state, has no payer and no receipts.
+// The trace shows the frame's revert and the gas it left, the limit less `revert_gas`.
+fn check_invalid_without_proof(_ code: MemSpan, revert_gas: u64) {
+    var trace = Trace::new(steps: false, calls: true)
+    let (evm, rc) = run_frame_tx(code, proof: false, default_frame: false, mut trace)
+    core::assert(rc.invalid == INVALID_VERIFY_FRAME)
+    core::assert(rc.payer.is_none())
+    core::assert(rc.frame_receipts.len() == 0)
+    core::assert(evm.world().nonce(ACCOUNT) == 0)
+    core::assert(evm.world().balance(ACCOUNT) == ACCOUNT_BALANCE)
+    core::assert(evm.world().balance(COINBASE) == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 1) == 0)
+    core::assert(trace.call_count() == 2)
+    core::assert(trace.call(1).status == ERR_REVERT && trace.call_data(1).len() == 0)
+    core::assert(trace.call(1).gas == FRAME_LIMIT - revert_gas)
+}
+
+fn caller_world(_ code: MemSpan) -> WorldState {
+    var world = world_with(code, slot0: SLOT0, slot1: SLOT1)
+    core::assert(world.set_balance(CALLER, CALLER_BALANCE))
+    world
+}
+
+// 3. An ordinary transaction: TXPARAM is the first frame instruction on every path of the account
+// (the frame index is read first), and outside a frame transaction it halts exceptionally (EIP-8141,
+// Introspection; fevm `ERR_UNAVAILABLE`). An exceptional halt consumes all execution gas, so the
+// transaction uses its whole gas limit and the sender pays 200000 * 10 for each call; the nonce advances
+// and the account's storage and balance are unchanged. The two calls are one with no call data and one
+// with the call data 0xdeadbeef, which no selector of the contract matches.
+fn check_halts_in_ordinary_transaction(_ code: MemSpan) {
+    var evm = Evm::new(caller_world(code), Config::hegota_devnet_0())
+    let empty = MemBuffer::empty()
+    let first = call_account(mut evm, nonce: 0, empty.span())
+    core::assert(first.invalid == VALID)
+    core::assert(first.status == ERR_UNAVAILABLE)
+    core::assert(first.gas_used == CALL_GAS_LIMIT)
+    let unknown_data = decode_hex("0xdeadbeef").unwrap()
+    let second = call_account(mut evm, nonce: 1, unknown_data.span())
+    core::assert(second.invalid == VALID)
+    core::assert(second.status == ERR_UNAVAILABLE)
+    core::assert(second.gas_used == CALL_GAS_LIMIT)
+    core::assert(evm.world().nonce(CALLER) == 2)
+    core::assert(evm.world().balance(CALLER) == CALLER_BALANCE - 2 * (CALL_GAS_LIMIT as u256 * BASE_FEE))
+    core::assert(evm.world().nonce(ACCOUNT) == 0)
+    core::assert(evm.world().balance(ACCOUNT) == ACCOUNT_BALANCE)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == SLOT0)
+    core::assert(evm.world().storage_load(ACCOUNT, 1) == SLOT1)
+}
+
+// 3b. The two getters of the Solidity contract do not use frame instructions: they return the stored
+// word (slot 1 for firstWord(), slot 0 for framesSeen()) as 32 bytes and the transaction succeeds, using the
+// derived gas of the header, which the sender pays at 10 per unit.
+fn check_getters(_ code: MemSpan, first_word_gas: u64, frames_seen_gas: u64) {
+    var evm = Evm::new(caller_world(code), Config::hegota_devnet_0())
+    let first_word_selector = decode_hex("0x20cb3a4a").unwrap()
+    let first = call_account(mut evm, nonce: 0, first_word_selector.span())
+    core::assert(first.invalid == VALID && first.status == OK)
+    core::assert(first.output.len() == 32)
+    core::assert(first.output.read_word(0) == SLOT1)
+    core::assert(first.gas_used == first_word_gas)
+    let frames_seen_selector = decode_hex("0x36af4cfd").unwrap()
+    let second = call_account(mut evm, nonce: 1, frames_seen_selector.span())
+    core::assert(second.invalid == VALID && second.status == OK)
+    core::assert(second.output.len() == 32)
+    core::assert(second.output.read_word(0) == SLOT0)
+    core::assert(second.gas_used == frames_seen_gas)
+    core::assert(evm.world().nonce(CALLER) == 2)
+    core::assert(evm.world().balance(CALLER) == CALLER_BALANCE - (first_word_gas + frames_seen_gas) as u256 * BASE_FEE)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == SLOT0)
+    core::assert(evm.world().storage_load(ACCOUNT, 1) == SLOT1)
+}
+
+// 4. A DEFAULT frame to the account: the frame mode is 0, which neither branch handles, so the account
+// reverts with no data. A reverted frame is discarded and charged what it used, with no state gas
+// (EIP-8141: if a frame's execution reverts, its state changes and approval context are discarded; a
+// DEFAULT frame is not part of an atomic batch here, so no other frame is affected). The VERIFY frame
+// before it has already set the payer, so the transaction stays valid and the SENDER frame after it
+// runs: its status is success, it records the frame count 4 in slot 0 and its own frame data, the
+// frame at index 3, in slot 1. Receipt statuses are [success, success, failure, success].
+fn check_default_frame_reverts(_ code: MemSpan, verify_gas: u64, default_gas: u64, sender_gas: u64, gas_used: u64) {
+    var trace = Trace::new(steps: false, calls: true)
+    let (evm, rc) = run_frame_tx(code, proof: true, default_frame: true, mut trace)
+    check_settled(evm, rc, gas_used)
+    core::assert(rc.frame_receipts.len() == 4)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+    core::assert(rc.frame_receipts[3].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[0].execution_gas == 3_100)
+    core::assert(rc.frame_receipts[1].execution_gas == verify_gas)
+    core::assert(rc.frame_receipts[2].execution_gas == default_gas)
+    core::assert(rc.frame_receipts[3].execution_gas == sender_gas)
+    core::assert(rc.frame_receipts[2].state_gas == 0)
+    core::assert(rc.frame_receipts[3].state_gas == SENDER_STATE_GAS)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == 4)
+    core::assert(evm.world().storage_load(ACCOUNT, 1) == SENDER_WORD)
+    // Calls: 0/1 VERIFY, 2/3 DEFAULT (from the entry point, not static, an empty revert that keeps the gas
+    // it did not use), 4/5 SENDER.
+    core::assert(trace.call_count() == 6)
+    core::assert(trace.call(2).enter && trace.call(2).kind == 0xf1 && trace.call(2).from == ENTRY_POINT)
+    core::assert(trace.call(3).status == ERR_REVERT && trace.call_data(3).len() == 0)
+    core::assert(trace.call(3).gas == FRAME_LIMIT - default_gas)
+}
+
+// The three artifacts are the bytes recorded in `ingot::artifacts`.
+#[test]
+fn solc_artifacts_match_their_recorded_hashes() {
+    let yul = solc_frame_account_yul()
+    core::assert(yul.len() == SOLC_FRAME_ACCOUNT_YUL_LEN)
+    core::assert(keccak256_word(yul.span()) == SOLC_FRAME_ACCOUNT_YUL_KECCAK256)
+    let opt = solc_frame_account_sol_opt()
+    core::assert(opt.len() == SOLC_FRAME_ACCOUNT_SOL_OPT_LEN)
+    core::assert(keccak256_word(opt.span()) == SOLC_FRAME_ACCOUNT_SOL_OPT_KECCAK256)
+    let unopt = solc_frame_account_sol_unopt()
+    core::assert(unopt.len() == SOLC_FRAME_ACCOUNT_SOL_UNOPT_LEN)
+    core::assert(keccak256_word(unopt.span()) == SOLC_FRAME_ACCOUNT_SOL_UNOPT_KECCAK256)
+}
+
+// ---- frame_account.yul ----
+
+#[test]
+fn solc_yul_account_approves_a_proved_claim_and_records_in_a_sender_frame() {
+    let code = solc_frame_account_yul()
+    check_approves_and_records(code.span(), verify_gas: 172, sender_gas: 24_370, gas_used: 238_955)
+}
+
+#[test]
+fn solc_yul_account_is_invalid_without_a_proof_frame() {
+    let code = solc_frame_account_yul()
+    check_invalid_without_proof(code.span(), revert_gas: 168)
+}
+
+#[test]
+fn solc_yul_account_halts_in_an_ordinary_transaction() {
+    let code = solc_frame_account_yul()
+    check_halts_in_ordinary_transaction(code.span())
+}
+
+#[test]
+fn solc_yul_account_reverts_a_default_frame_and_the_transaction_goes_on() {
+    let code = solc_frame_account_yul()
+    check_default_frame_reverts(code.span(), verify_gas: 172, default_gas: 159, sender_gas: 24_370, gas_used: 239_589)
+}
+
+// ---- FrameAccount.sol, optimised ----
+
+#[test]
+fn solc_sol_opt_account_approves_a_proved_claim_and_records_in_a_sender_frame() {
+    let code = solc_frame_account_sol_opt()
+    check_approves_and_records(code.span(), verify_gas: 403, sender_gas: 24_673, gas_used: 239_489)
+}
+
+#[test]
+fn solc_sol_opt_account_is_invalid_without_a_proof_frame() {
+    let code = solc_frame_account_sol_opt()
+    check_invalid_without_proof(code.span(), revert_gas: 395)
+}
+
+#[test]
+fn solc_sol_opt_account_halts_in_an_ordinary_transaction() {
+    let code = solc_frame_account_sol_opt()
+    check_halts_in_ordinary_transaction(code.span())
+}
+
+#[test]
+fn solc_sol_opt_getters_return_the_stored_words() {
+    let code = solc_frame_account_sol_opt()
+    check_getters(code.span(), first_word_gas: 17_324, frames_seen_gas: 17_345)
+}
+
+#[test]
+fn solc_sol_opt_account_reverts_a_default_frame_and_the_transaction_goes_on() {
+    let code = solc_frame_account_sol_opt()
+    check_default_frame_reverts(code.span(), verify_gas: 403, default_gas: 290, sender_gas: 24_673, gas_used: 240_254)
+}
+
+// ---- FrameAccount.sol, unoptimised ----
+
+#[test]
+fn solc_sol_unopt_account_approves_a_proved_claim_and_records_in_a_sender_frame() {
+    let code = solc_frame_account_sol_unopt()
+    check_approves_and_records(code.span(), verify_gas: 428, sender_gas: 24_711, gas_used: 239_552)
+}
+
+#[test]
+fn solc_sol_unopt_account_is_invalid_without_a_proof_frame() {
+    let code = solc_frame_account_sol_unopt()
+    check_invalid_without_proof(code.span(), revert_gas: 408)
+}
+
+#[test]
+fn solc_sol_unopt_account_halts_in_an_ordinary_transaction() {
+    let code = solc_frame_account_sol_unopt()
+    check_halts_in_ordinary_transaction(code.span())
+}
+
+#[test]
+fn solc_sol_unopt_getters_return_the_stored_words() {
+    let code = solc_frame_account_sol_unopt()
+    check_getters(code.span(), first_word_gas: 17_467, frames_seen_gas: 17_488)
+}
+
+#[test]
+fn solc_sol_unopt_account_reverts_a_default_frame_and_the_transaction_goes_on() {
+    let code = solc_frame_account_sol_unopt()
+    check_default_frame_reverts(code.span(), verify_gas: 428, default_gas: 294, sender_gas: 24_711, gas_used: 240_321)
+}

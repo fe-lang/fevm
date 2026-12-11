@@ -1,0 +1,1071 @@
+// Stage 1 tests for Fork::HegotaDevnet0: fork gating, the six EIP-8141 opcodes,
+// pure context, EIP-8298 deferred SETCODEFROM, EIP-8151 ECRECOVER restriction,
+// and protocol verifier direct calls / delegations.
+use ingot::testing::asm::{
+    Asm, OP_CALLDATACOPY, OP_MLOAD, OP_PUSH0, OP_RETURNDATASIZE, OP_STATICCALL,
+}
+use ingot::testing::helpers::{buf_from, push_byte, push_word_be}
+use ingot::testing::helpers::run_with_pool
+use ingot::frame::{TXPARAM_SIG_HASH, TXPARAM_TYPE}
+use ingot::frame::{FRAMEPARAM_ATOMIC_BATCH, FRAMEPARAM_RESOLVED_TARGET, FRAMEPARAM_VALUE}
+use ingot::frame::LEANSPHINCS_VERIFIER_GAS
+use ingot::frame::LEANSPHINCS_SIGNATURE_LEN
+use ingot::frame::{MAX_NONCE_SEQ, P256_N}
+use core::{MemBuffer, MemVec, Option}
+use fevm_rlp::Decoder
+use keccak::Keccak256
+use ingot::address::create_address
+use ingot::block::Block
+use ingot::evm::Evm
+use ingot::fork::{BogotaEip8298, HegotaDevnet0, Rules}
+use ingot::frame::{
+    FRAME_MODE_DEFAULT,
+    FRAME_MODE_PROOF,
+    FRAME_MODE_SENDER,
+    FRAME_MODE_VERIFY,
+    FRAME_STATUS_FAILURE,
+    FRAME_STATUS_SKIPPED,
+    FRAME_STATUS_SUCCESS,
+    FRAME_TX_TYPE,
+    FrameContext,
+    FrameReceiptHeader,
+    FrameTx,
+    LEANSPHINCS_VERIFIER,
+    P256_VERIFIER,
+    PQ_BUILDER_REGISTRATION_ADDR,
+    PQ_VALIDATOR_REGISTRATION_ADDR,
+    SECP256K1_VERIFIER,
+    TxFrame,
+    prove_with_protocol_verifier,
+    verify_leansphincs,
+    verify_p256,
+    verify_secp256k1,
+}
+use ingot::gas::{ACCOUNT_WRITE, NEW_ACCOUNT, StateGas}
+use ingot::logs::LogBuffer
+use ingot::processor::{TX_LEGACY, TxEnv, TxRequest}
+use ingot::state::{ECDSA_DISABLED_BIT, WorldState, address_word, designator}
+use ingot::status::{
+    ERR_CODE_ADOPTION,
+    ERR_IMPURE_INSTRUCTION,
+    ERR_INVALID_OPCODE,
+    ERR_OUT_OF_GAS,
+    ERR_PROTOCOL_VERIFIER_CALL,
+    ERR_REVERT,
+    ERR_STACK_UNDERFLOW,
+    ERR_STATIC_WRITE,
+    ERR_UNAVAILABLE,
+    OK,
+    VALID,
+}
+use ingot::transaction::Transaction
+use ingot::types::{Config, InputData, Program, default_block_env, default_call_env, empty_bytes}
+use ingot::vm::{Buffers, ECRECOVER_VOUCH_PREFIX, Vm, run_precompile}
+
+fn make_proof_frame(target: u256, key: u256, message: u256, proof: [u8; 4]) -> TxFrame {
+    var data = MemBuffer::empty()
+    push_word_be(mut data, key)
+    push_word_be(mut data, message)
+    for b in proof { push_byte(mut data, b) }
+    TxFrame {
+        mode: FRAME_MODE_PROOF,
+        flags: 0,
+        target: Option::Some(target),
+        execution_limit: 100_000,
+        state_limit: 0,
+        value: 0,
+        data,
+    }
+}
+
+fn sample_frame_context(current_index: usize) -> FrameContext {
+    var frames: MemVec<TxFrame> = MemVec::new()
+    // Frame 0: PROOF frame to 0x81a1 with zero message (resolves to sig_hash).
+    core::assert(frames.try_push(make_proof_frame(
+        target: SECP256K1_VERIFIER, key: 0x1234, message: 0, proof: [0xaa, 0xbb, 0xcc, 0xdd],
+    )).is_ok())
+    // Frame 1: PROOF frame to 0x81a2 with explicit nonzero message.
+    core::assert(frames.try_push(make_proof_frame(
+        target: P256_VERIFIER, key: 0x5678, message: 0x9999, proof: [1, 2, 3, 4],
+    )).is_ok())
+    // Frame 2: VERIFY frame targeting sender (None -> sender 0x1111), flags = 3 (both approvals).
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_VERIFY,
+        flags: 3,
+        target: Option::None,
+        execution_limit: 50_000,
+        state_limit: 300_000,
+        value: 0,
+        data: buf_from([0xde as u8, 0xad, 0xbe, 0xef, 0x01]),
+    }).is_ok())
+    // Frame 3: SENDER frame targeting 0x2222, flags = 4 (atomic batch), value = 77.
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_SENDER,
+        flags: 4,
+        target: Option::Some(0x2222),
+        execution_limit: 60_000,
+        state_limit: 200_000,
+        value: 77,
+        data: buf_from([0x11 as u8, 0x22, 0x33]),
+    }).is_ok())
+    // Frame 4: DEFAULT frame targeting 0x3333, flags = 0.
+    core::assert(frames.try_push(TxFrame {
+        mode: FRAME_MODE_DEFAULT,
+        flags: 0,
+        target: Option::Some(0x3333),
+        execution_limit: 40_000,
+        state_limit: 100_000,
+        value: 0,
+        data: MemBuffer::empty(),
+    }).is_ok())
+
+    var blobs: MemVec<u256> = MemVec::new()
+    core::assert(blobs.try_push((1 as u256) << 248).is_ok())
+    core::assert(blobs.try_push(((1 as u256) << 248) + 1).is_ok())
+
+    var receipts: MemVec<FrameReceiptHeader> = MemVec::new()
+    core::assert(receipts.try_push(FrameReceiptHeader {
+        status: FRAME_STATUS_SUCCESS, execution_gas: 100_000, state_gas: 0,
+    }).is_ok())
+    core::assert(receipts.try_push(FrameReceiptHeader {
+        status: FRAME_STATUS_SUCCESS, execution_gas: 100_000, state_gas: 0,
+    }).is_ok())
+    core::assert(receipts.try_push(FrameReceiptHeader {
+        status: FRAME_STATUS_SUCCESS, execution_gas: 12_345, state_gas: 183_600,
+    }).is_ok())
+    core::assert(receipts.try_push(FrameReceiptHeader {
+        status: FRAME_STATUS_FAILURE, execution_gas: 22_000, state_gas: 0,
+    }).is_ok())
+
+    let tx = FrameTx {
+        chain_id: 1,
+        nonce_keys: MemVec::new(),
+        nonce: 42,
+        sender: 0x1111,
+        frames,
+        max_fee: 9_000_000,
+        max_priority_fee_per_gas: 500,
+        blob_versioned_hashes: blobs,
+    }
+    FrameContext {
+        tx,
+        sig_hash: 0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789,
+        legacy_nonce: 0,
+        max_cost: 5_000,
+        index: current_index,
+        receipts,
+        events: LogBuffer::new(),
+    }
+}
+
+fn run_under<F: Rules, const N: usize>(_ ops: [u8; N], _ call: ingot::types::CallEnv, _ tx: mut Transaction, pool: u64) -> Vm {
+    run_with_pool<F, N>(ops, call, mut tx, pool, default_block_env())
+}
+
+fn run_bogota<const N: usize>(_ ops: [u8; N], _ call: ingot::types::CallEnv, _ tx: mut Transaction, pool: u64) -> Vm {
+    run_under<HegotaDevnet0, N>(ops, call, mut tx, pool)
+}
+
+#[test]
+fn bogota_opcodes_are_invalid_before_bogota_and_unavailable_outside_frame_tx() {
+    // On Osaka and Amsterdam, all 7 new opcodes halt with ERR_INVALID_OPCODE.
+    let new_ops: [u8; 7] = [0xa7, 0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4]
+    for config in [Config::osaka(), Config::amsterdam()] {
+        for op in new_ops {
+            var tx = Transaction::new(WorldState::empty(), sender: 0, destination: 0xaa, coinbase: 0,
+                                      config, buffers: Buffers::new())
+            var vm = Vm::new()
+            var tracer = ()
+            vm.run(Program::copy_from([0x5f as u8, 0x5f, 0x5f, 0x5f, op], len: 5), empty_bytes(),
+                   default_call_env(), default_block_env(), mut tx, mut tracer)
+            core::assert(vm.status == ERR_INVALID_OPCODE && vm.gas_remaining == 0)
+            tx.finish(commit: false, gas_spent: 0)
+        }
+    }
+    // On Bogota outside a frame tx, the 6 frame opcodes halt with ERR_UNAVAILABLE.
+    let frame_ops: [u8; 6] = [0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4]
+    for op in frame_ops {
+        var tx = Transaction::new(WorldState::empty(), sender: 0, destination: 0xaa, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+        var vm = Vm::new()
+        var tracer = ()
+        vm.run(Program::copy_from([0x5f as u8, 0x5f, 0x5f, 0x5f, op], len: 5), empty_bytes(),
+               default_call_env(), default_block_env(), mut tx, mut tracer)
+        core::assert(vm.status == ERR_UNAVAILABLE && vm.gas_remaining == 0)
+        tx.finish(commit: false, gas_spent: 0)
+    }
+}
+
+#[test]
+fn bogota_txparam_reads_every_defined_parameter_and_halts_on_undefined() {
+    // Expected values derived from EthLib FrameContext.lean `txParam`.
+    let sig_hash: u256 = 0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+    let defined: [(u8, u256); 10] = [
+        (0x00, FRAME_TX_TYPE as u256),
+        (0x01, 42),
+        (0x02, 0x1111),
+        (0x03, 500),
+        (0x04, 9_000_000),
+        (0x07, 2),
+        (0x08, sig_hash),
+        (0x09, 5),
+        (0x0a, 3),
+        (0x0b, 123_456),
+    ]
+    for (param, expected) in defined {
+        var tx = Transaction::new(WorldState::empty(), sender: 0x1111, destination: 0x2222, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+        tx.set_frame_context(sample_frame_context(current_index: 3))
+        var call = default_call_env()
+        call.gas_limit = 10_000
+        // PUSH1 param (3 gas), TXPARAM (2 gas).
+        let vm = run_bogota([0x60, param, 0xb0], call, mut tx, pool: 123_456)
+        core::assert(vm.status == OK && vm.stack.len() == 1 && vm.stack[0] == expected)
+        core::assert(vm.gas_remaining == 10_000 - 3 - 2)
+        tx.finish(commit: true, gas_spent: 0)
+    }
+    // Undefined parameters halt with ERR_UNAVAILABLE (0x05, 0x06, 0x0c..0x0f, 0xff).
+    for bad in [0x05 as u8, 0x06, 0x0c, 0x0d, 0x0e, 0x0f, 0xff] {
+        var tx = Transaction::new(WorldState::empty(), sender: 0x1111, destination: 0x2222, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+        tx.set_frame_context(sample_frame_context(current_index: 3))
+        let vm = run_bogota([0x60, bad, 0xb0], default_call_env(), mut tx, pool: 0)
+        core::assert(vm.status == ERR_UNAVAILABLE && vm.gas_remaining == 0)
+        tx.finish(commit: false, gas_spent: 0)
+    }
+    // Stack underflow and OOG boundary (1 gas vs 2 gas).
+    var tx = Transaction::new(WorldState::empty(), sender: 0x1111, destination: 0x2222, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    tx.set_frame_context(sample_frame_context(current_index: 3))
+    let underflow = run_bogota([0xb0], default_call_env(), mut tx, pool: 0)
+    core::assert(underflow.status == ERR_STACK_UNDERFLOW)
+    var tight = default_call_env()
+    tight.gas_limit = 4 // PUSH1 (3) + 1 left < 2 for TXPARAM
+    let oog = run_bogota([0x60, TXPARAM_TYPE, 0xb0], tight, mut tx, pool: 0)
+    core::assert(oog.status == ERR_OUT_OF_GAS && oog.gas_remaining == 0)
+    tx.finish(commit: false, gas_spent: 0)
+}
+
+#[test]
+fn bogota_frameparam_reads_every_parameter_including_live_state_gas_refunds() {
+    // Frame 2 (earlier than current_index = 4): target None -> sender 0x1111,
+    // exec_limit 50000, mode VERIFY (1), flags 3, data len 5, status SUCCESS (1),
+    // scope 3, atomic_batch 0, value 0, state_limit 300000, exec_used 12345,
+    // state_used 183600 minus live refund 97920 = 85680.
+    let params_frame2: [(u8, u256); 12] = [
+        (0x00, 0x1111),
+        (0x01, 50_000),
+        (0x02, FRAME_MODE_VERIFY as u256),
+        (0x03, 3),
+        (0x04, 5),
+        (0x05, FRAME_STATUS_SUCCESS as u256),
+        (0x06, 3),
+        (0x07, 0),
+        (0x08, 0),
+        (0x09, 300_000),
+        (0x0a, 12_345),
+        (0x0b, 183_600 - 97_920),
+    ]
+    for (param, expected) in params_frame2 {
+        var tx = Transaction::new(WorldState::empty(), sender: 0x1111, destination: 0x3333, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+        tx.set_frame_context(sample_frame_context(current_index: 4))
+        core::assert(tx.add_frame_refund(frame: 2, amount: 97_920) == OK)
+        var call = default_call_env()
+        call.gas_limit = 10_000
+        // Stack order: index on top, param second -> PUSH1 param, PUSH1 index (2), FRAMEPARAM.
+        let vm = run_bogota([0x60, param, 0x60, 2, 0xb3], call, mut tx, pool: 0)
+        core::assert(vm.status == OK && vm.stack.len() == 1 && vm.stack[0] == expected)
+        core::assert(vm.gas_remaining == 10_000 - 3 - 3 - 2)
+        tx.finish(commit: true, gas_spent: 0)
+    }
+    // Frame 3 (atomic batch flag = 4, value = 77, status = FAILURE): check 0x06=0, 0x07=1, 0x08=77, 0x05=0.
+    var tx = Transaction::new(WorldState::empty(), sender: 0x1111, destination: 0x3333, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    tx.set_frame_context(sample_frame_context(current_index: 4))
+    let vm = run_bogota([0x60, FRAMEPARAM_ATOMIC_BATCH, 0x60, 3, 0xb3, 0x60, FRAMEPARAM_VALUE, 0x60, 3, 0xb3], default_call_env(), mut tx, pool: 0)
+    core::assert(vm.status == OK && vm.stack.len() == 2 && vm.stack[0] == 1 && vm.stack[1] == 77)
+    // Dynamic receipt fields (0x05, 0x0a, 0x0b) halt for current frame (index == 4) and OOB index (5).
+    for param in [0x05 as u8, 0x0a, 0x0b] {
+        let halt = run_bogota([0x60, param, 0x60, 4, 0xb3], default_call_env(), mut tx, pool: 0)
+        core::assert(halt.status == ERR_UNAVAILABLE)
+    }
+    // Static fields still succeed for current frame (index == 4).
+    let static_ok = run_bogota([0x60, FRAMEPARAM_RESOLVED_TARGET, 0x60, 4, 0xb3], default_call_env(), mut tx, pool: 0)
+    core::assert(static_ok.status == OK && static_ok.stack[0] == 0x3333)
+    // OOB index and undefined param 0x0c halt.
+    core::assert(run_bogota([0x60, FRAMEPARAM_RESOLVED_TARGET, 0x60, 5, 0xb3], default_call_env(), mut tx, pool: 0).status == ERR_UNAVAILABLE)
+    core::assert(run_bogota([0x60, 0x0c, 0x60, 0, 0xb3], default_call_env(), mut tx, pool: 0).status == ERR_UNAVAILABLE)
+    tx.finish(commit: false, gas_spent: 0)
+}
+
+#[test]
+fn bogota_framedataload_and_framedatacopy_enforce_proof_and_bounds() {
+    var tx = Transaction::new(WorldState::empty(), sender: 0x1111, destination: 0x3333, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    tx.set_frame_context(sample_frame_context(current_index: 4))
+    var call = default_call_env()
+    call.gas_limit = 10_000
+    // FRAMEDATALOAD: offset top, index second -> PUSH1 index(2), PUSH1 offset(1), FRAMEDATALOAD.
+    // Frame 2 data = [0xde, 0xad, 0xbe, 0xef, 0x01]; offset 1 -> 0xadbeef01 << 224.
+    let load = run_bogota([0x60, 2, 0x60, 1, 0xb1], call, mut tx, pool: 0)
+    core::assert(load.status == OK && load.gas_remaining == 10_000 - 3 - 3 - 3)
+    core::assert(load.stack[0] == (0xadbeef01 as u256) << 224)
+    // Offset past end returns 0.
+    let past = run_bogota([0x60, 2, 0x60, 10, 0xb1], call, mut tx, pool: 0)
+    core::assert(past.status == OK && past.stack[0] == 0)
+    // Targeting PROOF frame (index 0) or OOB (index 5) halts with ERR_UNAVAILABLE.
+    core::assert(run_bogota([0x60, 0, 0x5f, 0xb1], call, mut tx, pool: 0).status == ERR_UNAVAILABLE)
+    core::assert(run_bogota([0x60, 5, 0x5f, 0xb1], call, mut tx, pool: 0).status == ERR_UNAVAILABLE)
+
+    // FRAMEDATACOPY: stack top = start(0), offset(2), size(5), index(2) -> push index, size, offset, start.
+    // Frame 2 data[2..] = [0xbe, 0xef, 0x01, 0x00, 0x00]; gas = 3 + 3*1 (copy) + 3 (1 mem word) = 9.
+    let copy = run_bogota([0x60, 2, 0x60, 5, 0x60, 2, 0x5f, 0xb2], call, mut tx, pool: 0)
+    core::assert(copy.status == OK && copy.memory_size == 32)
+    core::assert(copy.gas_remaining == 10_000 - 3 - 3 - 3 - 2 - 9)
+    core::assert(copy.memory[0] == 0xbe && copy.memory[1] == 0xef && copy.memory[2] == 0x01
+        && copy.memory[3] == 0 && copy.memory[4] == 0)
+    // FRAMEDATACOPY targeting PROOF frame halts; charges gas/memory before unavailability check.
+    core::assert(run_bogota([0x60, 0, 0x60, 1, 0x5f, 0x5f, 0xb2], call, mut tx, pool: 0).status == ERR_UNAVAILABLE)
+    var tight = default_call_env()
+    tight.gas_limit = 3 + 3 + 2 + 2 + 8 // 8 < 9 needed for copy+mem
+    core::assert(run_bogota([0x60, 0, 0x60, 1, 0x5f, 0x5f, 0xb2], tight, mut tx, pool: 0).status == ERR_OUT_OF_GAS)
+    tx.finish(commit: false, gas_spent: 0)
+}
+
+#[test]
+fn bogota_hasclaim_checks_full_verifier_word_and_resolved_msg() {
+    var tx = Transaction::new(WorldState::empty(), sender: 0x1111, destination: 0x3333, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    tx.set_frame_context(sample_frame_context(current_index: 4))
+    var call = default_call_env()
+    call.gas_limit = 10_000
+    // Frame 1 has verifier 0x81a2, key 0x5678, msg 0x9999.
+    // Stack order: verifier top, key second, msg third -> push msg, key, verifier, HASCLAIM.
+    let hit = run_bogota([0x61, 0x99, 0x99, 0x61, 0x56, 0x78, 0x61, 0x81, 0xa2, 0xb4], call, mut tx, pool: 0)
+    core::assert(hit.status == OK && hit.stack[0] == 1 && hit.gas_remaining == 10_000 - 3 - 3 - 3 - 3)
+    // Frame 0 has zero msg -> resolved to sig_hash; querying msg=0 returns 0, querying TXPARAM(0x08) returns 1.
+    let miss_zero = run_bogota([0x5f, 0x61, 0x12, 0x34, 0x61, 0x81, 0xa1, 0xb4], call, mut tx, pool: 0)
+    core::assert(miss_zero.status == OK && miss_zero.stack[0] == 0)
+    let hit_sig = run_bogota([0x60, TXPARAM_SIG_HASH, 0xb0, 0x61, 0x12, 0x34, 0x61, 0x81, 0xa1, 0xb4], call, mut tx, pool: 0)
+    core::assert(hit_sig.status == OK && hit_sig.stack[0] == 1)
+    // Nonzero upper 12 bytes on verifier word must NOT match (full 256-bit equality).
+    // verifier = (1 << 160) | 0x81a2
+    let dirty_verifier: [u8; 32] = [
+        0x61, 0x99, 0x99, 0x61, 0x56, 0x78,
+        0x74, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x81, 0xa2,
+        0xb4, 0, 0, 0,
+    ]
+    let miss_dirty = run_bogota(dirty_verifier, call, mut tx, pool: 0)
+    core::assert(miss_dirty.status == OK && miss_dirty.stack[0] == 0)
+    tx.finish(commit: false, gas_spent: 0)
+}
+
+#[test]
+fn bogota_approve_handles_execution_payment_both_refusals_and_halts() {
+    // 1. Approve both (scope=3) inside static VERIFY frame when sender is empty:
+    // charges NEW_ACCOUNT state gas, increments nonce 0->1, debits max_cost=0, returns output.
+    var world = WorldState::empty()
+    var tx = Transaction::new(world, sender: 0x1111, destination: 0x1111, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    var ctx = sample_frame_context(current_index: 2)
+    ctx.max_cost = 0
+    tx.set_frame_context(ctx)
+    var call = default_call_env()
+    call.address = 0x1111
+    call.is_static = true
+    call.gas_limit = 50_000
+    // MSTORE8(0, 0x42); PUSH1 3 (scope); PUSH1 1 (size); PUSH0 (start); APPROVE.
+    let vm = run_bogota([0x60, 0x42, 0x5f, 0x53, 0x60, 3, 0x60, 1, 0x5f, 0xaa], call, mut tx, pool: NEW_ACCOUNT + 100)
+    core::assert(vm.status == OK && vm.output.len() == 1 && vm.output[0] == 0x42)
+    core::assert(vm.state_gas.reservoir == 100)
+    core::assert(tx.sender_approved() && tx.payer() == Option::Some(0x1111) && tx.nonce(0x1111) == 1)
+    tx.finish(commit: true, gas_spent: 0)
+
+    // 2. Alive sender with balance 10_000, max_cost 5_000: 0 state gas charged, balance debited to 5_000.
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x1111, 10_000))
+    var tx = Transaction::new(world, sender: 0x1111, destination: 0x1111, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    tx.set_frame_context(sample_frame_context(current_index: 2))
+    // Separate execution (scope=2), then payment (scope=1).
+    let vm1 = run_bogota([0x60, 2, 0x5f, 0x5f, 0xaa], call, mut tx, pool: 0)
+    core::assert(vm1.status == OK && tx.sender_approved() && tx.payer().is_none() && tx.nonce(0x1111) == 0)
+    let vm2 = run_bogota([0x60, 1, 0x5f, 0x5f, 0xaa], call, mut tx, pool: 0)
+    core::assert(vm2.status == OK && tx.payer() == Option::Some(0x1111) && tx.nonce(0x1111) == 1)
+    core::assert(tx.balance(0x1111) == 5_000)
+    // Duplicate payment approval is refused -> REVERT keeping gas and empty output.
+    let dup = run_bogota([0x60, 1, 0x5f, 0x5f, 0xaa], call, mut tx, pool: 0)
+    core::assert(dup.status == ERR_REVERT && dup.output.len() == 0 && dup.gas_remaining == 50_000 - 3 - 2 - 2)
+    tx.finish(commit: true, gas_spent: 0)
+
+    // 3. Refused cases: scope=0, scope=4, wrong currentTarget, payment before execution, low balance.
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0x1111, 4_999)) // < max_cost 5_000
+    var tx = Transaction::new(world, sender: 0x1111, destination: 0x1111, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    tx.set_frame_context(sample_frame_context(current_index: 2))
+    core::assert(run_bogota([0x5f, 0x5f, 0x5f, 0xaa], call, mut tx, pool: 0).status == ERR_REVERT)
+    core::assert(run_bogota([0x60, 4, 0x5f, 0x5f, 0xaa], call, mut tx, pool: 0).status == ERR_REVERT)
+    core::assert(run_bogota([0x60, 1, 0x5f, 0x5f, 0xaa], call, mut tx, pool: 0).status == ERR_REVERT) // before execution
+    core::assert(run_bogota([0x60, 3, 0x5f, 0x5f, 0xaa], call, mut tx, pool: 0).status == ERR_REVERT) // low balance
+    var wrong_target = call
+    wrong_target.address = 0x9999
+    core::assert(run_bogota([0x60, 2, 0x5f, 0x5f, 0xaa], wrong_target, mut tx, pool: 0).status == ERR_REVERT)
+    tx.finish(commit: false, gas_spent: 0)
+
+    // 4. Halted cases: insufficient state gas pool for empty sender; nonce == 2^64 - 1.
+    var tx = Transaction::new(WorldState::empty(), sender: 0x1111, destination: 0x1111, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    var ctx = sample_frame_context(current_index: 2)
+    ctx.max_cost = 0
+    tx.set_frame_context(ctx)
+    let low_pool = run_bogota([0x60, 3, 0x5f, 0x5f, 0xaa], call, mut tx, pool: NEW_ACCOUNT - 1)
+    core::assert(low_pool.status == ERR_OUT_OF_GAS && low_pool.gas_remaining == 0)
+    core::assert(!tx.sender_approved() && tx.payer().is_none())
+    tx.finish(commit: false, gas_spent: 0)
+
+    var world = WorldState::empty()
+    core::assert(world.set_nonce(0x1111, MAX_NONCE_SEQ as u256))
+    core::assert(world.set_balance(0x1111, 10_000))
+    var tx = Transaction::new(world, sender: 0x1111, destination: 0x1111, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    tx.set_frame_context(sample_frame_context(current_index: 2))
+    let max_nonce = run_bogota([0x60, 3, 0x5f, 0x5f, 0xaa], call, mut tx, pool: 0)
+    core::assert(max_nonce.status == ERR_OUT_OF_GAS && max_nonce.gas_remaining == 0)
+    tx.finish(commit: false, gas_spent: 0)
+}
+
+#[test]
+fn bogota_pure_context_admits_pure_ops_and_rejects_impure_ops_and_callees() {
+    var tx = Transaction::new(WorldState::empty(), sender: 0x1111, destination: 0x4444, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    // Current frame 0 is PROOF -> pure context!
+    tx.set_frame_context(sample_frame_context(current_index: 0))
+    var call = default_call_env()
+    call.address = 0x4444
+    call.is_static = true
+    // Pure arithmetic + STATICCALL to SHA-256 (0x02) succeeds.
+    // PUSH1 0 (retSize), PUSH1 0 (retOff), PUSH1 0 (argSize), PUSH1 0 (argOff), PUSH1 2 (to), GAS, STATICCALL.
+    let pure_ok = run_bogota([0x5f, 0x5f, 0x5f, 0x5f, 0x60, 2, 0x5a, 0xfa], call, mut tx, pool: 0)
+    core::assert(pure_ok.status == OK && pure_ok.stack[0] == 1)
+
+    // Impure fast-path opcodes halt with ERR_IMPURE_INSTRUCTION.
+    let fast_impure: [u8; 14] = [0x30, 0x32, 0x33, 0x3a, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x48, 0x49, 0x4a, 0x4b]
+    for op in fast_impure {
+        let res = run_bogota([0x5f, op], call, mut tx, pool: 0)
+        core::assert(res.status == ERR_IMPURE_INSTRUCTION && res.gas_remaining == 0)
+    }
+    // Impure slow-path opcodes halt with ERR_IMPURE_INSTRUCTION.
+    let slow_impure: [u8; 18] = [
+        0x31, 0x3b, 0x3c, 0x3f, 0x40, 0x47, 0x54, 0x5c,
+        0xa7, 0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xf1, 0xf2, 0xf4,
+    ]
+    for op in slow_impure {
+        let res = run_bogota([0x5f, 0x5f, 0x5f, 0x5f, op], call, mut tx, pool: 0)
+        core::assert(res.status == ERR_IMPURE_INSTRUCTION && res.gas_remaining == 0)
+    }
+    // SETCODEFROM (0xa7) is impure where the pin has EIP-8298, and SETSELFDELEGATE where it has EIP-7851 (above).
+    let res = run_under<BogotaEip8298, 5>([0x5f, 0x5f, 0x5f, 0x5f, 0xa7], call, mut tx, pool: 0)
+    core::assert(res.status == ERR_IMPURE_INSTRUCTION && res.gas_remaining == 0)
+    // Static writes are pure-admitted and halt with ERR_STATIC_WRITE (SSTORE, TSTORE, LOG0, SELFDESTRUCT).
+    core::assert(run_bogota([0x5f, 0x5f, 0x55], call, mut tx, pool: 0).status == ERR_STATIC_WRITE)
+    core::assert(run_bogota([0x5f, 0x5f, 0x5d], call, mut tx, pool: 0).status == ERR_STATIC_WRITE)
+    core::assert(run_bogota([0x5f, 0x5f, 0xa0], call, mut tx, pool: 0).status == ERR_STATIC_WRITE)
+    core::assert(run_bogota([0x5f, 0xff], call, mut tx, pool: 0).status == ERR_STATIC_WRITE)
+    // STATICCALL to ECRECOVER (0x01) and non-precompile (0x99) halt with ERR_IMPURE_INSTRUCTION.
+    core::assert(run_bogota([0x5f, 0x5f, 0x5f, 0x5f, 0x60, 1, 0x5a, 0xfa], call, mut tx, pool: 0).status == ERR_IMPURE_INSTRUCTION)
+    core::assert(run_bogota([0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0x99, 0x5a, 0xfa], call, mut tx, pool: 0).status == ERR_IMPURE_INSTRUCTION)
+    // INVALID (0xfe) still halts with ERR_INVALID_OPCODE.
+    core::assert(run_bogota([0xfe], call, mut tx, pool: 0).status == ERR_INVALID_OPCODE)
+    tx.finish(commit: false, gas_spent: 0)
+}
+
+#[test]
+fn eip8298_setcodefrom_deferred_gas_checks_delegation_creation_and_revert() {
+    // 1. Valid adoption from cold source (0xbb) to current (0xaa):
+    // 0xaa runs PUSH1 0xbb, SETCODEFROM, ADDRESS, EXTCODESIZE, PUSH1 0xbb, SETCODEFROM.
+    // During frame, EXTCODESIZE(0xaa) still sees original length (9); second SETCODEFROM
+    // sees same pending hash -> 200 (warm source) + 100 (current) + 0 (write) = 300 gas.
+    let adopt_code: [u8; 9] = [0x60, 0xbb, 0xa7, 0x30, 0x3b, 0x60, 0xbb, 0xa7, 0x00]
+    let new_code: [u8; 3] = [0x60, 0x77, 0x00]
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0xaa, code: adopt_code) == OK)
+    core::assert(world.set_code(address: 0xbb, code: new_code) == OK)
+    var tx = Transaction::new(world, sender: 0x1000, destination: 0xaa, coinbase: 0,
+                              config: Config::bogota_eip8298(), buffers: Buffers::new())
+    var call = default_call_env()
+    call.address = 0xaa
+    call.gas_limit = 100_000
+    var vm = Vm::new()
+    var tracer = ()
+    vm.run(Program::copy_from(adopt_code, len: 9), empty_bytes(), call, default_block_env(), mut tx, mut tracer)
+    // Gas: PUSH1(3) + SETCODEFROM(3100+100+9000=12200) + ADDRESS(2) + EXTCODESIZE(warm 200)
+    //      + PUSH1(3) + SETCODEFROM(200+100+0=300) + STOP(0) = 12708.
+    core::assert(vm.status == OK && vm.gas_remaining == 100_000 - 12_708)
+    core::assert(vm.stack.len() == 3 && vm.stack[0] == 1 && vm.stack[1] == 9 && vm.stack[2] == 1)
+    // At top-level exit, pending code was written!
+    core::assert(tx.code_size(0xaa) == 3 && tx.code(0xaa)[1] == 0x77)
+    tx.finish(commit: true, gas_spent: 0)
+
+    // 2. Invalid sources (absent 0xc1, codeless 0xc2, 0xef code 0xc3, created 0xc4, created_earlier 0xc5) push 0.
+    var world = WorldState::empty()
+    core::assert(world.set_balance(0xc2, 1))
+    core::assert(world.set_code(address: 0xc3, code: designator(0xbb)) == OK)
+    core::assert(world.set_code(address: 0xc4, code: new_code) == OK)
+    core::assert(world.set_code(address: 0xc5, code: new_code) == OK)
+    for src in [0xc1 as u8, 0xc2, 0xc3, 0xc4, 0xc5] {
+        let ops: [u8; 3] = [0x60, src, 0xa7]
+        var w = world.try_clone().unwrap()
+        core::assert(w.set_code(address: 0xaa, code: ops) == OK)
+        var tx = Transaction::new(w, sender: 0x1000, destination: 0xaa, coinbase: 0,
+                                  config: Config::bogota_eip8298(), buffers: Buffers::new())
+        core::assert(tx.mark_created(0xc4) == OK)
+        core::assert(tx.mark_created_earlier(0xc5))
+        var vm = Vm::new()
+        var tracer = ()
+        vm.run(Program::copy_from(ops, len: 3), empty_bytes(), call, default_block_env(), mut tx, mut tracer)
+        // Gas: PUSH1(3) + cold externalBaseCost(3100) = 3103; source becomes warm.
+        core::assert(vm.status == OK && vm.stack[0] == 0 && vm.gas_remaining == 100_000 - 3_103)
+        core::assert(tx.account_is_warm(src as u256) && tx.code_size(0xaa) == 3)
+        tx.finish(commit: true, gas_spent: 0)
+    }
+
+    // 3. Static frame -> ERR_STATIC_WRITE before pop (even on empty stack).
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0xaa, code: [0xa7 as u8]) == OK)
+    var tx = Transaction::new(world, sender: 0, destination: 0xaa, coinbase: 0,
+                              config: Config::bogota_eip8298(), buffers: Buffers::new())
+    var static_call = call
+    static_call.is_static = true
+    var vm = Vm::new()
+    var tracer = ()
+    vm.run(Program::copy_from([0xa7 as u8], len: 1), empty_bytes(), static_call, default_block_env(), mut tx, mut tracer)
+    core::assert(vm.status == ERR_STATIC_WRITE)
+    tx.finish(commit: false, gas_spent: 0)
+
+    // 4. System contract (including EIP-8483 PQ registration contracts) -> ERR_CODE_ADOPTION before pop.
+    for sys in [PQ_VALIDATOR_REGISTRATION_ADDR, PQ_BUILDER_REGISTRATION_ADDR] {
+        var world = WorldState::empty()
+        core::assert(world.set_code(address: sys, code: [0xa7 as u8]) == OK)
+        var tx = Transaction::new(world, sender: 0, destination: sys, coinbase: 0,
+                                  config: Config::bogota_eip8298(), buffers: Buffers::new())
+        var sys_call = call
+        sys_call.address = sys
+        var vm = Vm::new()
+        var tracer = ()
+        vm.run(Program::copy_from([0xa7 as u8], len: 1), empty_bytes(), sys_call, default_block_env(), mut tx, mut tracer)
+        core::assert(vm.status == ERR_CODE_ADOPTION)
+        tx.finish(commit: false, gas_spent: 0)
+    }
+
+    // 5. A delegated account runs its delegate's code and adopts (the root frame is not entered by DELEGATECALL or CALLCODE).
+    // Frames entered by DELEGATECALL or CALLCODE halt: see eip8298_frames_runtime.fe.
+    let del_code: [u8; 3] = [0x60, 0xbb, 0xa7]
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0xaa, code: designator(0xdd)) == OK)
+    core::assert(world.set_code(address: 0xdd, code: del_code) == OK)
+    core::assert(world.set_code(address: 0xbb, code: new_code) == OK)
+    core::assert(world.set_code(address: 0xee, code: [0x5b as u8, 0x60, 0xbb, 0xa7]) == OK)
+    var tx = Transaction::new(world, sender: 0, destination: 0xaa, coinbase: 0,
+                              config: Config::bogota_eip8298(), buffers: Buffers::new())
+    var vm = Vm::new()
+    var tracer = ()
+    vm.run(Program::copy_from(del_code, len: 3), empty_bytes(), call, default_block_env(), mut tx, mut tracer)
+    core::assert(vm.status == OK && vm.stack[0] == 1 && tx.code_size(0xaa) == 3 && tx.code(0xaa)[1] == 0x77)
+    tx.finish(commit: true, gas_spent: 0)
+
+    // 6. Creation frame with SETCODEFROM: empty return adopts with 0 deposit gas; non-empty return fails!
+    // Initcode1: PUSH1 0xbb, SETCODEFROM, STOP.
+    // Initcode2: PUSH1 0xbb, SETCODEFROM, PUSH1 1, PUSH0, RETURN.
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0xbb, code: new_code) == OK)
+    // Caller 0xaa stores init_ok in memory and calls CREATE(0, 28, 4).
+    let creator_ok: [u8; 15] = [0x63, 0x60, 0xbb, 0xa7, 0x00, 0x5f, 0x52, 0x60, 4, 0x60, 28, 0x5f, 0xf0, 0x00, 0x00]
+    core::assert(world.set_code(address: 0xaa, code: creator_ok) == OK)
+    var tx = Transaction::new(world, sender: 0x1000, destination: 0xaa, coinbase: 0,
+                              config: Config::bogota_eip8298(), buffers: Buffers::new())
+    var vm = Vm::new()
+    var tracer = ()
+    vm.reset(gas: 500_000, state_gas: StateGas::new(500_000))
+    vm.run_root<BogotaEip8298>(Program::copy_from(creator_ok, len: 15), empty_bytes(), call, default_block_env(),
+                        mut tx, mut tracer, creates: false)
+    let deployed = create_address(sender: 0xaa, nonce: 0)
+    core::assert(vm.status == OK && vm.stack[0] == deployed && vm.return_data.len() == 0)
+    core::assert(tx.code_size(deployed) == 3 && tx.code(deployed)[1] == 0x77)
+    // Only NEW_ACCOUNT state gas was charged; zero code deposit state gas (3 * 1530 = 4590 was NOT charged).
+    core::assert(vm.state_gas.reservoir == 500_000 - NEW_ACCOUNT)
+    tx.finish(commit: true, gas_spent: 0)
+
+    // Initcode with non-empty return alongside SETCODEFROM fails creation (CREATE pushes 0).
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0xbb, code: new_code) == OK)
+    let creator_bad: [u8; 17] = [0x66, 0x60, 0xbb, 0xa7, 0x60, 1, 0x5f, 0xf3, 0x5f, 0x52, 0x60, 7, 0x60, 25, 0x5f, 0xf0, 0x00]
+    core::assert(world.set_code(address: 0xaa, code: creator_bad) == OK)
+    var tx = Transaction::new(world, sender: 0x1000, destination: 0xaa, coinbase: 0,
+                              config: Config::bogota_eip8298(), buffers: Buffers::new())
+    var vm = Vm::new()
+    var tracer = ()
+    vm.reset(gas: 500_000, state_gas: StateGas::new(500_000))
+    vm.run_root<BogotaEip8298>(Program::copy_from(creator_bad, len: 17), empty_bytes(), call, default_block_env(),
+                        mut tx, mut tracer, creates: false)
+    core::assert(vm.status == OK && vm.stack[0] == 0 && !tx.exists(deployed))
+    tx.finish(commit: true, gas_spent: 0)
+
+    // 7. Reverted SETCODEFROM leaves original code untouched.
+    let revert_adopt: [u8; 6] = [0x60, 0xbb, 0xa7, 0x5f, 0x5f, 0xfd]
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: 0xaa, code: revert_adopt) == OK)
+    core::assert(world.set_code(address: 0xbb, code: new_code) == OK)
+    var tx = Transaction::new(world, sender: 0, destination: 0xaa, coinbase: 0,
+                              config: Config::bogota_eip8298(), buffers: Buffers::new())
+    var vm = Vm::new()
+    var tracer = ()
+    vm.run(Program::copy_from(revert_adopt, len: 6), empty_bytes(), call, default_block_env(), mut tx, mut tracer)
+    core::assert(vm.status == ERR_REVERT && tx.code_size(0xaa) == 6 && !tx.has_pending_code(0xaa))
+    tx.finish(commit: true, gas_spent: 0)
+}
+
+#[test]
+fn bogota_eip8151_ecrecover_checks_signer_code_and_gas() {
+    // Known secp256k1 vector from ingots/precompiles/src/tests.fe:
+    // hash = 0x456e..., v = 28, r = 0x9242..., s = 0x4f8a... -> signer 0x7156526fbd7a3c72969b54f64e42c10fbb768c8a.
+    let signer: u256 = 0x7156526fbd7a3c72969b54f64e42c10fbb768c8a
+    var input = MemBuffer::empty()
+    push_word_be(mut input, 0x456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3)
+    push_word_be(mut input, 28)
+    push_word_be(mut input, 0x9242685bf161793cc25603c231bc2f568eb630ea16aa137d2664ac8038825608)
+    push_word_be(mut input, 0x4f8ae3bd7535248d0bd448298cc2e2071e56992d0774dc340c368ae950852ada)
+
+    var block = default_block_env()
+    block.gaslimit = 30_000_000
+    // Helper closure-style loop over signer code cases: 0=empty, 1=delegation to contract, 2=contract code.
+    for mode in 0..3 {
+        var world = WorldState::empty()
+        core::assert(world.set_balance(0x1000, 1_000_000_000))
+        if mode == 1 {
+            core::assert(world.set_code(address: signer, code: designator(0xde1e)) == OK)
+            core::assert(world.set_code(address: 0xde1e, code: [0x00 as u8]) == OK)
+        } else if mode == 2 {
+            core::assert(world.set_code(address: signer, code: [0x00 as u8]) == OK)
+        }
+        // 1. Top-level ECRECOVER call with exactly enough gas for the cold signer read.
+        // Use a wrapper contract at 0xaa that forwards `gas` to STATICCALL(gas, 1, 0, 128, 0, 32)
+        // after copying calldata into memory.
+        // CALLDATACOPY(0, 0, 128): PUSH1 128, PUSH0, PUSH0, CALLDATACOPY;
+        // STATICCALL(gas, 1, 0, 128, 0, 32): PUSH1 32, PUSH0, PUSH1 128, PUSH0, PUSH1 1, PUSH2 gas, STATICCALL;
+        // RETURNDATASIZE; MLOAD(0).
+        let wrapper: [u8; 20] = Asm::new()
+            .push(width: 1, value: 0x80)
+            .op(OP_PUSH0)
+            .op(OP_PUSH0)
+            .op(OP_CALLDATACOPY)
+            .push(width: 1, value: 0x20)
+            .op(OP_PUSH0)
+            .push(width: 1, value: 0x80)
+            .op(OP_PUSH0)
+            .push(width: 1, value: 0x01)
+            .push(width: 2, value: 0x17d4)
+            .op(OP_STATICCALL)
+            .op(OP_RETURNDATASIZE)
+            .op(OP_PUSH0)
+            .op(OP_MLOAD)
+            .array<20>()
+        core::assert(world.set_code(address: 0xaa, code: wrapper) == OK)
+        var tx = Transaction::new(world, sender: 0x1000, destination: 0xaa, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+        var vm = Vm::new()
+        var tracer = ()
+        vm.run(Program::copy_from(wrapper, len: 20), InputData::copy_from(input.span(), offset: 0, len: 128),
+               default_call_env(), block, mut tx, mut tracer)
+        core::assert(vm.status == OK && vm.stack.len() == 3 && vm.stack[0] == 1)
+        core::assert(tx.account_is_warm(signer))
+        if mode == 2 {
+            // Contract signer: empty output!
+            core::assert(vm.stack[1] == 0)
+        } else {
+            // Empty or delegated signer: returns signer address!
+            core::assert(vm.stack[1] == 32 && vm.stack[2] == signer)
+        }
+        // Second call when signer is warm needs only 3200 gas (0x0c80).
+        let warm_wrapper: [u8; 18] = [
+            0x60, 128, 0x5f, 0x5f, 0x37,
+            0x60, 32, 0x5f, 0x60, 128, 0x5f, 0x60, 1, 0x61, 0x0c, 0x80, 0xfa, // 3200 gas
+            0x3d,
+        ]
+        var vm2 = Vm::new()
+        vm2.run(Program::copy_from(warm_wrapper, len: 18), InputData::copy_from(input.span(), offset: 0, len: 128),
+                default_call_env(), block, mut tx, mut tracer)
+        core::assert(vm2.status == OK && vm2.stack[0] == 1 && vm2.stack[1] == if mode == 2 { 0 } else { 32 })
+        tx.finish(commit: true, gas_spent: 0)
+    }
+
+    // 2. OOG during EIP-8151 check (6099 gas when cold) halts precompile WITHOUT warming signer!
+    let short_wrapper: [u8; 17] = [
+        0x60, 128, 0x5f, 0x5f, 0x37,
+        0x60, 32, 0x5f, 0x60, 128, 0x5f, 0x60, 1, 0x61, 0x17, 0xd3, 0xfa, // 6099 gas
+    ]
+    var tx = Transaction::new(WorldState::empty(), sender: 0x1000, destination: 0xaa, coinbase: 0,
+                              config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    var vm = Vm::new()
+    var tracer = ()
+    vm.run(Program::copy_from(short_wrapper, len: 17), InputData::copy_from(input.span(), offset: 0, len: 128),
+           default_call_env(), block, mut tx, mut tracer)
+    core::assert(vm.status == OK && vm.stack[0] == 0 && !tx.account_is_warm(signer))
+    tx.finish(commit: true, gas_spent: 0)
+
+    // 3. Amsterdam regression: contract signer still returns signer address for 3000 gas (0x0bb8).
+    let amsterdam_wrapper: [u8; 18] = [
+        0x60, 128, 0x5f, 0x5f, 0x37,
+        0x60, 32, 0x5f, 0x60, 128, 0x5f, 0x60, 1, 0x61, 0x0b, 0xb8, 0xfa, // 3000 gas
+        0x3d,
+    ]
+    var world = WorldState::empty()
+    core::assert(world.set_code(address: signer, code: [0x00 as u8]) == OK)
+    var tx = Transaction::new(world, sender: 0x1000, destination: 0xaa, coinbase: 0,
+                              config: Config::amsterdam(), buffers: Buffers::new())
+    var vm = Vm::new()
+    vm.run(Program::copy_from(amsterdam_wrapper, len: 18), InputData::copy_from(input.span(), offset: 0, len: 128),
+           default_call_env(), block, mut tx, mut tracer)
+    core::assert(vm.status == OK && vm.stack[0] == 1 && vm.stack[1] == 32 && !tx.account_is_warm(signer))
+    tx.finish(commit: true, gas_spent: 0)
+}
+
+#[test]
+fn bogota_protocol_verifier_calls_delegations_and_native_checks() {
+    // Direct CALL to 0x81a1/0x81a2/0x81a3 halts callee (caller gets 0), even if delegated;
+    // delegation TO a protocol verifier succeeds with empty code (caller gets 1).
+    for verifier in [SECP256K1_VERIFIER, P256_VERIFIER, LEANSPHINCS_VERIFIER] {
+        var world = WorldState::empty()
+        // Put a delegation on the verifier address itself (must be ignored by direct call).
+        core::assert(world.set_code(address: verifier, code: designator(0xde1e)) == OK)
+        core::assert(world.set_code(address: 0xde1e, code: [0x00 as u8]) == OK)
+        // Put a delegation on 0xcc pointing TO the protocol verifier (must succeed running nothing).
+        core::assert(world.set_code(address: 0xcc, code: designator(verifier)) == OK)
+        let hi: u8 = (verifier >> 8).downcast_truncate()
+        let lo: u8 = verifier.downcast_truncate()
+        // CALL(10000, verifier, 0, 0, 0, 0, 0); CALL(10000, 0xcc, 0, 0, 0, 0, 0).
+        let code = buf_from([
+            0x5f as u8, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, hi, lo, 0x61, 0x27, 0x10, 0xf1,
+            0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x60, 0xcc, 0x61, 0x27, 0x10, 0xf1,
+        ])
+        var tx = Transaction::new(world, sender: 0x1000, destination: 0xaa, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+        var vm = Vm::new()
+        var tracer = ()
+        vm.run(Program::copy_from(code.span(), len: code.len()), empty_bytes(), default_call_env(),
+               default_block_env(), mut tx, mut tracer)
+        core::assert(vm.status == OK && vm.stack.len() == 2 && vm.stack[0] == 0 && vm.stack[1] == 1)
+        tx.finish(commit: true, gas_spent: 0)
+    }
+
+    // Native protocol verifier unit checks: 0x81a1, 0x81a2, 0x81a3.
+    var secp_proof = MemBuffer::empty()
+    push_byte(mut secp_proof, 1) // v = 28 - 27 = 1
+    push_word_be(mut secp_proof, 0x9242685bf161793cc25603c231bc2f568eb630ea16aa137d2664ac8038825608)
+    push_word_be(mut secp_proof, 0x4f8ae3bd7535248d0bd448298cc2e2071e56992d0774dc340c368ae950852ada)
+    let secp_msg: u256 = 0x456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3
+    let secp_key: u256 = 0x7156526fbd7a3c72969b54f64e42c10fbb768c8a
+    core::assert(prove_with_protocol_verifier<HegotaDevnet0>(address: SECP256K1_VERIFIER, key: secp_key, message: secp_msg,
+                                              proof: secp_proof.span(), gas: 3000))
+    core::assert(!prove_with_protocol_verifier<HegotaDevnet0>(address: SECP256K1_VERIFIER, key: secp_key, message: secp_msg,
+                                               proof: secp_proof.span(), gas: 2999))
+    core::assert(!verify_secp256k1(key: secp_key + 1, message: secp_msg, proof: secp_proof.span()))
+
+    // P-256 verifier (0x81a2): valid low-s passes; high-s (n - s) is rejected.
+    let p256_msg: u256 = 0xecee5c5ea2fc5190cc080e82f5bf1e49cd7aaa8a3590d255f0163ff9e5756afc
+    let p256_r: u256 = 0xbcb24510422611d27b32d883cc1e49c7c699f3291c93aba133e70e70473a7bd7
+    let p256_s: u256 = 0x7c7f9023f0bd6745e4b9baeb0c4a80473996dba928440be18659951d75d58c64
+    let p256_x: u256 = 0x60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6
+    let p256_y: u256 = 0x7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299
+    var key_hash = Keccak256::new()
+    key_hash.update_word(p256_x, len: 32)
+    key_hash.update_word(p256_y, len: 32)
+    let p256_key = address_word(key_hash.finish_word())
+    var p256_proof = MemBuffer::empty()
+    push_word_be(mut p256_proof, p256_r)
+    push_word_be(mut p256_proof, p256_s)
+    push_word_be(mut p256_proof, p256_x)
+    push_word_be(mut p256_proof, p256_y)
+    core::assert(prove_with_protocol_verifier<HegotaDevnet0>(address: P256_VERIFIER, key: p256_key, message: p256_msg,
+                                              proof: p256_proof.span(), gas: 6900))
+    core::assert(!prove_with_protocol_verifier<HegotaDevnet0>(address: P256_VERIFIER, key: p256_key, message: p256_msg,
+                                               proof: p256_proof.span(), gas: 6899))
+    // High-s rejected.
+    var p256_high_s = MemBuffer::empty()
+    push_word_be(mut p256_high_s, p256_r)
+    push_word_be(mut p256_high_s, P256_N - p256_s)
+    push_word_be(mut p256_high_s, p256_x)
+    push_word_be(mut p256_high_s, p256_y)
+    core::assert(!verify_p256(key: p256_key, message: p256_msg, proof: p256_high_s.span()))
+
+    // leanSPHINCS verifier (0x81a3): rejects invalid 7740-byte proof even with 13200 gas.
+    let sphincs_proof = MemBuffer::new(LEANSPHINCS_SIGNATURE_LEN)
+    core::assert(!verify_leansphincs(key: 1, message: 2, proof: sphincs_proof.span()))
+    core::assert(!prove_with_protocol_verifier<HegotaDevnet0>(address: LEANSPHINCS_VERIFIER, key: 1, message: 2,
+                                               proof: sphincs_proof.span(), gas: LEANSPHINCS_VERIFIER_GAS))
+}
+
+fn eip8151_vouch_slot(hash: u256, v: u256, r: u256, s: u256) -> u256 {
+    var h = Keccak256::new()
+    h.update_word(ECRECOVER_VOUCH_PREFIX, len: 32)
+    h.update_word(hash, len: 32)
+    h.update_word(v, len: 32)
+    h.update_word(r, len: 32)
+    h.update_word(s, len: 32)
+    h.finish_word()
+}
+
+#[test]
+fn bogota_eip8151_transient_storage_vouching() {
+    // 1. Verify VOUCH_PREFIX == keccak256("EIP-8151 vouch").
+    let tag: [u8; 14] = [
+        b'E', b'I', b'P', b'-', b'8', b'1', b'5', b'1', b' ', b'v', b'o', b'u', b'c', b'h',
+    ]
+    var tag_hash = Keccak256::new()
+    tag_hash.update(tag, offset: 0, len: 14)
+    core::assert(tag_hash.finish_word() == ECRECOVER_VOUCH_PREFIX)
+
+    // Known vector whose `s` ends in 0x00, so 127-byte input zero-pads to the identical (hash, v, r, s):
+    // signer = 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf (private key 2).
+    let signer: u256 = 0x2b5ad5c4795c026514f8317c7a215e218dccd6cf
+    let hash: u256 = 0x1111111111111111111111111111111111111111111111111111111111111111
+    let v: u256 = 27
+    let r: u256 = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
+    let s: u256 = 0x048dde0f04ca8869bc51d63cae1f27205b9a2de0bd64c2880523b53a6ecaff00
+    let slot = eip8151_vouch_slot(hash, v, r, s)
+
+    var full_input = MemBuffer::empty()
+    push_word_be(mut full_input, hash)
+    push_word_be(mut full_input, v)
+    push_word_be(mut full_input, r)
+    push_word_be(mut full_input, s)
+
+    // 2. Both migrated 0xef0101 account (mode 0) and regular contract account (mode 1):
+    //    rejected without vouch, accepted with TSTORE vouch for exact (hash, v, r, s),
+    //    rejected when any of hash/v/r/s differs, zero extra gas, zero slot warmth.
+    for mode in 0..2 {
+        var world = WorldState::empty()
+        if mode == 0 {
+            core::assert(world.set_code(address: signer, code: designator(0xde1e | ECDSA_DISABLED_BIT)) == OK)
+        } else {
+            core::assert(world.set_code(address: signer, code: [0x00 as u8]) == OK)
+        }
+        var tx = Transaction::new(world, sender: 0x1000, destination: 0xaa, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+        // Cold unvouched: rejected (empty output), charges exactly 3000 + 3000 + 100 = 6100 gas.
+        let unvouched = run_precompile<HegotaDevnet0>(
+            address: 1, input: InputData::copy_from(full_input.span(), offset: 0, len: 128), gas: 6100, mut tx,
+        )
+        core::assert(unvouched.status == OK && unvouched.output.len() == 0 && unvouched.gas_remaining == 0)
+        core::assert(tx.account_is_warm(signer) && !tx.storage_is_warm(address: signer, slot))
+
+        // Vouch for wrong hash, wrong v, wrong r, or wrong s does NOT unlock (hash, v, r, s).
+        for wrong_slot in [
+            eip8151_vouch_slot(hash: hash ^ 1, v, r, s),
+            eip8151_vouch_slot(hash, v: 28, r, s),
+            eip8151_vouch_slot(hash, v, r: r ^ 1, s),
+            eip8151_vouch_slot(hash, v, r, s: s ^ 1),
+        ] {
+            core::assert(tx.transient_store(address: signer, slot: wrong_slot, value: 1) == OK)
+        }
+        let still_rejected = run_precompile<HegotaDevnet0>(
+            address: 1, input: InputData::copy_from(full_input.span(), offset: 0, len: 128), gas: 3200, mut tx,
+        )
+        core::assert(still_rejected.status == OK && still_rejected.output.len() == 0 && still_rejected.gas_remaining == 0)
+
+        // Vouch for exact (hash, v, r, s) with any nonzero value: accepted, exact same 3200 warm gas, no slot warmth.
+        core::assert(tx.transient_store(address: signer, slot, value: 0xdead) == OK)
+        let vouched = run_precompile<HegotaDevnet0>(
+            address: 1, input: InputData::copy_from(full_input.span(), offset: 0, len: 128), gas: 3200, mut tx,
+        )
+        core::assert(vouched.status == OK && vouched.output.len() == 32 && vouched.gas_remaining == 0)
+        core::assert(vouched.output.read_word(0) == signer)
+        core::assert(!tx.storage_is_warm(address: signer, slot))
+
+        // Short 127-byte input right-zero-pads byte 127 (0x00) -> identical (hash, v, r, s) -> matches vouch!
+        let short_match = run_precompile<HegotaDevnet0>(
+            address: 1, input: InputData::copy_from(full_input.span(), offset: 0, len: 127), gas: 3200, mut tx,
+        )
+        core::assert(short_match.status == OK && short_match.output.len() == 32)
+        core::assert(short_match.output.read_word(0) == signer)
+
+        // Clearing the padded-word vouch and storing a vouch over raw 127 bytes (without zero-padding)
+        // must NOT match the 127-byte call, proving EIP-8151 hashes the four zero-padded 32-byte words.
+        core::assert(tx.transient_store(address: signer, slot, value: 0) == OK)
+        var unpadded = Keccak256::new()
+        unpadded.update_word(ECRECOVER_VOUCH_PREFIX, len: 32)
+        unpadded.update(full_input.span(), offset: 0, len: 127)
+        core::assert(tx.transient_store(address: signer, slot: unpadded.finish_word(), value: 1) == OK)
+        let short_mismatch = run_precompile<HegotaDevnet0>(
+            address: 1, input: InputData::copy_from(full_input.span(), offset: 0, len: 127), gas: 3200, mut tx,
+        )
+        core::assert(short_mismatch.status == OK && short_mismatch.output.len() == 0)
+
+        // Reverted TSTORE clears vouch: child checkpoint stores vouch in a fresh tx, reverts, then ECRECOVER fails.
+        tx.finish(commit: true, gas_spent: 0)
+    }
+
+    // 3. Reverted TSTORE clears vouch & BAL has zero storage reads/changes for the vouch check.
+    // Signer contract code:
+    //   calldata[0] == 0 -> TSTORE(slot, 1); STOP
+    //   calldata[0] == 1 -> TSTORE(slot, 1); REVERT(0, 0)
+    var signer_code = MemBuffer::empty()
+    // PUSH1 1; PUSH32 slot; TSTORE (0x5d); PUSH0; CALLDATALOAD; PUSH1 38; JUMPI; STOP; JUMPDEST; PUSH0; PUSH0; REVERT
+    push_byte(mut signer_code, 0x60)
+    push_byte(mut signer_code, 0x01)
+    push_byte(mut signer_code, 0x7f)
+    push_word_be(mut signer_code, slot)
+    push_byte(mut signer_code, 0x5d) // TSTORE at pc=35
+    push_byte(mut signer_code, 0x5f) // pc=36
+    push_byte(mut signer_code, 0x35) // pc=37
+    push_byte(mut signer_code, 0x60) // pc=38
+    push_byte(mut signer_code, 42)   // pc=39
+    push_byte(mut signer_code, 0x57) // pc=40: JUMPI -> 42
+    push_byte(mut signer_code, 0x00) // pc=41: STOP
+    push_byte(mut signer_code, 0x5b) // pc=42: JUMPDEST
+    push_byte(mut signer_code, 0x5f) // pc=43
+    push_byte(mut signer_code, 0x5f) // pc=44
+    push_byte(mut signer_code, 0xfd) // pc=45: REVERT
+
+    // Caller contract at 0xaa:
+    //   1) CALL(signer, input=1 -> TSTORE + REVERT)
+    //   2) STATICCALL(ECRECOVER, full_input) -> stores RETURNDATASIZE in slot 0 (expect 0)
+    //   3) CALL(signer, input=0 -> TSTORE + STOP)
+    //   4) STATICCALL(ECRECOVER, full_input) -> stores RETURNDATASIZE in slot 1 (expect 32) and output in slot 2 (expect signer)
+    var caller_code = MemBuffer::empty()
+    // Store 1 at mem[0x00] for reverting call, copy 128-byte ecrecover input from calldata into mem[0x20..0xa0].
+    push_byte(mut caller_code, 0x60)
+    push_byte(mut caller_code, 0x01)
+    push_byte(mut caller_code, 0x5f)
+    push_byte(mut caller_code, 0x52) // MSTORE(0, 1)
+    push_byte(mut caller_code, 0x60)
+    push_byte(mut caller_code, 0x80)
+    push_byte(mut caller_code, 0x5f)
+    push_byte(mut caller_code, 0x60)
+    push_byte(mut caller_code, 0x20)
+    push_byte(mut caller_code, 0x37) // CALLDATACOPY(0x20, 0, 128)
+    // CALL(50000, signer, 0, 0, 32, 0, 0) -> reverts TSTORE
+    for b in [0x5f as u8, 0x5f, 0x60, 0x20, 0x5f, 0x5f, 0x73] { push_byte(mut caller_code, b) }
+    for i in 0..20 { push_byte(mut caller_code, (signer >> ((19 - i) * 8) as u256).downcast_truncate()) }
+    for b in [0x61 as u8, 0xc3, 0x50, 0xf1, 0x50] { push_byte(mut caller_code, b) }
+    // STATICCALL(10000, 1, 0x20, 128, 0xc0, 32); SSTORE(0, RETURNDATASIZE)
+    for b in [0x60 as u8, 0x20, 0x60, 0xc0, 0x60, 0x80, 0x60, 0x20, 0x60, 0x01, 0x61, 0x27, 0x10, 0xfa, 0x50, 0x3d, 0x5f, 0x55] {
+        push_byte(mut caller_code, b)
+    }
+    // CALL(50000, signer, 0, 0, 0, 0, 0) -> calldata[0] == 0 -> TSTORE succeeds
+    for b in [0x5f as u8, 0x5f, 0x5f, 0x5f, 0x5f, 0x73] { push_byte(mut caller_code, b) }
+    for i in 0..20 { push_byte(mut caller_code, (signer >> ((19 - i) * 8) as u256).downcast_truncate()) }
+    for b in [0x61 as u8, 0xc3, 0x50, 0xf1, 0x50] { push_byte(mut caller_code, b) }
+    // STATICCALL(10000, 1, 0x20, 128, 0xc0, 32); SSTORE(1, RETURNDATASIZE); SSTORE(2, MLOAD(0xc0))
+    for b in [
+        0x60 as u8, 0x20, 0x60, 0xc0, 0x60, 0x80, 0x60, 0x20, 0x60, 0x01, 0x61, 0x27, 0x10, 0xfa, 0x50,
+        0x3d, 0x60, 0x01, 0x55,
+        0x60, 0xc0, 0x51, 0x60, 0x02, 0x55,
+        0x00,
+    ] { push_byte(mut caller_code, b) }
+
+    var bworld = WorldState::empty()
+    let stop: [u8; 1] = [0x00]
+    for sys in [
+        ingot::frame::BEACON_ROOTS_ADDR,
+        ingot::frame::HISTORY_STORAGE_ADDR,
+        ingot::frame::WITHDRAWAL_REQUESTS_ADDR,
+        ingot::frame::CONSOLIDATION_REQUESTS_ADDR,
+        ingot::frame::BUILDER_DEPOSIT_REQUESTS_ADDR,
+        ingot::frame::BUILDER_EXIT_REQUESTS_ADDR,
+        PQ_VALIDATOR_REGISTRATION_ADDR,
+        PQ_BUILDER_REGISTRATION_ADDR,
+    ] { core::assert(bworld.set_code(address: sys, code: stop) == OK) }
+    core::assert(bworld.set_balance(0x1000, 1_000_000_000))
+    core::assert(bworld.set_code(address: signer, code: signer_code.span()) == OK)
+    core::assert(bworld.set_code(address: 0xaa, code: caller_code.span()) == OK)
+
+    var blk_env = default_block_env()
+    blk_env.number = 1
+    blk_env.gaslimit = 30_000_000
+    blk_env.chainid = 1
+    var blk = Block::begin(Evm::new(bworld, Config::hegota_devnet_0()), blk_env, parent_hash: 0, parent_beacon_block_root: 0)
+    let req = TxRequest::new(
+        TxEnv {
+            kind: TX_LEGACY, chain_id: Option::Some(1), sender: 0x1000, to: 0xaa, creates: false, nonce: 0,
+            gas_limit: 500_000, gas_price: 0, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+        },
+        data: InputData::copy_from(full_input.span(), offset: 0, len: 128),
+    )
+    var tracer = ()
+    let rc = blk.transact(req, mut tracer)
+    core::assert(rc.invalid == VALID && rc.status == OK)
+    // Slot 0 == 0 (reverted TSTORE cleared vouch), slot 1 == 32 & slot 2 == signer (committed TSTORE vouched).
+    core::assert(blk.world().storage_load(0xaa, 0) == 0)
+    core::assert(blk.world().storage_load(0xaa, 1) == 32)
+    core::assert(blk.world().storage_load(0xaa, 2) == signer)
+
+    // Verify BAL RLP has NO storage reads and NO storage changes for `signer` (transient vouch touches no BAL storage!).
+    let (_evm, out_res) = blk.finish(MemVec::new())
+    let bal = out_res.unwrap().access_list.unwrap()
+    let rlp = bal.rlp.span()
+    var saw_signer = false
+    with (rlp) {
+        var dec = Decoder::new()
+        let accounts = mut dec.list()
+        while !accounts.is_empty() {
+            let entry = mut accounts.list()
+            let addr = entry.fixed(20)
+            let storage_changes = mut entry.list()
+            let has_sc = !storage_changes.is_empty()
+            while !storage_changes.is_empty() { let _ = storage_changes.raw() }
+            let storage_reads = mut entry.list()
+            let has_sr = !storage_reads.is_empty()
+            while !storage_reads.is_empty() { let _ = storage_reads.raw() }
+            let _ = entry.raw()
+            let _ = entry.raw()
+            let _ = entry.raw()
+            if addr == signer {
+                saw_signer = true
+                core::assert(!has_sc && !has_sr)
+            }
+        }
+        core::assert(dec.finish())
+    }
+    core::assert(saw_signer)
+
+    // 4. EIP-8141 frame boundary clears transient storage / vouch:
+    //    Frame 0 (VERIFY, flags=3): sender approves; Frame 1 (DEFAULT -> signer): TSTORE(slot, 1);
+    //    Frame 2 (DEFAULT -> 0xbb): calls ECRECOVER(full_input) and stores RETURNDATASIZE in slot 0 -> MUST be 0!
+    var check_code = MemBuffer::empty()
+    // CALLDATACOPY(0, 0, 128); STATICCALL(10000, 1, 0, 128, 0x80, 32); SSTORE(0, RETURNDATASIZE + 1); STOP
+    for b in [
+        0x60 as u8, 0x80, 0x5f, 0x5f, 0x37,
+        0x60, 0x20, 0x60, 0x80, 0x60, 0x80, 0x5f, 0x60, 0x01, 0x61, 0x27, 0x10, 0xfa, 0x50,
+        0x3d, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00,
+    ] { push_byte(mut check_code, b) }
+    var fworld = WorldState::empty()
+    core::assert(fworld.set_balance(0x1111, 1_000_000_000))
+    core::assert(fworld.set_code(address: 0x1111, code: [0x60 as u8, 3, 0x5f, 0x5f, 0xaa]) == OK)
+    core::assert(fworld.set_code(address: signer, code: signer_code.span()) == OK)
+    core::assert(fworld.set_code(address: 0xbb, code: check_code.span()) == OK)
+
+    var fframes: MemVec<TxFrame> = MemVec::new()
+    core::assert(fframes.try_push(TxFrame {
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    core::assert(fframes.try_push(TxFrame {
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(signer),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    }).is_ok())
+    core::assert(fframes.try_push(TxFrame {
+        mode: FRAME_MODE_DEFAULT, flags: 0, target: Option::Some(0xbb),
+        execution_limit: 50_000, state_limit: 200_000, value: 0, data: MemBuffer::try_from_span(full_input.span()).unwrap(),
+    }).is_ok())
+    let ftx = FrameTx {
+        chain_id: 1, nonce_keys: MemVec::new(), nonce: 0, sender: 0x1111, frames: fframes,
+        max_fee: 10_000_000, max_priority_fee_per_gas: 0, blob_versioned_hashes: MemVec::new(),
+    }
+    var fevm = Evm::new(fworld, Config::hegota_devnet_0())
+    let frc = fevm.transact(TxRequest::frame(ftx), blk_env, mut tracer)
+    core::assert(frc.invalid == VALID && frc.status == OK)
+    // Slot 0 stores RETURNDATASIZE + 1 == 1 -> RETURNDATASIZE == 0 (vouch cleared at frame boundary!).
+    core::assert(fevm.world().storage_load(0xbb, 0) == 1)
+}

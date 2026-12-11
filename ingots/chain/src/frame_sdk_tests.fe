@@ -1,0 +1,335 @@
+// Tests of the facilities that tests use to run frame transactions: the leanSPHINCS stand-in
+// (`ProofVerifiers`), the transaction builder (`fevm::frame_builder`) and the compiled contract
+// artifacts (`ingot::artifacts`).
+//
+// The leanSPHINCS check of protocol verifier 0x81a3 is a test oracle, not a verification. Nothing here
+// shows that a signature is a valid leanSPHINCS signature; the oracle accepts a claim only because a
+// test recorded exactly that claim.
+use ingot::artifacts::wire::{proved_selector_transaction, unproved_selector_transaction}
+use fevm::testing::TEST_COINBASE as COINBASE
+use ingot::test_support::{
+    frame_block, record_data, same_bytes, validate_data,
+}
+use fevm::gas::STORAGE_SET
+use core::{MemBuffer, MemSpan, Option}
+use std::text::decode_hex
+use fevm::{BlockEnv, HegotaDevnet0, Config, Evm, Fork, FrameTx, FrameTxBuilder, ProofVerifiers, Receipt, TxRequest, WorldState, default_block_env}
+use fevm::frame::{
+    FRAME_STATUS_SUCCESS, LEANSPHINCS_VERIFIER, P256_VERIFIER, SECP256K1_VERIFIER, prove_with_protocol_verifier,
+    prove_with_protocol_verifiers,
+}
+use fevm::frame_builder::{PRIV1_ADDRESS, lean_sphincs_test_signature}
+use fevm::status::{INVALID_CLAIM, OK, VALID}
+use ingot::artifacts::{FRAME_E2E_ACCOUNT_FE_KECCAK256, FRAME_E2E_ACCOUNT_FE_LEN, frame_e2e_account_fe}
+use ingot::transaction::decode_transaction_at
+use keccak::keccak256_word
+
+// A leanSPHINCS public key: a 16-byte seed of 0x11 and a 16-byte root of 0xaa (a value chosen for the tests).
+const PK1: u256 = 0x11111111111111111111111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+const PK2: u256 = 0x22222222222222222222222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+// keccak256 of 7740 bytes of 0x5a, by `cast keccak` over the bytes.
+const SIG_KECCAK: u256 = 0x9fe57692c8e528625aca1aafaab37c93cc2ee65a38fd69ebdc17bf592c8eb067
+
+const LEANSPHINCS_GAS: u64 = 13200
+
+fn filled(_ byte: u8, _ len: usize) -> MemBuffer {
+    var buf = MemBuffer::new(len)
+    for i in 0..len { buf[i] = byte }
+    buf
+}
+
+// Expected from the specification of the stand-in: a value that has recorded nothing rejects
+// every claim, as the Lean reference's `ProofVerifiers.rejectAll` does, even when the gas and
+// the signature length (7740 bytes) are those of an acceptable proof. The hash of the signature
+// used below is the one `cast keccak` gives, so the fixture is what later tests record.
+#[test]
+fn proof_verifiers_reject_all_by_default() {
+    let sig = filled(0x5a, 7740)
+    core::assert(keccak256_word(sig.span()) == SIG_KECCAK)
+    let rejecting = ProofVerifiers::reject_all()
+    core::assert(!rejecting.leansphincs<HegotaDevnet0>(key: PK1, message: 1, signature: sig.span()))
+    core::assert(!prove_with_protocol_verifiers<HegotaDevnet0>(verifiers: ref rejecting, address: LEANSPHINCS_VERIFIER, key: PK1,
+                                                message: 1, proof: sig.span(), gas: LEANSPHINCS_GAS))
+    // The function without a verifiers argument is the reject-all case and stays so.
+    core::assert(!prove_with_protocol_verifier<HegotaDevnet0>(address: LEANSPHINCS_VERIFIER, key: PK1, message: 1,
+                                               proof: sig.span(), gas: LEANSPHINCS_GAS))
+}
+
+// Expected from the specification of the stand-in: the oracle holds exactly when the verifier is 0x81a3,
+// gas is at least 13200 (the whole `LEANSPHINCS_VERIFIER_GAS`), the proof is 7740 bytes, and the triple
+// (key, message, keccak256 of the signature) was recorded. Each failing case below changes one of the
+// five values of the accepted case and nothing else.
+#[test]
+fn proof_verifiers_accept_only_the_recorded_leansphincs_claim() {
+    let sig = filled(0x5a, 7740)
+    var accepting = ProofVerifiers::reject_all()
+    accepting.accept_leansphincs(key: PK1, message: 1, signature: sig.span())
+    core::assert(prove_with_protocol_verifiers<HegotaDevnet0>(verifiers: ref accepting, address: LEANSPHINCS_VERIFIER, key: PK1,
+                                               message: 1, proof: sig.span(), gas: LEANSPHINCS_GAS))
+    // Another message, another key.
+    core::assert(!prove_with_protocol_verifiers<HegotaDevnet0>(verifiers: ref accepting, address: LEANSPHINCS_VERIFIER, key: PK1,
+                                                message: 2, proof: sig.span(), gas: LEANSPHINCS_GAS))
+    core::assert(!prove_with_protocol_verifiers<HegotaDevnet0>(verifiers: ref accepting, address: LEANSPHINCS_VERIFIER, key: PK2,
+                                                message: 1, proof: sig.span(), gas: LEANSPHINCS_GAS))
+    // A different 7740-byte signature (0x5b, whose keccak256 is not the recorded one).
+    let other = filled(0x5b, 7740)
+    core::assert(keccak256_word(other.span()) != SIG_KECCAK)
+    core::assert(!prove_with_protocol_verifiers<HegotaDevnet0>(verifiers: ref accepting, address: LEANSPHINCS_VERIFIER, key: PK1,
+                                                message: 1, proof: other.span(), gas: LEANSPHINCS_GAS))
+    // One byte short: the length check comes before the oracle.
+    let short = filled(0x5a, 7739)
+    core::assert(!prove_with_protocol_verifiers<HegotaDevnet0>(verifiers: ref accepting, address: LEANSPHINCS_VERIFIER, key: PK1,
+                                                message: 1, proof: short.span(), gas: LEANSPHINCS_GAS))
+    core::assert(!accepting.leansphincs<HegotaDevnet0>(key: PK1, message: 1, signature: short.span()))
+    // One unit of gas short: the gas check comes before the oracle.
+    core::assert(!prove_with_protocol_verifiers<HegotaDevnet0>(verifiers: ref accepting, address: LEANSPHINCS_VERIFIER, key: PK1,
+                                                message: 1, proof: sig.span(), gas: LEANSPHINCS_GAS - 1))
+    // The oracle is consulted for 0x81a3 only: another verifier address gives the claim no support.
+    core::assert(!prove_with_protocol_verifiers<HegotaDevnet0>(verifiers: ref accepting, address: P256_VERIFIER, key: PK1,
+                                                message: 1, proof: sig.span(), gas: LEANSPHINCS_GAS))
+    // The function that takes no verifiers is unaffected by a value that accepts the claim.
+    core::assert(!prove_with_protocol_verifier<HegotaDevnet0>(address: LEANSPHINCS_VERIFIER, key: PK1, message: 1,
+                                               proof: sig.span(), gas: LEANSPHINCS_GAS))
+}
+
+// ---- The transaction builder ----
+
+const ACCOUNT: u256 = 0xacc0
+const BASE_FEE: u256 = 10
+const PRIORITY_FEE: u256 = 2
+
+// The signature hashes and transaction hashes below are not fevm output. Each was computed outside fevm
+// with `cast keccak`:
+//  - with a proof frame, seven fields: the signature hash is the one of compiled_accounts_tests.fe, the
+//    keccak256 of 0x06 || RLP(payload with the proof elided); the witness hash is
+//    keccak256(keccak256(65 proof bytes)) = 0x99fa6dd4...a157 for the one PROOF frame, and the
+//    transaction hash is keccak256(0x06f842a0 || sig_hash || a0 || witness_hash);
+//  - without a proof frame nothing is elided, so the signature hash is keccak256 of the encoded
+//    transaction itself, the witness hash is keccak256 of the empty string (0xc5d24601...a470), and the
+//    transaction hash is formed as above.
+const SIG_HASH_PROOF_TX: u256 = 0xa825a7baeb9aaded1af99a7a792881f8ed14ce86b87defdef50d631885ae018b
+const TX_HASH_PROOF_TX: u256 = 0xcc665b9a49364b57141dab533b95616e965d83d81a3f5de1cde4ffa53b4f6dbe
+const SIG_HASH_NO_PROOF_TX: u256 = 0xc4991734cd916d2cc4ceb26b46ddb62ccae9e2f628cb24286fb2789fc42e0f6c
+const TX_HASH_NO_PROOF_TX: u256 = 0x8e62267c65a677304ff1946e82e4632675d7f79bbbd90cc055f305a47831ebfd
+
+// The transaction of compiled_accounts_tests.fe with the proof frame:
+//   frame 0 PROOF   target 0x81a1, limit 3100, data key || 0 || 65 proof bytes
+//   frame 1 VERIFY  target the account, flags 3, limit 100000, data validate()
+//   frame 2 SENDER  target the account, limits 100000 and 400000, data record()
+// chain 1, nonce 0, sender the account, fee budget 100000000, priority fee 2. The proof bytes
+// are not part of the builder's output until `set_proof` fills them.
+fn with_proof_builder() -> FrameTxBuilder {
+    var b = FrameTxBuilder::new(chain_id: 1, sender: ACCOUNT, nonce: 0, max_fee: 100_000_000,
+                                max_priority_fee_per_gas: 2)
+    let proof = b.proof(verifier: SECP256K1_VERIFIER, key: PRIV1_ADDRESS, proof_len: 65, limit: 3_100)
+    let verify = b.verify(target: Option::Some(ACCOUNT), scope: 3, limit: 100_000,
+                          data: validate_data())
+    let sender = b.sender(target: Option::Some(ACCOUNT), limit: 100_000, state_limit: 400_000, value: 0,
+                          data: record_data())
+    core::assert(proof == 0 && verify == 1 && sender == 2)
+    b
+}
+
+fn without_proof_builder() -> FrameTxBuilder {
+    var b = FrameTxBuilder::new(chain_id: 1, sender: ACCOUNT, nonce: 0, max_fee: 100_000_000,
+                                max_priority_fee_per_gas: 2)
+    let verify = b.verify(target: Option::Some(ACCOUNT), scope: 3, limit: 100_000,
+                          data: validate_data())
+    let sender = b.sender(target: Option::Some(ACCOUNT), limit: 100_000, state_limit: 400_000, value: 0,
+                          data: record_data())
+    core::assert(verify == 0 && sender == 1)
+    b
+}
+
+// Expected: the builder is a way to write the transaction of the hand-built test, so its output is that
+// test's bytes. The 65 proof bytes are the ones that file's hex carries (v = 0, then r and s), put in
+// with `set_proof`; before that the bytes are zeros of the same length and the signature hash is already
+// the recorded one, since proof bytes are elided from it.
+#[test]
+fn builder_reproduces_the_hand_built_transaction() {
+    var b = with_proof_builder()
+    core::assert(b.sig_hash() == SIG_HASH_PROOF_TX)
+    let proof = decode_hex("0x003bbfc249ff921ee88a88220de08c3a9a05f18073691110cce28abd7271e777bf2628aadc2d00f536d3c51ddd6b1e633b79da8891bf13ad941ed73c9e3f756993").unwrap()
+    b.set_proof(index: 0, proof: proof.span())
+    core::assert(b.sig_hash() == SIG_HASH_PROOF_TX)
+    let hand = proved_selector_transaction()
+    core::assert(same_bytes(b.encode().span(), hand.span()))
+    core::assert(b.into_tx().tx_hash<HegotaDevnet0>().unwrap() == TX_HASH_PROOF_TX)
+}
+
+// Expected: as above for the transaction of compiled_accounts_tests.fe without the proof frame.
+#[test]
+fn builder_reproduces_the_hand_built_transaction_without_a_proof() {
+    let b = without_proof_builder()
+    core::assert(b.sig_hash() == SIG_HASH_NO_PROOF_TX)
+    let hand = unproved_selector_transaction()
+    core::assert(same_bytes(b.encode().span(), hand.span()))
+    core::assert(b.into_tx().tx_hash<HegotaDevnet0>().unwrap() == TX_HASH_NO_PROOF_TX)
+}
+
+// Expected from the specification of the builder: 7740 bytes, all 0x5a, with the keccak256 that
+// `cast keccak` gives for that byte string.
+#[test]
+fn lean_sphincs_test_signature_is_7740_bytes_of_0x5a() {
+    let sig = lean_sphincs_test_signature()
+    core::assert(sig.len() == 7740)
+    core::assert(same_bytes(sig.span(), filled(0x5a, 7740).span()))
+    core::assert(keccak256_word(sig.span()) == SIG_KECCAK)
+}
+
+// The sender, which has no code, pays; its balance is 10^9.
+fn priv1_world() -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_balance(PRIV1_ADDRESS, 1_000_000_000))
+    world
+}
+
+// Frames: [PROOF 0x81a3 (PK1, 7740-byte test signature) limit 13300; PROOF 0x81a1 (the sender's own
+// secp256k1 claim, signed) limit 3100; VERIFY flags 3 with no target and empty data, which a sender with
+// no code answers with the protocol's default code; SENDER with no target]. The message word of the first
+// proof frame is zero, so the claim's message is the signature hash, which the oracle records.
+fn run_leansphincs_transaction(accept: bool) -> (Evm, Receipt) {
+    var b = FrameTxBuilder::new(chain_id: 1, sender: PRIV1_ADDRESS, nonce: 0, max_fee: 100_000_000,
+                                max_priority_fee_per_gas: 2)
+    let sig = lean_sphincs_test_signature()
+    let lean = b.proof(verifier: LEANSPHINCS_VERIFIER, key: PK1, proof_len: 7740, limit: 13_300)
+    let secp = b.proof(verifier: SECP256K1_VERIFIER, key: PRIV1_ADDRESS, proof_len: 65, limit: 3_100)
+    let verify = b.verify(target: Option::None, scope: 3, limit: 5_000, data: MemBuffer::empty())
+    let sender = b.sender(target: Option::None, limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty())
+    core::assert(lean == 0 && secp == 1 && verify == 2 && sender == 3)
+    b.set_proof(index: lean, proof: sig.span())
+    b.sign_secp256k1_priv1(index: secp)
+    var evm = Evm::new(priv1_world(), Config::hegota_devnet_0())
+    if accept {
+        var verifiers = ProofVerifiers::reject_all()
+        verifiers.accept_leansphincs(key: PK1, message: b.sig_hash(), signature: sig.span())
+        evm.set_proof_verifiers(verifiers)
+    }
+    var tracer = ()
+    let receipt = evm.transact(TxRequest::frame(b.into_tx()), frame_block(), mut tracer)
+    (evm, receipt)
+}
+
+// Expected from the rules (EIP-8141 and the specification of the stand-in):
+//  - Frame 0 (PROOF, 0x81a3): the oracle records (PK1, signature hash, SIG), so the claim holds and the
+//    frame is charged its whole limit, 13300 (100 warm access plus 13200).
+//  - Frame 1 (PROOF, 0x81a1): the sender's own secp256k1 claim over the signature hash, signed with
+//    private key 1; charged its limit, 3100.
+//  - Frame 2 (VERIFY, flags 3): the sender has no code, so the default code runs, finds the claim of
+//    its own address in frame 1 and approves scope 3. Its gas is the warm access of the sender,
+//    100, as in frame_tx_default_verify_code_and_protocol_verifiers (frame_runtime.fe).
+//  - Frame 3 (SENDER, no target, empty data): a call to the sender itself, no code; 100 for the warm
+//    access, as for frame 2.
+//  - The sender is the payer, its nonce becomes 1, it pays the base fee 10 and the priority fee 2 per
+//    unit of gas used, and the coinbase gets the priority fee.
+// Without a recorded claim (the default of a new Evm) the same transaction is invalid: INVALID_CLAIM,
+// no payer, no frame receipts, no state change.
+#[test]
+fn frame_tx_with_an_accepted_leansphincs_proof_is_valid() {
+    let (evm, rc) = run_leansphincs_transaction(accept: true)
+    core::assert(rc.invalid == VALID)
+    core::assert(rc.payer == Option::Some(PRIV1_ADDRESS))
+    core::assert(rc.frame_receipts.len() == 4)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[3].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[0].execution_gas == 13_300)
+    core::assert(rc.frame_receipts[1].execution_gas == 3_100)
+    core::assert(rc.frame_receipts[2].execution_gas == 100)
+    core::assert(rc.frame_receipts[3].execution_gas == 100)
+    core::assert(evm.world().nonce(PRIV1_ADDRESS) == 1)
+    let used = rc.gas_used as u256
+    core::assert(evm.world().balance(PRIV1_ADDRESS) == 1_000_000_000 - used * (BASE_FEE + PRIORITY_FEE))
+    core::assert(evm.world().balance(COINBASE) == used * PRIORITY_FEE)
+
+    let (evm_rejecting, rc_rejecting) = run_leansphincs_transaction(accept: false)
+    core::assert(rc_rejecting.invalid == INVALID_CLAIM)
+    core::assert(rc_rejecting.payer.is_none())
+    core::assert(rc_rejecting.frame_receipts.len() == 0)
+    core::assert(evm_rejecting.world().nonce(PRIV1_ADDRESS) == 0)
+    core::assert(evm_rejecting.world().balance(PRIV1_ADDRESS) == 1_000_000_000)
+}
+
+// ---- Compiled artifacts ----
+
+fn world_with_account() -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_balance(ACCOUNT, 0x3b9aca00))
+    let code = frame_e2e_account_fe()
+    core::assert(world.set_code(address: ACCOUNT, code: code.span()) == OK)
+    world
+}
+
+// Expected from the rules, as in compiled_account_approves_a_proved_claim_and_records_in_a_sender_frame
+// (compiled_accounts_tests.fe), whose figures do not depend on the bytes of the proof: the same three
+// frames with the proof signed by the builder's test key (private key 1, whose address is the key the
+// account's code checks) instead of the one made with `cast`.
+//  - Frame 0 (PROOF, 0x81a1): valid for key 0x7e5f...5bdf over the signature hash; charged its limit, 3100.
+//  - Frame 1 (VERIFY): validate() finds the claim and APPROVE(0, 0, 3); 100 for the warm access of
+//    the account plus 165 for the instructions on that path: 265.
+//  - Frame 2 (SENDER): record() stores the frame count 3 in slot 0 and the selector in the high four
+//    bytes of slot 1, two new slots: 100 + 97 + 2 * 12100 = 24397 execution gas, 2 * 97920 = 195840 state gas.
+//  - The account pays, nonce 1, base fee 10 and priority fee 2 per unit of gas used, the coinbase the
+//    priority fee. The transaction goes through the encoding and the decoder, as in WP5.
+#[test]
+fn builder_signs_with_the_test_key() {
+    var b = with_proof_builder()
+    b.sign_secp256k1_priv1(index: 0)
+    let raw = b.encode()
+    let (request, _hash) = decode_transaction_at(fork: Fork::HegotaDevnet0, raw.span()).unwrap()
+    var evm = Evm::new(world_with_account(), Config::hegota_devnet_0())
+    var tracer = ()
+    let rc = evm.transact(request, frame_block(), mut tracer)
+    core::assert(rc.invalid == VALID)
+    core::assert(rc.payer == Option::Some(ACCOUNT))
+    core::assert(rc.frame_receipts.len() == 3)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[0].execution_gas == 3_100)
+    core::assert(rc.frame_receipts[1].execution_gas == 265)
+    core::assert(rc.frame_receipts[2].execution_gas == 24_397)
+    core::assert(rc.frame_receipts[2].state_gas == 2 * STORAGE_SET)
+    core::assert(evm.world().nonce(ACCOUNT) == 1)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == 3)
+    core::assert(evm.world().storage_load(ACCOUNT, 1) == 0x266cf109 << 224)
+    let used = rc.gas_used as u256
+    core::assert(evm.world().balance(ACCOUNT) == 0x3b9aca00 - used * (BASE_FEE + PRIORITY_FEE))
+    core::assert(evm.world().balance(COINBASE) == used * PRIORITY_FEE)
+}
+
+// Expected: the length and keccak256 recorded in the header of each artifact (computed with
+// `cast keccak` over the bytes the compiler wrote).
+#[test]
+fn artifacts_match_their_recorded_hashes() {
+    let code = frame_e2e_account_fe()
+    core::assert(code.len() == FRAME_E2E_ACCOUNT_FE_LEN)
+    core::assert(keccak256_word(code.span()) == FRAME_E2E_ACCOUNT_FE_KECCAK256)
+}
+
+// The signature hash of a frame transaction with a proof frame, whose elided preimage is written out as
+// bytes and hashed with keccak256, so the hash is not a constant that fevm computed itself.
+//
+// The transaction (chain 1, nonce 0, sender 0xacc0, fees [100000000, 2]) has three frames:
+//   frame 0  PROOF   [3, 0, 0x81a1, [3100, 0], 0, data]   data = key (32) || message 0 (32) || proof (65)
+//   frame 1  VERIFY  [1, 3, 0xacc0, [100000, 0], 0, 0x6901f668]
+//   frame 2  SENDER  [2, 0, 0xacc0, [100000, 400000], 0, 0x266cf109]
+// Its signature hash is keccak256(0x06 || RLP(payload with the data of frame 0 replaced by the list
+// [key || message, proof length])), the proof's 65 bytes becoming the integer 0x41. The preimages are
+// assembled outside fevm, with `cast to-rlp`, in the field order of each text.
+
+// The payload of EIP-8141 as it stands: 0x01 (chain_id), 0xc0 (nonce_keys, empty), 0x80 (nonce 0), the
+// sender, then the frames with 0xf8 0xaf as the list of the three frames, whose first has its data replaced by
+// 0xf8 0x43 0xb8 0x40 <key || message> 0x41.
+
+#[test]
+fn signature_hash_of_a_proof_transaction_is_the_hash_of_its_elided_payload_with_nonce_keys() {
+    let tx_bytes = proved_selector_transaction()
+    let elided = decode_hex("0x06f8d101c08094000000000000000000000000000000000000acc0f8aff86203809400000000000000000000000000000000000081a1c4820c1c8080f843b8400000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf000000000000000000000000000000000000000000000000000000000000000041e3010394000000000000000000000000000000000000acc0c5830186a08080846901f668e6028094000000000000000000000000000000000000acc0c8830186a083061a808084266cf109c68405f5e10002c0").unwrap()
+    let tx = FrameTx::decode<HegotaDevnet0>(tx_bytes.span()).unwrap()
+    core::assert(tx.sig_hash<HegotaDevnet0>().unwrap() == keccak256_word(elided.span()))
+    // The hash differs from the one of the payload without the field, which is the hash of the other form.
+    let other = decode_hex("0x06f8d0018094000000000000000000000000000000000000acc0f8aff86203809400000000000000000000000000000000000081a1c4820c1c8080f843b8400000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf000000000000000000000000000000000000000000000000000000000000000041e3010394000000000000000000000000000000000000acc0c5830186a08080846901f668e6028094000000000000000000000000000000000000acc0c8830186a083061a808084266cf109c68405f5e10002c0").unwrap()
+    core::assert(tx.sig_hash<HegotaDevnet0>().unwrap() != keccak256_word(other.span()))
+}

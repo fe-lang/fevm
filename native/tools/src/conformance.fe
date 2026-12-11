@@ -1,6 +1,7 @@
 use core::{HashMap, MemBuffer, MemSlice, MemSpan, MemVec, Option}
 use core::hash::sha256_word
 use core::num::IntDowncast
+use fevm::fork_selection
 use ingot::{blocks, host, named, parse_u64, seconds, succeed}
 use json::{Key, Value, parse}
 use std::abi::DynString
@@ -12,8 +13,6 @@ use std::process::{Child, Command, Input, Output, Redirect, Spawn, Status}
 use std::text
 use std::time::{Clock, Duration, Instant}
 
-// The forks fevm runs. A fork's index is the driver's byte for it.
-pub const FORKS: usize = 2
 // BPO2's, for fixtures without a blob schedule.
 const BLOB_BASE_FEE_UPDATE_FRACTION: u256 = 11684671
 // EIP-7825's limit on a transaction's gas.
@@ -44,19 +43,6 @@ fn outcome_name(_ outcome: usize) -> DynString {
     } else {
         "timeout"
     }
-}
-
-// A fork's name in fixtures.
-pub fn fork_name(_ fork: usize) -> String<9> {
-    if fork == 0 { "Osaka" } else { "Amsterdam" }
-}
-
-// The fork named `name`, if fevm runs it.
-pub fn fork_named(_ name: Arg) -> Option<usize> {
-    for fork in 0..FORKS {
-        if name == fork_name(fork) { return Option::Some(fork) }
-    }
-    Option::None
 }
 
 // The options that follow `conformance`.
@@ -113,9 +99,12 @@ impl Options {
                 continue
             }
             if name == "--fork" {
+                if i == args.count() || args.get(i).span().starts_with("--") {
+                    return Result::Err(format!("option ", name, " needs a value"))
+                }
                 while i < args.count() && !args.get(i).span().starts_with("--") {
                     if blocks::forks(args.get(i).span()).is_none() {
-                        return Result::Err(format!("fevm does not run fork ", args.get(i)))
+                        fork_selection::parse(args.get(i).span())?
                     }
                     forks.push(args.get(i))
                     i += 1
@@ -271,10 +260,10 @@ fn blob_base_fee(_ excess: u256, _ fraction: u256) -> Result<MemBuffer, u256> {
 }
 
 // The fixture's blob base fee update fraction for `fork`, or BPO2's.
-fn update_fraction(_ test: Value, _ fork: usize) -> Result<MemBuffer, u256> {
+fn update_fraction(_ test: Value, _ network: MemSpan) -> Result<MemBuffer, u256> {
     if let Option::Some(ref config) = test.get("config") {
         if let Option::Some(ref schedule) = config.get("blobSchedule") {
-            if let Option::Some(ref fork) = schedule.get(fork_name(fork)) {
+            if let Option::Some(ref fork) = schedule.get(network) {
                 return number_or(fork, "baseFeeUpdateFraction", BLOB_BASE_FEE_UPDATE_FRACTION)
             }
         }
@@ -355,12 +344,12 @@ pub fn put_pre(_ out: mut MemBuffer, _ alloc: Value) -> Result<MemBuffer, ()> {
 
 // The driver's binary case format for running `test` by the rules of `fork`;
 // integers and lengths are big endian.
-pub fn encode(_ test: Value, _ indexes: Indexes, fork: usize, cap: u64) -> Result<MemBuffer, MemBuffer> {
+pub fn encode(_ test: Value, _ indexes: Indexes, fork: u8, network: MemSpan, cap: u64) -> Result<MemBuffer, MemBuffer> {
     let env = ref test["env"]
     let tx = ref test["transaction"]
     var out = MemBuffer::empty()
     out.push(5)
-    out.push(fork.downcast_truncate())
+    out.push(fork)
     put_number(mut out, env["currentCoinbase"], 20)?
     put_number(mut out, env["currentNumber"], 32)?
     put_number(mut out, env["currentTimestamp"], 32)?
@@ -373,7 +362,7 @@ pub fn encode(_ test: Value, _ indexes: Indexes, fork: usize, cap: u64) -> Resul
     put_number(mut out, env["currentGasLimit"], 32)?
     put(mut out, number_or(env, "currentBaseFee", 0)?, 32)?
     let excess = number_or(env, "currentExcessBlobGas", 0)?
-    put(mut out, blob_base_fee(excess, update_fraction(test, fork)?)?, 32)?
+    put(mut out, blob_base_fee(excess, update_fraction(test, network)?)?, 32)?
     put(mut out, chain_id(test)?, 32)?
     put(mut out, number_or(env, "slotNumber", 0)?, 32)?
     put(mut out, cap as u256, 8)?
@@ -842,10 +831,20 @@ enum Expected {
     Chain(blocks::ChainExpect),
 }
 
-// Whether `forks` selects `network`: if it names it, or names none.
+// Whether the selections include this fixture's network or a name for its rule set.
+pub fn same_network(_ left: MemSpan, _ right: MemSpan) -> bool {
+    if left == right { return true }
+    if let Result::Ok(first) = fork_selection::parse(left) {
+        if let Result::Ok(second) = fork_selection::parse(right) {
+            return first.wire_byte() == second.wire_byte()
+        }
+    }
+    false
+}
+
 fn selected(_ forks: MemVec<Arg>, _ network: MemSpan) -> bool {
     for ref fork in forks {
-        if fork.span() == network { return true }
+        if same_network(fork.span(), network) { return true }
     }
     forks.is_empty()
 }
@@ -858,9 +857,12 @@ fn case_count(_ test: Value, fork: usize, _ forks: MemVec<Arg>) -> usize {
         let network = test["network"].text()
         return if fork == 0 && selected(forks, network) && blocks::forks(network).is_some() { 1 } else { 0 }
     }
-    let posts = ref test["post"]
-    let name = fork_name(fork)
-    if selected(forks, format!(name).span()) && posts.has(name) { posts[name].items().len() } else { 0 }
+    let post = ref test["post"].members()[fork]
+    if selected(forks, post.key.span()) && fork_selection::parse(post.key.span()).is_ok() {
+        post.value.items().len()
+    } else {
+        0
+    }
 }
 
 // A driver running a case, and the line of `cases.jsonl` it fills.
@@ -1039,10 +1041,12 @@ uses (fs: mut Fs, proc: mut Spawn, clock: Clock, out: mut Stdout)
         var found = false
         while !found && children.len() < jobs {
             if test < doc.members().len() {
-                if fork == FORKS {
+                let fixture = ref doc.members()[test].value
+                let networks = if fixture.has("blocks") { 1 } else { fixture["post"].members().len() }
+                if fork == networks {
                     test += 1
                     fork = 0
-                } else if post < case_count(doc.members()[test].value, fork, options.forks) {
+                } else if post < case_count(fixture, fork, options.forks) {
                     found = true
                 } else {
                     fork += 1
@@ -1065,7 +1069,7 @@ uses (fs: mut Fs, proc: mut Spawn, clock: Clock, out: mut Stdout)
             let member = ref doc.members()[test]
             let line = lines.len()
             let network = if member.value.has("blocks") { MemBuffer::from_span(member.value["network"].text()) }
-                else { format!(fork_name(fork)) }
+                else { MemBuffer::from_span(member.value["post"].members()[fork].key.span()) }
             var case = Case {
                 file: MemBuffer::from_span(file.span()),
                 name: MemBuffer::from_span(member.key.span()),
@@ -1081,7 +1085,7 @@ uses (fs: mut Fs, proc: mut Spawn, clock: Clock, out: mut Stdout)
                 let input = named(what, blocks::encode(member.value, forks, run: options.run))?
                 (Expected::Chain(expect), input)
             } else {
-                let entry = ref member.value["post"][fork_name(fork)][case.index]
+                let entry = ref member.value["post"].members()[fork].value[case.index]
                 case.indexes = Option::Some(Indexes::of(entry))
                 let expect = named(what, Expect::of(entry))?
                 if expect.malformed_signature() {
@@ -1089,7 +1093,10 @@ uses (fs: mut Fs, proc: mut Spawn, clock: Clock, out: mut Stdout)
                     lines.push(case.row(Verdict::new(SIGNATURE), took: Duration::from_nanos(0)))
                     continue
                 }
-                (Expected::Post(expect), named(what, encode(member.value, Indexes::of(entry), fork, cap: TX_GAS_LIMIT_CAP))?)
+                let rules = fork_selection::parse(case.network.span())?
+                (Expected::Post(expect), named(what, encode(
+                    member.value, Indexes::of(entry), fork: rules.wire_byte(), network: case.network.span(), cap: TX_GAS_LIMIT_CAP,
+                ))?)
             }
             let child = named(
                 executable,
@@ -1165,7 +1172,8 @@ fn path_case(_ file: MemBuffer, _ name: MemBuffer) -> MemBuffer {
 fn encode_writes_the_driver_format() {
     let source: DynString = "{\"env\":{\"currentCoinbase\":\"0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba\",\"currentNumber\":\"0x01\",\"currentTimestamp\":\"0x03e8\",\"currentRandom\":\"0x0000000000000000000000000000000000000000000000000000000000020000\",\"currentGasLimit\":\"0x016345785d8a0000\",\"currentBaseFee\":\"0x07\",\"currentExcessBlobGas\":\"0x0c0000\"},\"config\":{\"chainid\":\"0x01\",\"blobSchedule\":{\"Osaka\":{\"target\":\"0x06\",\"max\":\"0x09\",\"baseFeeUpdateFraction\":\"0x4c6964\"}}},\"pre\":{\"0x1000000000000000000000000000000000000000\":{\"nonce\":\"0x01\",\"balance\":\"0x00\",\"code\":\"0x600160005500\",\"storage\":{\"0x00\":\"0x00\",\"0x01\":\"0x02\"}},\"0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b\":{\"nonce\":\"0x00\",\"balance\":\"0x3635c9adc5dea00000\",\"code\":\"0x\",\"storage\":{}}},\"transaction\":{\"nonce\":\"0x00\",\"maxFeePerGas\":\"0x0a\",\"maxPriorityFeePerGas\":\"0x01\",\"gasLimit\":[\"0x0186a0\",\"0x05f5e100\"],\"to\":\"0x1000000000000000000000000000000000000000\",\"value\":[\"0x00\",\"0x01\"],\"data\":[\"0x\",\"0xabcdef\"],\"accessLists\":[[],[{\"address\":\"0x1000000000000000000000000000000000000000\",\"storageKeys\":[\"0x01\",\"0x02\"]}]],\"sender\":\"0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b\",\"chainId\":\"0x01\"}}"
     let test = parse(source.span()).unwrap()
-    let encoded = encode(test, Indexes { data: 1, gas: 0, value: 1 }, fork: 0, cap: TX_GAS_LIMIT_CAP).unwrap()
+    let network = format!("Osaka")
+    let encoded = encode(test, Indexes { data: 1, gas: 0, value: 1 }, fork: 0, network: network.span(), cap: TX_GAS_LIMIT_CAP).unwrap()
     let expected: DynString = "0x05002adc25665018aa1fe0e6bc666dac8fc2697ff9ba000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000003e80000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000016345785d8a00000000000000000000000000000000000000000000000000000000000000000007000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000100000000000002100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000066001600055000000000100000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002a94f5374fce5edbc8e2a8697c15331677e6ebf0b00000000000000000000000000000000000000000000003635c9adc5dea000000000000000000000000000000000000000000000000000000000000000000000000000000000000002010000000000000000000000000000000000000000000000000000000000000001a94f5374fce5edbc8e2a8697c15331677e6ebf0b001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000186a0000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000003abcdef00000001100000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000020000000000000000"
     assert!(to_hex(encoded.span()).span() == expected.span())
 }

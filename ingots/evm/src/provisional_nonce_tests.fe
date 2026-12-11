@@ -1,0 +1,618 @@
+// Stage 2 tests for EIP-8250 keyed nonces at Fork::BogotaProvisional:
+// payload codec, static validity, intrinsic/floor data pricing, NONCE_MANAGER
+// storage consumption, single-use keys, first-use state gas, default VERIFY
+// code, TXPARAM 0x0C..0x0F, BAL entries without EIP-2929 warming, and TXTRACE.
+use ingot::testing::TEST_COINBASE
+use ingot::testing::helpers::make_keyed_tx
+use ingot::testing::asm::{
+    Asm, OP_EXTCODESIZE, OP_GAS, OP_MSTORE, OP_POP, OP_PUSH0, OP_RETURN,
+    OP_SUB, OP_SWAP1, OP_TXPARAM,
+}
+use ingot::testing::helpers::{approve_both_code, deploy_stop_system_contracts, make_frame, push_bytes}
+use ingot::frame_builder::sign_secp256k1_priv1 as sign_priv1
+use ingot::frame::{TXPARAM_LEGACY_NONCE, TXPARAM_NONCE_KEYS_HASH, TXPARAM_NONCE_KEY_0, TXPARAM_NONCE_KEY_COUNT}
+use ingot::frame::{TXTRACE_NONCES_CHANGED, TXTRACE_SLOTS_CHANGED, TXTRACE_SLOT_ADDRESS, TXTRACE_SLOT_AFTER}
+use ingot::frame_builder::PRIV1_ADDRESS
+use core::{MemBuffer, MemVec, Option, Result}
+use keccak::Keccak256
+use ingot::block::Block
+use ingot::evm::Evm
+use ingot::fork::{HegotaDevnet0, BogotaProvisional}
+use ingot::frame::{
+    BEACON_ROOTS_ADDR,
+    BUILDER_DEPOSIT_REQUESTS_ADDR,
+    BUILDER_EXIT_REQUESTS_ADDR,
+    CONSOLIDATION_REQUESTS_ADDR,
+    FRAME_MODE_ASSERT,
+    FRAME_MODE_PROOF,
+    FRAME_MODE_SENDER,
+    FRAME_MODE_VERIFY,
+    FRAME_STATUS_SUCCESS,
+    FrameContext,
+    FrameDecodeError,
+    FrameTx,
+    HISTORY_STORAGE_ADDR,
+    KEYED_NONCE_ACCESS_COST,
+    MAX_NONCE_SEQ,
+    NONCE_MANAGER,
+    PROOF_CLAIM_LEN,
+    PQ_BUILDER_REGISTRATION_ADDR,
+    PQ_VALIDATOR_REGISTRATION_ADDR,
+    SECP256K1_VERIFIER,
+    TxFrame,
+    WITHDRAWAL_REQUESTS_ADDR,
+    frame_intrinsic_gas_for,
+    nonce_calldata,
+    nonce_keys_hash,
+    nonce_slot,
+    validate_frame_tx,
+}
+use ingot::gas::{STORAGE_SET, StateGas}
+use ingot::logs::LogBuffer
+use ingot::processor::TxRequest
+use ingot::state::WorldState
+use ingot::status::{
+    ERR_UNAVAILABLE,
+    INVALID_NONCE,
+    INVALID_NONCE_KEYS,
+    INVALID_NONCE_LIMIT,
+    INVALID_VERIFY_FRAME,
+    OK,
+    VALID,
+}
+use ingot::trace::Trace
+use ingot::transaction::Transaction
+use ingot::types::{BlockEnv, CallEnv, Config, Program, default_block_env, empty_bytes}
+use ingot::vm::{Buffers, Vm}
+
+const SECP_GX: u256 = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
+
+// EIP-8250 NONCE_MANAGER deployed bytecode: PUSH1 0, PUSH1 0, REVERT (`0x60006000fd`).
+fn nonce_manager_code() -> [u8; 5] { [0x60, 0x00, 0x60, 0x00, 0xfd] }
+
+fn keys_from<const N: usize>(_ items: [u256; N]) -> MemVec<u256> {
+    var out: MemVec<u256> = MemVec::new()
+    core::assert(out.try_reserve(N))
+    for i in 0..N { out.push(items[i]) }
+    out
+}
+
+fn block_env_with_base(base_fee: u256) -> BlockEnv {
+    var block = default_block_env()
+    block.chainid = 1
+    block.number = 10
+    block.timestamp = 1000
+    block.gaslimit = 30_000_000
+    block.basefee = base_fee
+    block.blobbasefee = 1
+    block.coinbase = TEST_COINBASE
+    block
+}
+
+fn deploy_nonce_manager(_ world: mut WorldState) {
+    core::assert(world.set_nonce(NONCE_MANAGER, 1))
+    core::assert(world.set_code(address: NONCE_MANAGER, code: nonce_manager_code()) == OK)
+}
+
+#[test]
+fn provisional_keyed_nonces_codec_and_static_validity() {
+    let sender: u256 = 0x1111
+    let cfg = Config::bogota_provisional()
+
+    // 1. Roundtrip 1 key and 16 keys at BogotaProvisional; Bogota rejects non-empty nonce_keys.
+    var f1: MemVec<TxFrame> = MemVec::new()
+    core::assert(f1.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 200_000, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx1 = make_keyed_tx(sender, nonce_keys: keys_from([7 as u256]), nonce: 0, frames: f1, max_fee: 0, max_priority: 0)
+    let raw1 = tx1.encode<BogotaProvisional>().unwrap()
+    match FrameTx::decode<HegotaDevnet0>(raw1.span()) {
+        Result::Err(FrameDecodeError::NonceKeys) => {},
+        _ => core::assert(false),
+    }
+    let dec1 = FrameTx::decode<BogotaProvisional>(raw1.span()).unwrap()
+    core::assert(dec1.nonce_keys.len() == 1 && dec1.nonce_keys[0] == 7)
+    core::assert(validate_frame_tx<BogotaProvisional>(dec1, chain_id: 1, cfg).is_ok())
+
+    // 2. Maximum 16 keys strictly increasing (`FrameValidity.lean:58-62`): valid.
+    var k16: MemVec<u256> = MemVec::new()
+    for i in 0..16 { core::assert(k16.try_push(i as u256).is_ok()) }
+    var f16: MemVec<TxFrame> = MemVec::new()
+    core::assert(f16.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx16 = make_keyed_tx(sender, nonce_keys: k16, nonce: 0, frames: f16, max_fee: 0, max_priority: 0)
+    let raw16 = tx16.encode<BogotaProvisional>().unwrap()
+    let dec16 = FrameTx::decode<BogotaProvisional>(raw16.span()).unwrap()
+    core::assert(dec16.nonce_keys.len() == 16 && dec16.nonce_keys[15] == 15)
+    core::assert(validate_frame_tx<BogotaProvisional>(dec16, chain_id: 1, cfg).is_ok())
+
+    // 3. 17 keys (one too many): decodes cleanly (Lean `Codec.lean:146-150`), fails static validity (`FrameValidity.lean:60`).
+    var k17: MemVec<u256> = MemVec::new()
+    for i in 0..17 { core::assert(k17.try_push(i as u256).is_ok()) }
+    var f17: MemVec<TxFrame> = MemVec::new()
+    core::assert(f17.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx17 = make_keyed_tx(sender, nonce_keys: k17, nonce: 0, frames: f17, max_fee: 0, max_priority: 0)
+    let raw17 = tx17.encode<BogotaProvisional>().unwrap()
+    let dec17 = FrameTx::decode<BogotaProvisional>(raw17.span()).unwrap()
+    core::assert(dec17.nonce_keys.len() == 17)
+    core::assert(validate_frame_tx<BogotaProvisional>(dec17, chain_id: 1, cfg).err().unwrap() == INVALID_NONCE_KEYS)
+
+    // 4. Duplicate keys [5, 5] and unordered keys [5, 3] fail static validity (`FrameValidity.lean:51-55`).
+    var f_dup: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_dup.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(validate_frame_tx<BogotaProvisional>(
+        make_keyed_tx(sender, nonce_keys: keys_from([5 as u256, 5]), nonce: 0, frames: f_dup, max_fee: 0, max_priority: 0),
+        chain_id: 1, cfg,
+    ).err().unwrap() == INVALID_NONCE_KEYS)
+
+    var f_unord: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_unord.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(validate_frame_tx<BogotaProvisional>(
+        make_keyed_tx(sender, nonce_keys: keys_from([5 as u256, 3]), nonce: 0, frames: f_unord, max_fee: 0, max_priority: 0),
+        chain_id: 1, cfg,
+    ).err().unwrap() == INVALID_NONCE_KEYS)
+
+    // 5. Empty keys + MAX_NONCE_SEQ -> INVALID_NONCE_LIMIT; non-empty keys + MAX_NONCE_SEQ -> valid (`FrameValidity.lean:165`).
+    var f_max_empty: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_max_empty.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(validate_frame_tx<BogotaProvisional>(
+        make_keyed_tx(sender, nonce_keys: MemVec::new(), nonce: MAX_NONCE_SEQ, frames: f_max_empty, max_fee: 0, max_priority: 0),
+        chain_id: 1, cfg,
+    ).err().unwrap() == INVALID_NONCE_LIMIT)
+
+    var f_max_keyed: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_max_keyed.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(validate_frame_tx<BogotaProvisional>(
+        make_keyed_tx(sender, nonce_keys: keys_from([0 as u256]), nonce: MAX_NONCE_SEQ, frames: f_max_keyed, max_fee: 0, max_priority: 0),
+        chain_id: 1, cfg,
+    ).is_ok())
+}
+
+#[test]
+fn provisional_keyed_nonces_intrinsic_and_floor_pricing() {
+    // Hand-derived from `FrameGas.lean:42-119`:
+    // Base for 1 empty frame = 12000 + 475 = 12475.
+    let sender: u256 = 0x1111
+
+    // Case 1: nonce_keys = [], nonce = 0.
+    // Single frame encodes to 11 bytes: floor = 12000 + 64 * 11 = 12704.
+    // Bogota: exec = 12475, floor = 12704.
+    // BogotaProvisional: nonce_calldata = [0xc0, 0x80] (2 nonzero bytes -> +32 exec, +128 floor).
+    var f0: MemVec<TxFrame> = MemVec::new()
+    core::assert(f0.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx0 = make_keyed_tx(sender, nonce_keys: MemVec::new(), nonce: 0, frames: f0, max_fee: 0, max_priority: 0)
+    let bog0 = frame_intrinsic_gas_for<HegotaDevnet0>(tx0).unwrap()
+    core::assert(bog0.execution == 12475 && bog0.calldata_floor == 12704)
+    let nc0 = nonce_calldata(tx0).unwrap()
+    core::assert(nc0.len() == 2 && nc0[0] == 0xc0 && nc0[1] == 0x80)
+    let prov0 = frame_intrinsic_gas_for<BogotaProvisional>(tx0).unwrap()
+    core::assert(prov0.execution == 12475 + 32 && prov0.calldata_floor == 12704 + 128)
+
+    // Case 2: nonce_keys = [1], nonce = 0.
+    // nonce_calldata = [0xc1, 0x01, 0x80] (3 nonzero -> +48 exec, +192 floor), +12100 access.
+    var f1: MemVec<TxFrame> = MemVec::new()
+    core::assert(f1.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx1 = make_keyed_tx(sender, nonce_keys: keys_from([1 as u256]), nonce: 0, frames: f1, max_fee: 0, max_priority: 0)
+    let prov1 = frame_intrinsic_gas_for<BogotaProvisional>(tx1).unwrap()
+    core::assert(prov1.execution == 12475 + KEYED_NONCE_ACCESS_COST + 48)
+    core::assert(prov1.calldata_floor == 12704 + KEYED_NONCE_ACCESS_COST + 192)
+
+    // Case 3: single-use exemption! nonce_keys = [0], nonce = MAX_NONCE_SEQ.
+    // nonce_calldata = [0xc1, 0x80] (2 nonzero -> +32 exec, +128 floor; sequence omitted!), +12100 access.
+    var f2: MemVec<TxFrame> = MemVec::new()
+    core::assert(f2.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx2 = make_keyed_tx(sender, nonce_keys: keys_from([0 as u256]), nonce: MAX_NONCE_SEQ, frames: f2, max_fee: 0, max_priority: 0)
+    let nc2 = nonce_calldata(tx2).unwrap()
+    core::assert(nc2.len() == 2 && nc2[0] == 0xc1 && nc2[1] == 0x80)
+    let prov2 = frame_intrinsic_gas_for<BogotaProvisional>(tx2).unwrap()
+    core::assert(prov2.execution == 12475 + KEYED_NONCE_ACCESS_COST + 32)
+    core::assert(prov2.calldata_floor == 12704 + KEYED_NONCE_ACCESS_COST + 128)
+
+    // Case 4: zero byte in RLP! nonce_keys = [0x0100], nonce = 0x0100.
+    // rlp([0x0100]) = [0xc3, 0x82, 0x01, 0x00] (3 nonzero, 1 zero -> 13 tokens)
+    // rlp(0x0100) = [0x82, 0x01, 0x00] (2 nonzero, 1 zero -> 9 tokens)
+    // Total = 22 tokens * 4 = 88 exec, 7 bytes * 64 = 448 floor, +12100 access.
+    var f3: MemVec<TxFrame> = MemVec::new()
+    core::assert(f3.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let tx3 = make_keyed_tx(sender, nonce_keys: keys_from([0x0100 as u256]), nonce: 0x0100, frames: f3, max_fee: 0, max_priority: 0)
+    let prov3 = frame_intrinsic_gas_for<BogotaProvisional>(tx3).unwrap()
+    core::assert(prov3.execution == 12475 + KEYED_NONCE_ACCESS_COST + 88)
+    core::assert(prov3.calldata_floor == 12704 + KEYED_NONCE_ACCESS_COST + 448)
+}
+
+#[test]
+fn provisional_keyed_nonces_execution_state_gas_single_use_and_default_verify() {
+    let sender: u256 = 0x1111
+    let block = block_env_with_base(base_fee: 10)
+    var no_trace = ()
+
+    var world = WorldState::empty()
+    deploy_nonce_manager(mut world)
+    core::assert(world.set_balance(sender, 100_000_000))
+    core::assert(world.set_code(address: sender, code: approve_both_code()) == OK)
+    core::assert(world.set_balance(PRIV1_ADDRESS, 100_000_000))
+    var evm = Evm::new(world, Config::bogota_provisional())
+
+    // 1. First use with 1 key (key=42, seq=0): insufficient state gas (97919 < 97920) halts VERIFY!
+    var f_low: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_low.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: STORAGE_SET - 1, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_low = evm.transact(
+        TxRequest::frame(make_keyed_tx(sender, nonce_keys: keys_from([42 as u256]), nonce: 0,
+                                       frames: f_low, max_fee: 50_000_000, max_priority: 0)),
+        block, mut no_trace,
+    )
+    core::assert(rc_low.invalid == INVALID_VERIFY_FRAME)
+    core::assert(evm.world().storage_load(NONCE_MANAGER, nonce_slot(sender, key: 42)) == 0)
+
+    // 2. First use with exact state gas (97920): succeeds, sets slot=1, leaves sender.nonce=0.
+    // Exact execution gas: intrinsic = 12475 + 12100 + 48 (rlp([42])=c12a, rlp(0)=80 -> 3 nonzero) = 24623
+    // VERIFY frame: 100 warm + PUSH1(3)+PUSH0(2)+PUSH0(2)+APPROVE(0) = 107; state_gas = 97920.
+    // Floor = 12000 + 12100 + 64 * (14 frame bytes + 3 nonce bytes) = 25188.
+    // exec_used = max(24623 + 107, 25188) = 25188. Total gas_used = 25188 + 97920 = 123108.
+    var f_ok1: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_ok1.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: STORAGE_SET, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_ok1 = evm.transact(
+        TxRequest::frame(make_keyed_tx(sender, nonce_keys: keys_from([42 as u256]), nonce: 0,
+                                       frames: f_ok1, max_fee: 50_000_000, max_priority: 0)),
+        block, mut no_trace,
+    )
+    core::assert(rc_ok1.invalid == VALID && rc_ok1.status == OK)
+    core::assert(rc_ok1.frame_receipts[0].execution_gas == 107)
+    core::assert(rc_ok1.frame_receipts[0].state_gas == STORAGE_SET)
+    core::assert(rc_ok1.execution_gas_used == 25_188)
+    core::assert(rc_ok1.state_gas_used == STORAGE_SET)
+    core::assert(rc_ok1.gas_used == 25_188 + STORAGE_SET)
+    core::assert(evm.world().nonce(sender) == 0)
+    core::assert(evm.world().storage_load(NONCE_MANAGER, nonce_slot(sender, key: 42)) == 1)
+
+    // 3. Repeated sequence (key=42, seq=0 again): INVALID_NONCE (`KeyedNonces.lean:45`).
+    var f_rep: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_rep.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_rep = evm.transact(
+        TxRequest::frame(make_keyed_tx(sender, nonce_keys: keys_from([42 as u256]), nonce: 0,
+                                       frames: f_rep, max_fee: 50_000_000, max_priority: 0)),
+        block, mut no_trace,
+    )
+    core::assert(rc_rep.invalid == INVALID_NONCE)
+
+    // 4. Second use (key=42, seq=1): needs 0 state gas (slot non-zero!), updates slot 1 -> 2.
+    var f_ok2: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_ok2.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_ok2 = evm.transact(
+        TxRequest::frame(make_keyed_tx(sender, nonce_keys: keys_from([42 as u256]), nonce: 1,
+                                       frames: f_ok2, max_fee: 50_000_000, max_priority: 0)),
+        block, mut no_trace,
+    )
+    core::assert(rc_ok2.invalid == VALID && rc_ok2.status == OK)
+    core::assert(rc_ok2.frame_receipts[0].state_gas == 0)
+    core::assert(evm.world().storage_load(NONCE_MANAGER, nonce_slot(sender, key: 42)) == 2)
+    core::assert(evm.world().nonce(sender) == 0)
+
+    // 5. 16 keys at seq=0 (keys 100..115): charges 16 * 97920 state gas and sets all 16 slots to 1.
+    var k16: MemVec<u256> = MemVec::new()
+    for i in 0..16 { core::assert(k16.try_push((100 + i) as u256).is_ok()) }
+    var f_16: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_16.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 16 * STORAGE_SET, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_16 = evm.transact(
+        TxRequest::frame(make_keyed_tx(sender, nonce_keys: k16, nonce: 0,
+                                       frames: f_16, max_fee: 50_000_000, max_priority: 0)),
+        block, mut no_trace,
+    )
+    core::assert(rc_16.invalid == VALID && rc_16.status == OK)
+    core::assert(rc_16.frame_receipts[0].state_gas == 16 * STORAGE_SET)
+    for i in 0..16 {
+        core::assert(evm.world().storage_load(NONCE_MANAGER, nonce_slot(sender, key: (100 + i) as u256)) == 1)
+    }
+
+    // 6. Single-use key (key=0xdead, seq=MAX_NONCE_SEQ): succeeds once, sets slot to MAX_NONCE_SEQ,
+    //    then reusing it fails with INVALID_NONCE (`KeyedNonces.lean:61-62,84-88`).
+    var f_su1: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_su1.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: STORAGE_SET, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_su1 = evm.transact(
+        TxRequest::frame(make_keyed_tx(sender, nonce_keys: keys_from([0xdead as u256]), nonce: MAX_NONCE_SEQ,
+                                       frames: f_su1, max_fee: 50_000_000, max_priority: 0)),
+        block, mut no_trace,
+    )
+    core::assert(rc_su1.invalid == VALID && rc_su1.status == OK)
+    core::assert(rc_su1.frame_receipts[0].state_gas == STORAGE_SET)
+    core::assert(evm.world().storage_load(NONCE_MANAGER, nonce_slot(sender, key: 0xdead)) == MAX_NONCE_SEQ as u256)
+
+    var f_su2: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_su2.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: STORAGE_SET, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_su2 = evm.transact(
+        TxRequest::frame(make_keyed_tx(sender, nonce_keys: keys_from([0xdead as u256]), nonce: MAX_NONCE_SEQ,
+                                       frames: f_su2, max_fee: 50_000_000, max_priority: 0)),
+        block, mut no_trace,
+    )
+    core::assert(rc_su2.invalid == INVALID_NONCE)
+
+    // 7. Codeless EOA sender with default VERIFY code + SECP256K1_VERIFIER proof frame + keyed nonce!
+    // Build skeleton tx first to compute sig_hash (remember proof bytes are elided in sig_hash,
+    // only proof length = 65 is committed!).
+    var placeholder_data = MemBuffer::new(PROOF_CLAIM_LEN + 65)
+    placeholder_data.write_word(offset: 0, value: PRIV1_ADDRESS)
+    placeholder_data.write_word(offset: 32, value: 0)
+    var f_eoa_sig: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_eoa_sig.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+        execution_limit: 10_000, state_limit: 0, value: 0, data: placeholder_data,
+    )).is_ok())
+    core::assert(f_eoa_sig.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: STORAGE_SET, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let skel = make_keyed_tx(sender: PRIV1_ADDRESS, nonce_keys: keys_from([9 as u256]), nonce: 0,
+                             frames: f_eoa_sig, max_fee: 50_000_000, max_priority: 0)
+    let sig_hash = skel.sig_hash<BogotaProvisional>().unwrap()
+    let sig_proof = sign_priv1(sig_hash)
+    var real_data = MemBuffer::new(PROOF_CLAIM_LEN + 65)
+    real_data.write_word(offset: 0, value: PRIV1_ADDRESS)
+    real_data.write_word(offset: 32, value: 0)
+    real_data.slice(offset: PROOF_CLAIM_LEN, len: 65).copy_from(sig_proof.span())
+    var f_eoa: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_eoa.try_push(make_frame(
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(SECP256K1_VERIFIER),
+        execution_limit: 10_000, state_limit: 0, value: 0, data: real_data,
+    )).is_ok())
+    core::assert(f_eoa.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: STORAGE_SET, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    let rc_eoa = evm.transact(
+        TxRequest::frame(make_keyed_tx(sender: PRIV1_ADDRESS, nonce_keys: keys_from([9 as u256]), nonce: 0,
+                                       frames: f_eoa, max_fee: 50_000_000, max_priority: 0)),
+        block, mut no_trace,
+    )
+    core::assert(rc_eoa.invalid == VALID && rc_eoa.status == OK)
+    core::assert(rc_eoa.frame_receipts[1].execution_gas == 100)
+    core::assert(rc_eoa.frame_receipts[1].state_gas == STORAGE_SET)
+    core::assert(evm.world().nonce(PRIV1_ADDRESS) == 0)
+    core::assert(evm.world().storage_load(NONCE_MANAGER, nonce_slot(sender: PRIV1_ADDRESS, key: 9)) == 1)
+}
+
+#[test]
+fn provisional_keyed_nonces_txparam_bal_cold_access_and_txtrace() {
+    let sender: u256 = 0x1111
+    let reader: u256 = 0x2222
+    let checker: u256 = 0x3333
+
+    // 1. Verify TXPARAM 0x0C..0x0F return ERR_UNAVAILABLE at Bogota (`FrameContext.lean:154-164`).
+    var f_bog: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_bog.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    var st_bog = Transaction::new(WorldState::empty(), sender, destination: sender, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+    st_bog.set_frame_context(FrameContext {
+        tx: make_keyed_tx(sender, nonce_keys: MemVec::new(), nonce: 0, frames: f_bog, max_fee: 0, max_priority: 0),
+        sig_hash: 0, legacy_nonce: 7, max_cost: 0, index: 0, receipts: MemVec::new(), events: LogBuffer::new(),
+    })
+    let call_bog = CallEnv {
+        address: sender, caller: 0xaa, origin: 0xaa, callvalue: 0,
+        gasprice: 0, gas_limit: 50_000, is_static: true,
+    }
+    let new_params: [u8; 4] = [0x0c, 0x0d, 0x0e, 0x0f]
+    for p in new_params {
+        let ops: [u8; 3] = [0x60, p, 0xb0]
+        var vm = Vm::new()
+        var tr = ()
+        vm.reset(gas: 50_000, state_gas: StateGas::pool(0))
+        vm.run_root<HegotaDevnet0>(Program::copy_from(ops, len: 3), empty_bytes(), call_bog,
+                            block_env_with_base(base_fee: 0), mut st_bog, mut tr, creates: false)
+        core::assert(vm.status == ERR_UNAVAILABLE)
+    }
+    st_bog.finish(commit: false, gas_spent: 0)
+
+    // 2. End-to-end keyed-nonce tx in a Block checking:
+    //    - TXPARAM 0x0C (legacy_nonce=7), 0x0D (len=2), 0x0E (keys hash), 0x0F (first key=10)
+    //    - EIP-2929 non-warming of NONCE_MANAGER: EXTCODESIZE(NONCE_MANAGER) charges COLD (3000) + CODE_READ (100) = 3100!
+    //    - TXTRACE in ASSERT frame sees NONCE_MANAGER's 2 changed slots and 0 changed nonces!
+    //    - BAL records NONCE_MANAGER and its 2 changed slots!
+    // reader code:
+    //   PUSH1 0x0c, TXPARAM, PUSH0, MSTORE
+    //   PUSH1 0x0d, TXPARAM, PUSH1 0x20, MSTORE
+    //   PUSH1 0x0e, TXPARAM, PUSH1 0x40, MSTORE
+    //   PUSH1 0x0f, TXPARAM, PUSH1 0x60, MSTORE
+    //   // Measure EXTCODESIZE(NONCE_MANAGER) gas delta: GAS, PUSH20 NONCE_MANAGER, EXTCODESIZE, POP, GAS, SWAP1, SUB -> store at 0x80
+    //   GAS, PUSH20 0x8250968c12e01a19d6f667b9b2f3b3a4d0e51cb7, EXTCODESIZE, POP, GAS, SWAP1, SUB, PUSH1 0x80, MSTORE
+    //   RETURN(0, 0xa0)
+    let rcode = Asm::new()
+        .push(width: 1, value: TXPARAM_LEGACY_NONCE as u256)
+        .op(OP_TXPARAM)
+        .op(OP_PUSH0)
+        .op(OP_MSTORE)
+        .push(width: 1, value: TXPARAM_NONCE_KEY_COUNT as u256)
+        .op(OP_TXPARAM)
+        .push(width: 1, value: 0x20)
+        .op(OP_MSTORE)
+        .push(width: 1, value: TXPARAM_NONCE_KEYS_HASH as u256)
+        .op(OP_TXPARAM)
+        .push(width: 1, value: 0x40)
+        .op(OP_MSTORE)
+        .push(width: 1, value: TXPARAM_NONCE_KEY_0 as u256)
+        .op(OP_TXPARAM)
+        .push(width: 1, value: 0x60)
+        .op(OP_MSTORE)
+        .op(OP_GAS)
+        .push(width: 20, value: NONCE_MANAGER)
+        .op(OP_EXTCODESIZE)
+        .op(OP_POP)
+        .op(OP_GAS)
+        .op(OP_SWAP1)
+        .op(OP_SUB)
+        .push(width: 1, value: 0x80)
+        .op(OP_MSTORE)
+        .push(width: 1, value: 0xa0)
+        .op(OP_PUSH0)
+        .op(OP_RETURN)
+        .bytes()
+
+    // checker (ASSERT frame): returns [TXTRACE(0x01,0)=slots_len, TXTRACE(0x03,0)=nonces_len,
+    //                                   TXTRACE(0x07,0)=slots[0].addr, TXTRACE(0x09,0)=slots[0].after]
+    var ccode = MemBuffer::empty()
+    push_bytes(mut ccode, [
+        0x5f, 0x60, TXTRACE_SLOTS_CHANGED, 0xb6, 0x5f, 0x52,
+        0x5f, 0x60, TXTRACE_NONCES_CHANGED, 0xb6, 0x60, 0x20, 0x52,
+        0x5f, 0x60, TXTRACE_SLOT_ADDRESS, 0xb6, 0x60, 0x40, 0x52,
+        0x5f, 0x60, TXTRACE_SLOT_AFTER, 0xb6, 0x60, 0x60, 0x52,
+        0x60, 0x80, 0x5f, 0xf3,
+    ])
+
+    var world = WorldState::empty()
+    deploy_stop_system_contracts(mut world)
+    deploy_nonce_manager(mut world)
+    core::assert(world.set_balance(sender, 100_000_000))
+    core::assert(world.set_nonce(sender, 7))
+    core::assert(world.set_code(address: sender, code: approve_both_code()) == OK)
+    core::assert(world.set_code(address: reader, code: rcode.span()) == OK)
+    core::assert(world.set_code(address: checker, code: ccode.span()) == OK)
+
+    var frames: MemVec<TxFrame> = MemVec::new()
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 2 * STORAGE_SET, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(reader),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(frames.try_push(make_frame(
+        mode: FRAME_MODE_ASSERT, flags: 0, target: Option::Some(checker),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+
+    let keys = keys_from([10 as u256, 20])
+    let expected_hash = nonce_keys_hash(keys)
+    // Independently check expected_hash = keccak256(pad32(2) || pad32(10) || pad32(20)).
+    var kh = Keccak256::new()
+    kh.update_word(2, len: 32)
+    kh.update_word(10, len: 32)
+    kh.update_word(20, len: 32)
+    core::assert(expected_hash == kh.finish_word())
+
+    var block = Block::begin(
+        Evm::new(world, Config::bogota_provisional()), block_env_with_base(base_fee: 0),
+        parent_hash: 0, parent_beacon_block_root: 0,
+    )
+    var trace = Trace::new(steps: false, calls: true)
+    let rc = block.transact(
+        TxRequest::frame(make_keyed_tx(sender, nonce_keys: keys, nonce: 0, frames, max_fee: 0, max_priority: 0)),
+        mut trace,
+    )
+    core::assert(rc.invalid == VALID && rc.status == OK)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[0].state_gas == 2 * STORAGE_SET)
+
+    // Trace call events: 0=enter f0, 1=leave f0, 2=enter f1 (reader), 3=leave f1, 4=enter f2 (checker), 5=leave f2.
+    core::assert(trace.call_count() == 6)
+    let reader_out = trace.call_data(3)
+    core::assert(reader_out.len() == 0xa0)
+    core::assert(reader_out.read_word(0x00) == 7)             // TXPARAM 0x0C: legacy_nonce
+    core::assert(reader_out.read_word(0x20) == 2)             // TXPARAM 0x0D: nonce_keys.len
+    core::assert(reader_out.read_word(0x40) == expected_hash) // TXPARAM 0x0E: nonce_keys_hash
+    core::assert(reader_out.read_word(0x60) == 10)            // TXPARAM 0x0F: nonce_keys[0]
+    // Gas delta between two GAS ops:
+    //   PUSH20 (3) + EXTCODESIZE(cold 3000 + CODE_READ 100 = 3100) + POP (2) + GAS (2) = 3107!
+    //   If NONCE_MANAGER had been warmed by EIP-8250, EXTCODESIZE would have been 200 (delta = 207)!
+    core::assert(reader_out.read_word(0x80) == 3107)
+
+    let checker_out = trace.call_data(5)
+    core::assert(checker_out.len() == 0x80)
+    core::assert(checker_out.read_word(0x00) == 2)             // slots_len == 2 (NONCE_MANAGER slots)
+    core::assert(checker_out.read_word(0x20) == 0)             // nonces_len == 0 (legacy nonce untouched!)
+    core::assert(checker_out.read_word(0x40) == NONCE_MANAGER) // slots[0].address == NONCE_MANAGER
+    core::assert(checker_out.read_word(0x60) == 1)             // slots[0].after == 1
+
+    let (_evm, finished) = block.finish(MemVec::new())
+    let output = finished.unwrap()
+    let bal = output.access_list.unwrap()
+    core::assert(bal.items >= 6)
+
+    // 3. Also verify TXPARAM 0x0C..0x0F for empty nonce_keys after legacy nonce increment:
+    //    0x0C stays pre-tx legacy_nonce (7), 0x0D == 0, 0x0E == keccak256(pad32(0)), 0x0F == 0!
+    var kh0 = Keccak256::new()
+    kh0.update_word(0, len: 32)
+    let empty_keys_hash = kh0.finish_word()
+
+    var w_empty = WorldState::empty()
+    core::assert(w_empty.set_balance(sender, 100_000_000))
+    core::assert(w_empty.set_nonce(sender, 7))
+    core::assert(w_empty.set_code(address: sender, code: approve_both_code()) == OK)
+    core::assert(w_empty.set_code(address: reader, code: rcode.span()) == OK)
+    var f_emp: MemVec<TxFrame> = MemVec::new()
+    core::assert(f_emp.try_push(make_frame(
+        mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    core::assert(f_emp.try_push(make_frame(
+        mode: FRAME_MODE_SENDER, flags: 0, target: Option::Some(reader),
+        execution_limit: 50_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
+    )).is_ok())
+    var evm_emp = Evm::new(w_empty, Config::bogota_provisional())
+    var tr_emp = Trace::new(steps: false, calls: true)
+    let rc_emp = evm_emp.transact(
+        TxRequest::frame(make_keyed_tx(sender, nonce_keys: MemVec::new(), nonce: 7, frames: f_emp, max_fee: 0, max_priority: 0)),
+        block_env_with_base(base_fee: 0), mut tr_emp,
+    )
+    core::assert(rc_emp.invalid == VALID && rc_emp.status == OK)
+    core::assert(evm_emp.world().nonce(sender) == 8)
+    let emp_out = tr_emp.call_data(3)
+    core::assert(emp_out.read_word(0x00) == 7)               // pre-tx legacy_nonce even after frame 0 bumped it to 8!
+    core::assert(emp_out.read_word(0x20) == 0)               // 0 keys
+    core::assert(emp_out.read_word(0x40) == empty_keys_hash) // keccak256(pad32(0))
+    core::assert(emp_out.read_word(0x60) == 0)               // 0 when empty
+}

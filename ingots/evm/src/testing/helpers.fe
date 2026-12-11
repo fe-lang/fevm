@@ -1,0 +1,93 @@
+use core::{MemBuffer, MemSpan, MemVec, Option}
+use ingot::fork::Rules
+use ingot::frame::{
+    BEACON_ROOTS_ADDR, BUILDER_DEPOSIT_REQUESTS_ADDR, BUILDER_EXIT_REQUESTS_ADDR,
+    CONSOLIDATION_REQUESTS_ADDR, FrameTx, HISTORY_STORAGE_ADDR, PQ_BUILDER_REGISTRATION_ADDR,
+    PQ_VALIDATOR_REGISTRATION_ADDR, TxFrame, WITHDRAWAL_REQUESTS_ADDR,
+}
+use ingot::gas::StateGas
+use ingot::state::{DELEGATION_LEN, ECDSA_DISABLED_BIT, WorldState, designator}
+use ingot::status::OK
+use ingot::transaction::Transaction
+use ingot::types::{BlockEnv, CallEnv, Program, empty_bytes}
+use ingot::vm::Vm
+
+pub(ingot) fn buf_from<const N: usize>(_ bytes: [u8; N]) -> MemBuffer {
+    var out = MemBuffer::new(N)
+    for i in 0..N { out[i] = bytes[i] }
+    out
+}
+
+pub(ingot) fn push_byte(_ buf: mut MemBuffer, _ value: u8) {
+    let pos = buf.len()
+    core::assert(buf.try_resize(pos + 1))
+    buf[pos] = value
+}
+
+pub(ingot) fn push_word_be(_ buf: mut MemBuffer, _ word: u256) {
+    let start = buf.len()
+    core::assert(buf.try_resize(start + 32))
+    buf.write_word(offset: start, value: word)
+}
+
+pub(ingot) fn push_bytes<const N: usize>(_ out: mut MemBuffer, _ bytes: [u8; N]) {
+    core::assert(out.try_reserve(N))
+    for i in 0..N { out.push(bytes[i]) }
+}
+
+pub(ingot) fn make_frame(mode: u8, flags: u8, target: Option<u256>, execution_limit: u64,
+              state_limit: u64, value: u256, data: own MemBuffer) -> TxFrame {
+    TxFrame { mode, flags, target, execution_limit, state_limit, value, data }
+}
+
+pub(ingot) fn make_tx(sender: u256, nonce: u64, frames: own MemVec<TxFrame>, max_fee: u256,
+                      max_priority: u256) -> FrameTx {
+    make_keyed_tx(sender, nonce_keys: MemVec::new(), nonce, frames, max_fee, max_priority)
+}
+
+pub(ingot) fn make_keyed_tx(sender: u256, nonce_keys: own MemVec<u256>, nonce: u64,
+                            frames: own MemVec<TxFrame>, max_fee: u256, max_priority: u256) -> FrameTx {
+    FrameTx {
+        chain_id: 1, nonce_keys, nonce, sender, frames, max_fee,
+        max_priority_fee_per_gas: max_priority, blob_versioned_hashes: MemVec::new(),
+    }
+}
+
+pub(ingot) fn deploy_stop_system_contracts(_ world: mut WorldState) {
+    let stop: [u8; 1] = [0x00]
+    let addrs: [u256; 8] = [
+        BEACON_ROOTS_ADDR,
+        HISTORY_STORAGE_ADDR,
+        WITHDRAWAL_REQUESTS_ADDR,
+        CONSOLIDATION_REQUESTS_ADDR,
+        BUILDER_DEPOSIT_REQUESTS_ADDR,
+        BUILDER_EXIT_REQUESTS_ADDR,
+        PQ_VALIDATOR_REGISTRATION_ADDR,
+        PQ_BUILDER_REGISTRATION_ADDR,
+    ]
+    for addr in addrs {
+        core::assert(world.set_code(address: addr, code: stop) == OK)
+    }
+}
+
+pub(ingot) fn approve_both_code() -> [u8; 5] { [0x60, 0x03, 0x5f, 0x5f, 0xaa] }
+
+pub(ingot) fn run_with_pool<F: Rules, const N: usize>(_ ops: [u8; N], _ call: CallEnv, _ tx: mut Transaction,
+                                                    pool: u64, _ block: BlockEnv) -> Vm {
+    var vm = Vm::new()
+    var tracer = ()
+    vm.reset(gas: call.gas_limit, state_gas: StateGas::pool(pool))
+    vm.run_root<F>(Program::copy_from(ops, len: N), empty_bytes(), call, block,
+                   mut tx, mut tracer, creates: false)
+    vm
+}
+
+pub(ingot) fn disabled(_ delegate: u256) -> [u8; DELEGATION_LEN] { designator(delegate | ECDSA_DISABLED_BIT) }
+
+pub(ingot) fn same_delegation(_ code: MemSpan, _ expected: [u8; DELEGATION_LEN]) -> bool {
+    if code.len() != DELEGATION_LEN { return false }
+    for i in 0..DELEGATION_LEN {
+        if code[i] != expected[i] { return false }
+    }
+    true
+}

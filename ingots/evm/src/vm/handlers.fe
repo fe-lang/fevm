@@ -10,7 +10,14 @@ use std::evm::crypto::{addmod, mulmod}
 use ingot::constants::{I256_MIN, STACK_LIMIT}
 use ingot::fork::Rules
 use ingot::trace::{Step, Tracer}
-use ingot::status::{ERR_INVALID_IMMEDIATE, ERR_INVALID_JUMP, ERR_OUT_OF_GAS, ERR_STACK_OVERFLOW, ERR_STACK_UNDERFLOW}
+use ingot::status::{
+    ERR_IMPURE_INSTRUCTION,
+    ERR_INVALID_IMMEDIATE,
+    ERR_INVALID_JUMP,
+    ERR_OUT_OF_GAS,
+    ERR_STACK_OVERFLOW,
+    ERR_STACK_UNDERFLOW,
+}
 use super::Vm
 
 /// The big-endian `T` at `offset` bytes into `code`, which holds all of it.
@@ -366,6 +373,8 @@ impl Vm {
     fn invalid_jump<F: Rules>(mut self, _ c: Cursor<F>) { self.halt(ERR_INVALID_JUMP, c) }
     #[inline(never)]
     fn invalid_immediate<F: Rules>(mut self, _ c: Cursor<F>) { self.halt(ERR_INVALID_IMMEDIATE, c) }
+    #[inline(never)]
+    fn impure<F: Rules>(mut self, _ c: Cursor<F>) { self.halt(ERR_IMPURE_INSTRUCTION, c) }
 
     fn halt<F: Rules>(mut self, _ status: i32, _ c: Cursor<F>) {
         self.save(c)
@@ -722,6 +731,7 @@ impl Vm {
 
     // BLOBHASH: the transaction's blob hash at the index on top, or zero.
     fn op_blobhash<F: Rules, T: Tracer>(mut self, var _ c: own Cursor<F>, _ tracer: mut T) {
+        if F::FRAME_TX && self.pure { return self.impure(c) }
         if !c.charge(3) { return self.out_of_gas(c) }
         if !c.holds(1) { return self.underflow(c) }
         let index = c.peek(1)
@@ -874,23 +884,29 @@ impl Vm {
         self.push_next(c, mut tracer, value)
     }
 
-    fn op_address<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.call.address) }
-    fn op_origin<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.call.origin) }
-    fn op_caller<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.call.caller) }
+    #[inline(always)]
+    fn push_impure_environment<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T, _ value: u256) {
+        if F::FRAME_TX && self.pure { return self.impure(c) }
+        self.push_environment(c, mut tracer, value)
+    }
+
+    fn op_address<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.call.address) }
+    fn op_origin<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.call.origin) }
+    fn op_caller<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.call.caller) }
     fn op_callvalue<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.call.callvalue) }
     fn op_calldatasize<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.calldata_len as u256) }
     fn op_codesize<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.code_len as u256) }
-    fn op_gasprice<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.call.gasprice) }
+    fn op_gasprice<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.call.gasprice) }
     fn op_returndatasize<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.return_data.len() as u256) }
-    fn op_coinbase<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.block.coinbase) }
-    fn op_timestamp<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.block.timestamp) }
-    fn op_number<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.block.number) }
-    fn op_prevrandao<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.block.prevrandao) }
-    fn op_gaslimit<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.block.gaslimit) }
-    fn op_chainid<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.block.chainid) }
-    fn op_basefee<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.block.basefee) }
-    fn op_blobbasefee<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.block.blobbasefee) }
-    fn op_slotnum<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_environment(c, mut tracer, self.block.slot_number) }
+    fn op_coinbase<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.block.coinbase) }
+    fn op_timestamp<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.block.timestamp) }
+    fn op_number<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.block.number) }
+    fn op_prevrandao<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.block.prevrandao) }
+    fn op_gaslimit<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.block.gaslimit) }
+    fn op_chainid<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.block.chainid) }
+    fn op_basefee<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.block.basefee) }
+    fn op_blobbasefee<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.block.blobbasefee) }
+    fn op_slotnum<F: Rules, T: Tracer>(mut self, _ c: own Cursor<F>, _ tracer: mut T) { self.push_impure_environment(c, mut tracer, self.block.slot_number) }
 
     fn op_jumpdest<F: Rules, T: Tracer>(mut self, var _ c: own Cursor<F>, _ tracer: mut T) {
         if !c.charge(1) { return self.out_of_gas(c) }

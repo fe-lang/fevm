@@ -1,0 +1,1070 @@
+// Raw-byte BogotaProvisional (provisional) transaction and block test vectors.
+// These 45 cases come from the Lean reference's provisional vector set (EthLib/pq @ 97bc28f1b).
+// Every expected value is derived by hand from the Lean definitions cited in each comment.
+use ingot::artifacts::wire::{fee_market_call_to_2222, recent_root_contract, single_use_key_transaction, verify_and_send, verify_send_and_assert, verify_send_and_assert_for_event_data}
+use ingot::test_support::{
+    set_acc,
+}
+use fevm::frame_builder::PRIV1_ADDRESS
+use fevm::gas::STORAGE_SET
+use fevm::NONCE_MANAGER
+use fevm::frame::{FRAME_STATUS_FAILURE, FRAME_STATUS_SKIPPED, FRAME_STATUS_SUCCESS}
+use core::{MemBuffer, MemSpan, MemVec, Option}
+use std::text::decode_hex
+use fevm::{BlockEnv, Config, Evm, Fork, Receipt, WorldState, default_block_env}
+use fevm::status::{
+    INVALID_FRAME, INVALID_NONCE, INVALID_NONCE_KEYS, INVALID_NONCE_LIMIT,
+    INVALID_NO_PAYER, INVALID_VERIFY_FRAME, OK, VALID,
+}
+use ingot::chain::{Chain, Import, InvalidBlock}
+use ingot::header::Header
+use ingot::schedule::Schedule
+use ingot::test_support::transact_fixture
+use ingot::transaction::decode_transaction_at
+
+const NONCE_MANAGER_CODE: String<12> = "0x60006000fd"
+
+fn run_tx(_ world: own WorldState, _ raw: MemSpan, chain_id: u256, number: u256,
+          timestamp: u256, gas_limit: u256, base_fee: u256, blob_base_fee: u256,
+          coinbase: u256, slot_number: u256) -> (Evm, Receipt) {
+    var block = default_block_env()
+    block.chainid = chain_id
+    block.number = number
+    block.timestamp = timestamp
+    block.gaslimit = gas_limit
+    block.basefee = base_fee
+    block.blobbasefee = blob_base_fee
+    block.coinbase = coinbase
+    block.slot_number = slot_number
+    transact_fixture(Config::bogota_provisional(), world, raw, block)
+}
+
+#[test]
+fn provisional_vectors_txtrace_and_oob() {
+    // Vector 01: txtrace_counts_balances_slots_nonces_payment
+    // Lean: Evm/TransactionDiff.transactionDiff, Evm/TransactionDiff.trace, Instructions/FrameData.txtraceStep
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x604260025560775f5560aa600155600960015500").unwrap().span())
+        core::assert(world.storage_store(0x2222, slot: 0, value: 0x5))
+        core::assert(world.storage_store(0x2222, slot: 0x1, value: 0x9))
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60015f5fb6600214165f6001b6600214165f6002b65f14165f6003b6600114165f6004b661111114165f6005b6633b9aca0014165f6006b6633b328450141660016004b6612222141660016005b65f141660016006b6606414165f6007b661222214165f6008b6600514165f6009b6607714165f600ab65f141660016007b6612222141660016008b65f141660016009b6604214166001600ab6600214165f600eb661111114165f600fb65f14165f6010b6600114165f6011b6600114165f6019b66268454c14165f601ab6611111141660d7575f5ffd5b00").unwrap().span())
+        let raw_tx = decode_hex("0x06f86f01c080940000000000000000000000000000000000001111f84dca010380c482c350808080e20280940000000000000000000000000000000000002222c8830249f0830493e06480de0480940000000000000000000000000000000000003333c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 39423)
+        core::assert(rc.frame_receipts[1].state_gas == STORAGE_SET)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[2].execution_gas == 5754)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 64741)
+        core::assert(rc.state_gas_used == STORAGE_SET)
+        core::assert(rc.gas_used == 152661)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b7ed5a0)
+        core::assert(evm.world().balance(0x2222) == 0x64)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x77)
+        core::assert(evm.world().storage_load(0x2222, 0x1) == 0x9)
+        core::assert(evm.world().storage_load(0x2222, 0x2) == 0x42)
+        core::assert(evm.world().balance(0xc01b) == 0x4a8aa)
+    }
+    // Vector 02: txtrace_codes_create_and_nonces
+    // Lean: Evm/TransactionDiff.transactionDiff, Evm/TransactionDiff.trace (0x02, 0x0B..0x10)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0x1, balance: 0, code: decode_hex("0x6b61600160f01b5f5260025ff360a01b5f52600c5f5ff05000").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60015f6002b6600114165f600bb6737ca4389c3960490244a715fbe0a19e76ad7c747114165f600cb67fc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a47014165f600db67f309c67890bde4c575dc23d2cc3b5c3a3d599e312e980e9b61b5bc8f3cd87c8bb14165f6003b6600314165f600eb661111114165f600fb65f14165f6010b6600114166001600eb661222214166001600fb66001141660016010b6600214166002600eb6737ca4389c3960490244a715fbe0a19e76ad7c747114166002600fb65f141660026010b66001141660e2575f5ffd5b00").unwrap().span())
+        let raw_tx = decode_hex("0x06f86f01c080940000000000000000000000000000000000001111f84dca010380c482c350808080e20280940000000000000000000000000000000000002222c8830186a08303d0908080de0480940000000000000000000000000000000000003333c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15056)
+        core::assert(rc.frame_receipts[1].state_gas == 186660)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[2].execution_gas == 4617)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 33237)
+        core::assert(rc.state_gas_used == 186660)
+        core::assert(rc.gas_used == 219897)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b728654)
+        core::assert(evm.world().nonce(0x2222) == 0x2)
+        core::assert(evm.world().nonce(0x7ca4389c3960490244a715fbe0a19e76ad7c7471) == 0x1)
+        core::assert(evm.world().code_size(0x7ca4389c3960490244a715fbe0a19e76ad7c7471) == 2)
+        core::assert(evm.world().balance(0xc01b) == 0x6b5f2)
+    }
+    // Vector 03: txtrace_events_four_topics_and_data_len
+    // Lean: Evm/TransactionDiff.trace (0x11..0x18), Instructions/FrameData.txtraceStep
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x63deadbeef5f52604460336022601160205fa400").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60015f6011b6600114165f6012b661222214165f6013b6600414165f6014b6601114165f6015b6602214165f6016b6603314165f6017b6604414165f6018b6602014166049575f5ffd5b00").unwrap().span())
+        let raw_tx = verify_send_and_assert_for_event_data()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 5159)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[2].execution_gas == 3929)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 22652)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 22652)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b96a430)
+        core::assert(evm.world().balance(0xc01b) == 0xb0f8)
+    }
+    // Vector 04: txtrace_all_27_params_one_past_end_halt
+    // Lean: Evm/TransactionDiff.trace (all 27 params 0x00..0x1A one past end + 0x1B)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0x1, balance: 0, code: decode_hex("0x60425f556b61600160f01b5f5260025ff360a01b5f52600c5f5ff05060aa60105fa100").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60015f5f5260016020525f5f60405f614444611388fa151660015f5260016020525f5f60405f614444611388fa151660025f5260016020525f5f60405f614444611388fa151660035f5260016020525f5f60405f614444611388fa151660045f5260016020525f5f60405f614444611388fa151660055f5260016020525f5f60405f614444611388fa151660065f5260016020525f5f60405f614444611388fa151660075f5260016020525f5f60405f614444611388fa151660085f5260016020525f5f60405f614444611388fa151660095f5260016020525f5f60405f614444611388fa1516600a5f5260016020525f5f60405f614444611388fa1516600b5f5260016020525f5f60405f614444611388fa1516600c5f5260016020525f5f60405f614444611388fa1516600d5f5260016020525f5f60405f614444611388fa1516600e5f5260036020525f5f60405f614444611388fa1516600f5f5260036020525f5f60405f614444611388fa151660105f5260036020525f5f60405f614444611388fa151660115f5260016020525f5f60405f614444611388fa151660125f5260016020525f5f60405f614444611388fa151660135f5260016020525f5f60405f614444611388fa151660145f5260016020525f5f60405f614444611388fa151660155f525f6020525f5f60405f614444611388fa151660165f525f6020525f5f60405f614444611388fa151660175f525f6020525f5f60405f614444611388fa151660185f5260016020525f5f60405f614444611388fa151660195f5260016020525f5f60405f614444611388fa1516601a5f5260016020525f5f60405f614444611388fa1516601b5f525f6020525f5f60405f614444611388fa1516610288575f5ffd5b00").unwrap().span())
+        set_acc(mut world, 0x4444, nonce: 0, balance: 0, code: decode_hex("0x5f3560203590b600").unwrap().span())
+        let raw_tx = decode_hex("0x06f87001c080940000000000000000000000000000000000001111f84eca010380c482c350808080e20280940000000000000000000000000000000000002222c8830186a0830557308080df0480940000000000000000000000000000000000003333c5830493e0808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 28047)
+        core::assert(rc.frame_receipts[1].state_gas == 284580)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[2].execution_gas == 149782)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 191393)
+        core::assert(rc.state_gas_used == 284580)
+        core::assert(rc.gas_used == 475973)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b43a2c4)
+        core::assert(evm.world().nonce(0x2222) == 0x2)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x42)
+        core::assert(evm.world().nonce(0x7ca4389c3960490244a715fbe0a19e76ad7c7471) == 0x1)
+        core::assert(evm.world().code_size(0x7ca4389c3960490244a715fbe0a19e76ad7c7471) == 2)
+        core::assert(evm.world().balance(0xc01b) == 0xe868a)
+    }
+    // Vector 05: txtrace_oob_count_nonzero_index_halts
+    // Lean: Evm/TransactionDiff.trace (zero index check on 0x00), FrameProcess.rollback
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5500").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60015fb600").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15105)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 78669)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 78669)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8c6264)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x2669a)
+    }
+    // Vector 06: txtrace_oob_balance_index_halts
+    // Lean: Evm/TransactionDiff.trace (0x04 out of bounds), FrameProcess.rollback
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5500").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60016004b600").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15105)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 78669)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 78669)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8c6264)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x2669a)
+    }
+    // Vector 07: txtrace_oob_slot_index_halts
+    // Lean: Evm/TransactionDiff.trace (0x07 out of bounds), FrameProcess.rollback
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5500").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60016007b600").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15105)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 78669)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 78669)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8c6264)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x2669a)
+    }
+    // Vector 08: txtrace_oob_missing_topic_halts
+    // Lean: Evm/TransactionDiff.trace (0x15 missing topic), FrameProcess.rollback
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5560aa5f5fa100").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x5f6015b600").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15862)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 79426)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 79426)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8c3ee8)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x26c84)
+    }
+    // Vector 09: txtrace_oob_payment_nonzero_index_halts
+    // Lean: Evm/TransactionDiff.trace (zero index check on 0x19), FrameProcess.rollback
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5500").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60016019b600").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15105)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 78669)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 78669)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8c6264)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x2669a)
+    }
+    // Vector 10: txtrace_unknown_param_0x1b_halts
+    // Lean: Evm/TransactionDiff.trace (unknown param 0x1B), FrameProcess.rollback
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5500").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x5f601bb600").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15105)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 78669)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 78669)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8c6264)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x2669a)
+    }
+}
+
+#[test]
+fn provisional_vectors_outside_and_eventdatacopy() {
+    // Vector 11: txtrace_outside_assert_in_sender_frame_halts
+    // Lean: Instructions/FrameData.assertView (txtrace in SENDER frame)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5fb600").unwrap().span())
+        let raw_tx = verify_and_send()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 2)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[1].execution_gas == 50000)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.execution_gas_used == 63089)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 63089)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8f3cb4)
+        core::assert(evm.world().balance(0xc01b) == 0x1ece2)
+    }
+    // Vector 12: eventdatacopy_outside_assert_in_sender_frame_halts
+    // Lean: Instructions/FrameData.assertView (eventdatacopy in SENDER frame)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5f5f5fb700").unwrap().span())
+        let raw_tx = verify_and_send()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 2)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[1].execution_gas == 50000)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.execution_gas_used == 63089)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 63089)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8f3cb4)
+        core::assert(evm.world().balance(0xc01b) == 0x1ece2)
+    }
+    // Vector 13: txtrace_outside_frame_tx_halts
+    // Lean: Instructions/FrameData.assertView (txtrace outside frame tx)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5fb600").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status != OK)
+        core::assert(rc.gas_used == 500000)
+        core::assert(evm.world().nonce(PRIV1_ADDRESS) == 0x1)
+    }
+    // Vector 14: eventdatacopy_outside_frame_tx_halts
+    // Lean: Instructions/FrameData.assertView (eventdatacopy outside frame tx)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x5f5f5f5fb700").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status != OK)
+        core::assert(rc.gas_used == 500000)
+        core::assert(evm.world().nonce(PRIV1_ADDRESS) == 0x1)
+    }
+    // Vector 15: eventdatacopy_inside_range_and_zero_at_end_succeeds
+    // Lean: Evm/TransactionDiff.eventData, Instructions/FrameData.eventdatacopyStep
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x63112233445f5263aabbccdd60205260405fa000").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x602060205f5fb75f5163aabbccdd145f60405f5fb7601b575f5ffd5b00").unwrap().span())
+        let raw_tx = verify_send_and_assert_for_event_data()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 3915)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[2].execution_gas == 3056)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 20535)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 20535)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b97076c)
+        core::assert(evm.world().balance(0xc01b) == 0xa06e)
+    }
+    // Vector 16: eventdatacopy_across_end_halts
+    // Lean: Evm/TransactionDiff.eventData (start + size > event.data.size)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5560205fa000").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x602060105f5fb700").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15744)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 79308)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 79308)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8c4470)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x26b98)
+    }
+    // Vector 17: eventdatacopy_beyond_end_halts
+    // Lean: Evm/TransactionDiff.eventData (start > event.data.size)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5560205fa000").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x602060405f5fb700").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15744)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 79308)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 79308)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8c4470)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x26b98)
+    }
+    // Vector 18: eventdatacopy_zero_size_past_end_halts
+    // Lean: Evm/TransactionDiff.eventData (size == 0 past end still halts)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5560205fa000").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x5f60215f5fb700").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15744)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 79308)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 79308)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8c4470)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x26b98)
+    }
+}
+
+#[test]
+fn provisional_vectors_assert_lifecycle_and_validity() {
+    // Vector 19: assert_pass_keeps_body_and_logs
+    // Lean: Transactions/FrameProcess.runFrames (ASSERT success)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5560205fa000").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60015f6001b6600114165f6009b6604214165f6011b6600114166020575f5ffd5b00").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15744)
+        core::assert(rc.frame_receipts[1].state_gas == STORAGE_SET)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[2].execution_gas == 3359)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 32667)
+        core::assert(rc.state_gas_used == STORAGE_SET)
+        core::assert(rc.gas_used == 130587)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b82e0bc)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x42)
+        core::assert(evm.world().balance(0xc01b) == 0x3fc36)
+    }
+    // Vector 20: assert_fail_reverts_body_and_skips_trailing_assert
+    // Lean: Transactions/FrameProcess.FrameRun.rollback, Transactions/FrameProcess.runFrames
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5560205fa000").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x5f5ffd").unwrap().span())
+        set_acc(mut world, 0x4444, nonce: 0, balance: 0, code: decode_hex("0x00").unwrap().span())
+        let raw_tx = decode_hex("0x06f88e01c080940000000000000000000000000000000000001111f86cca010380c482c350808080e20280940000000000000000000000000000000000002222c8830186a083030d403280de0480940000000000000000000000000000000000003333c482c350808080de0480940000000000000000000000000000000000004444c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 4)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15744)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 3004)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.frame_receipts[3].status == FRAME_STATUS_SKIPPED)
+        core::assert(rc.frame_receipts[3].execution_gas == 0)
+        core::assert(rc.frame_receipts[3].state_gas == 0)
+        core::assert(rc.execution_gas_used == 38787)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 38787)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b93afdc)
+        core::assert(evm.world().balance(0x2222) == 0)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x12f06)
+    }
+    // Vector 21: assert_approve_halts_static_write
+    // Lean: Instructions/FrameData.approveStep (writeInStaticContext in ASSERT)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5500").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60035f5faa").unwrap().span())
+        let raw_tx = verify_send_and_assert()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 3)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15105)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 50000)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.execution_gas_used == 78669)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 78669)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b8c6264)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x2669a)
+    }
+    // Vector 22: txtrace_after_reverted_frame
+    // Lean: Evm/TransactionDiff.transactionDiff, Transactions/FrameProcess.runFrames (reverted frame)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5560205fa05f5ffd").unwrap().span())
+        set_acc(mut world, 0x4444, nonce: 0, balance: 0, code: decode_hex("0x609960015560205fa000").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60015f6001b6600114165f6007b661444414165f6008b65f14165f6009b6609914165f600ab6600114165f6011b6600114165f6012b661444414166041575f5ffd5b00").unwrap().span())
+        let raw_tx = decode_hex("0x06f89201c080940000000000000000000000000000000000001111f870ca010380c482c350808080e20280940000000000000000000000000000000000002222c8830186a083030d408080e20280940000000000000000000000000000000000004444c8830186a083030d408080de0480940000000000000000000000000000000000003333c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 4)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[1].execution_gas == 15748)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[2].execution_gas == 15745)
+        core::assert(rc.frame_receipts[2].state_gas == STORAGE_SET)
+        core::assert(rc.frame_receipts[3].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[3].execution_gas == 3814)
+        core::assert(rc.frame_receipts[3].state_gas == 0)
+        core::assert(rc.execution_gas_used == 49346)
+        core::assert(rc.state_gas_used == STORAGE_SET)
+        core::assert(rc.gas_used == 147266)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b7fd2e8)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().storage_load(0x4444, 0x1) == 0x99)
+        core::assert(evm.world().balance(0xc01b) == 0x47e84)
+    }
+    // Vector 23: txtrace_after_rolled_back_atomic_batch
+    // Lean: Evm/TransactionDiff.transactionDiff, Transactions/FrameProcess.runFrames (atomic batch rollback)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x60425f5560205fa000").unwrap().span())
+        set_acc(mut world, 0x4444, nonce: 0, balance: 0, code: decode_hex("0x5f5ffd").unwrap().span())
+        set_acc(mut world, 0x5555, nonce: 0, balance: 0, code: decode_hex("0x607760015500").unwrap().span())
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x60015f6001b6600114165f6007b661555514165f6008b65f14165f6009b6607714165f600ab6600114165f6011b65f14166037575f5ffd5b00").unwrap().span())
+        let raw_tx = decode_hex("0x06f8b101c080940000000000000000000000000000000000001111f88fca010380c482c350808080e20204940000000000000000000000000000000000002222c8830186a083030d408080de0280940000000000000000000000000000000000004444c482c350808080e20280940000000000000000000000000000000000005555c8830186a083030d408080de0480940000000000000000000000000000000000003333c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 5)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 15744)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.frame_receipts[2].status == FRAME_STATUS_FAILURE)
+        core::assert(rc.frame_receipts[2].execution_gas == 3004)
+        core::assert(rc.frame_receipts[2].state_gas == 0)
+        core::assert(rc.frame_receipts[3].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[3].execution_gas == 15106)
+        core::assert(rc.frame_receipts[3].state_gas == STORAGE_SET)
+        core::assert(rc.frame_receipts[4].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[4].execution_gas == 3699)
+        core::assert(rc.frame_receipts[4].state_gas == 0)
+        core::assert(rc.execution_gas_used == 52067)
+        core::assert(rc.state_gas_used == STORAGE_SET)
+        core::assert(rc.gas_used == 149987)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b7f535c)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0)
+        core::assert(evm.world().storage_load(0x5555, 0x1) == 0x77)
+        core::assert(evm.world().balance(0xc01b) == 0x493c6)
+    }
+    // Vector 24: assert_without_payer_rejected_no_payer
+    // Lean: Transactions/FrameProcess.processFrameTransaction (noPayer after ASSERT)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x3333, nonce: 0, balance: 0, code: decode_hex("0x00").unwrap().span())
+        let raw_tx = decode_hex("0x06f84001c080940000000000000000000000000000000000001111dfde0480940000000000000000000000000000000000003333c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_NO_PAYER)
+    }
+    // Vector 25: invalid_assert_value_outside_sender
+    // Lean: Transactions/FrameValidity.validateFrame (valueOutsideSender)
+    {
+        var world = WorldState::empty()
+        let raw_tx = decode_hex("0x06f84b01c080940000000000000000000000000000000000001111eaca010380c482c350808080de0480940000000000000000000000000000000000003333c482c350800180c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_FRAME)
+    }
+    // Vector 26: invalid_frame_after_assert
+    // Lean: Transactions/FrameValidity.validateFrame (afterAssert)
+    {
+        var world = WorldState::empty()
+        let raw_tx = decode_hex("0x06f86b01c080940000000000000000000000000000000000001111f849ca010380c482c350808080de0480940000000000000000000000000000000000003333c482c350808080de0280940000000000000000000000000000000000002222c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_FRAME)
+    }
+    // Vector 27: invalid_batched_assert
+    // Lean: Transactions/FrameValidity.validateFrame (batchedAssert)
+    {
+        var world = WorldState::empty()
+        let raw_tx = decode_hex("0x06f86b01c080940000000000000000000000000000000000001111f849ca010380c482c350808080de0404940000000000000000000000000000000000003333c482c350808080de0480940000000000000000000000000000000000003333c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_FRAME)
+    }
+    // Vector 28: invalid_batch_before_assert
+    // Lean: Transactions/FrameValidity.validateFrame (batchBeforeAssert)
+    {
+        var world = WorldState::empty()
+        let raw_tx = decode_hex("0x06f86b01c080940000000000000000000000000000000000001111f849ca010380c482c350808080de0204940000000000000000000000000000000000002222c482c350808080de0480940000000000000000000000000000000000003333c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_FRAME)
+    }
+    // Vector 29: invalid_assert_approve_execution_target
+    // Lean: Transactions/FrameValidity.validateFrame (approveExecutionTarget)
+    {
+        var world = WorldState::empty()
+        let raw_tx = decode_hex("0x06f84b01c080940000000000000000000000000000000000001111eaca010380c482c350808080de0402940000000000000000000000000000000000003333c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_FRAME)
+    }
+}
+
+#[test]
+fn provisional_vectors_keyed_nonces_and_txparam() {
+    // Vector 30: keyed_nonce_single_key_first_use
+    // Lean: FrameTransactions/KeyedNonces.consumeNonceSet, FrameGas.frameIntrinsicGas, Evm/FrameApproval.nonceStateGas
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        let raw_tx = decode_hex("0x06f001c10180940000000000000000000000000000000000001111cecd010380c782c35083017e808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 1)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == STORAGE_SET)
+        core::assert(rc.execution_gas_used == 25188)
+        core::assert(rc.state_gas_used == STORAGE_SET)
+        core::assert(rc.gas_used == 123108)
+        core::assert(evm.world().nonce(0x1111) == 0)
+        core::assert(evm.world().balance(0x1111) == 0x3b843f50)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xc4649332efa415dcf532bd313f2970830a691cd605c12dcea89d8622ff49bef8) == 0x1)
+        core::assert(evm.world().balance(0xc01b) == 0x3c1c8)
+    }
+    // Vector 31: keyed_nonce_single_key_repeat_use
+    // Lean: FrameTransactions/KeyedNonces.countFirstUses, FrameTransactions/KeyedNonces.consumeNonceSet
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        core::assert(world.storage_store(NONCE_MANAGER, slot: 0xc4649332efa415dcf532bd313f2970830a691cd605c12dcea89d8622ff49bef8, value: 0x1))
+        let raw_tx = decode_hex("0x06ed01c10101940000000000000000000000000000000000001111cbca010380c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 1)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.execution_gas_used == 24996)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 24996)
+        core::assert(evm.world().nonce(0x1111) == 0)
+        core::assert(evm.world().balance(0x1111) == 0x3b963650)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xc4649332efa415dcf532bd313f2970830a691cd605c12dcea89d8622ff49bef8) == 0x2)
+        core::assert(evm.world().balance(0xc01b) == 0xc348)
+    }
+    // Vector 32: keyed_nonce_max_16_keys
+    // Lean: Transactions/FrameValidity.validateNonceKeys (MAX_NONCE_KEYS=16), KeyedNonces.consumeNonceSet
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        let raw_tx = decode_hex("0x06f83f01d00102030405060708090a0b0c0d0e0f1080940000000000000000000000000000000000001111cecd010380c782c3508317e8008080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 1)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 1566720)
+        core::assert(rc.execution_gas_used == 207648)
+        core::assert(rc.state_gas_used == 1566720)
+        core::assert(rc.gas_used == 1774368)
+        core::assert(evm.world().nonce(0x1111) == 0)
+        core::assert(evm.world().balance(0x1111) == 0x3a55e480)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xc4649332efa415dcf532bd313f2970830a691cd605c12dcea89d8622ff49bef8) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0x548c4a05435d3945f9959d1250253a77970f787679769c65268013803259f6c1) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0x59f8f49f2bcd1d81f0a907cc57b9257475403a70e480fb289524e9095a9ba292) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xa1fe37c3684d327569230bc43914cb9da550bb61d589da17187849b1bdd45b32) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xa9577419c501786c7a127e54d28ba7501a9c7d3c18fe35a545faf617b792a427) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0x7de766bd20561c37c22041702f6b4825f6f07462f4ba9aedc89b04d2554c8bc7) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xc4c66756b393952d2c9d239c5772ac64dd8b2acd5c37881d9613c44efe5dc122) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0x4fc452937c7f2c5f98f1c55f5c41d7ba83b93f6b64e28f97ab060c08c4d0223a) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0x76dc0a993877f82f4c43c710ae815198d933e3276b855966c294f26aeeca195d) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xd9aa22fbe1a98419c36e6849fad40b74af785b6c5ba4c21a3b963522b003d5f1) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xe2f4f00f94e4cd03a1109b2acdb0f42b076a52b1a232cc4314c0045f42619356) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0x896d9df678507694fc1fd383a3cd886c80d3350dea70a2d6dee5bf9d487c05b1) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0x6bda8629a3da9cee550288055cb32e8f51d3ae2a4a7667d9ed02871797847b85) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xda3b0c87f6197ca063e4e2f2cb597ee68699f42ed1a5d7905d1e651f8ca53a8) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xbcb603c6bbc92957acd01edb70475acc5fc977cdadab46d1c7fa52847ea26c4) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xf462706754830cbb5624e1228b4dfc563761156d821e853a8f967ce7772bfb53) == 0x1)
+        core::assert(evm.world().balance(0xc01b) == 0x362640)
+    }
+    // Vector 33: keyed_nonce_17_keys_rejected
+    // Lean: Transactions/FrameValidity.validateNonceKeys (nonceKeyCount)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        let raw_tx = decode_hex("0x06f83d01d10102030405060708090a0b0c0d0e0f101180940000000000000000000000000000000000001111cbca010380c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_NONCE_KEYS)
+    }
+    // Vector 34: keyed_nonce_unordered_keys_rejected
+    // Lean: Transactions/FrameValidity.checkKeysIncreasing (nonceKeysNotIncreasing)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        let raw_tx = decode_hex("0x06ee01c2050380940000000000000000000000000000000000001111cbca010380c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_NONCE_KEYS)
+    }
+    // Vector 35: keyed_nonce_duplicate_keys_rejected
+    // Lean: Transactions/FrameValidity.checkKeysIncreasing (duplicate key)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        let raw_tx = decode_hex("0x06ee01c2050580940000000000000000000000000000000000001111cbca010380c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_NONCE_KEYS)
+    }
+    // Vector 36: keyed_nonce_empty_keys_max_seq_rejected
+    // Lean: Transactions/FrameValidity.validateFrameTransaction (nonceOverflow)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        let raw_tx = decode_hex("0x06f401c088ffffffffffffffff940000000000000000000000000000000000001111cbca010380c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_NONCE_LIMIT)
+    }
+    // Vector 37: keyed_nonce_repeated_sequence_rejected
+    // Lean: FrameTransactions/KeyedNonces.checkSequence, Transactions/FrameInclusion.checkFrameInclusion
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        core::assert(world.storage_store(NONCE_MANAGER, slot: 0xc4649332efa415dcf532bd313f2970830a691cd605c12dcea89d8622ff49bef8, value: 0x1))
+        let raw_tx = decode_hex("0x06ed01c10180940000000000000000000000000000000000001111cbca010380c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_NONCE)
+    }
+    // Vector 38: keyed_nonce_single_use_accepted
+    // Lean: FrameTransactions/KeyedNonces.checkSequence, KeyedNonces.consumeNonceSet, FrameGas.nonceCalldata
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        let raw_tx = single_use_key_transaction()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 1)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == STORAGE_SET)
+        core::assert(rc.execution_gas_used == 25124)
+        core::assert(rc.state_gas_used == STORAGE_SET)
+        core::assert(rc.gas_used == 123044)
+        core::assert(evm.world().nonce(0x1111) == 0)
+        core::assert(evm.world().balance(0x1111) == 0x3b844250)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0xc4c66756b393952d2c9d239c5772ac64dd8b2acd5c37881d9613c44efe5dc122) == 0xffffffffffffffff)
+        core::assert(evm.world().balance(0xc01b) == 0x3c148)
+    }
+    // Vector 39: keyed_nonce_single_use_used_twice_rejected
+    // Lean: FrameTransactions/KeyedNonces.checkSequence (single-use already consumed)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        core::assert(world.storage_store(NONCE_MANAGER, slot: 0xc4c66756b393952d2c9d239c5772ac64dd8b2acd5c37881d9613c44efe5dc122, value: 0xffffffffffffffff))
+        let raw_tx = single_use_key_transaction()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == INVALID_NONCE)
+    }
+    // Vector 40: txparam_eip8250_keyed_0x0c_to_0x0f
+    // Lean: Evm/FrameContext.nonceKeysHash, Evm/FrameContext.FrameTxEnv.txParam (0x0C..0x0F)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0x5, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, NONCE_MANAGER, nonce: 0x1, balance: 0, code: decode_hex(NONCE_MANAGER_CODE).unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x600cb05f55600db0600155600eb0600255600fb060035500").unwrap().span())
+        let raw_tx = decode_hex("0x06f85401c2030980940000000000000000000000000000000000001111f1cd010380c782c3508302fd008080e20280940000000000000000000000000000000000002222c8830186a08305fa008080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 2)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 2 * STORAGE_SET)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 51431)
+        core::assert(rc.frame_receipts[1].state_gas == 391680)
+        core::assert(rc.execution_gas_used == 88752)
+        core::assert(rc.state_gas_used == 587520)
+        core::assert(rc.gas_used == 676272)
+        core::assert(evm.world().nonce(0x1111) == 0x5)
+        core::assert(evm.world().balance(0x1111) == 0x3b1ef5c0)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0x59f8f49f2bcd1d81f0a907cc57b9257475403a70e480fb289524e9095a9ba292) == 0x1)
+        core::assert(evm.world().storage_load(NONCE_MANAGER, 0x76dc0a993877f82f4c43c710ae815198d933e3276b855966c294f26aeeca195d) == 0x1)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x5)
+        core::assert(evm.world().storage_load(0x2222, 0x1) == 0x2)
+        core::assert(evm.world().storage_load(0x2222, 0x2) == 0x3b3f4db82eff19aca2ac5a1a02131342533d0c3f1cbe0708264245d228496da5)
+        core::assert(evm.world().storage_load(0x2222, 0x3) == 0x3)
+        core::assert(evm.world().balance(0xc01b) == 0x14a360)
+    }
+    // Vector 41: txparam_eip8250_empty_keys_0x0c_to_0x0f
+    // Lean: Evm/FrameContext.FrameTxEnv.txParam (0x0C..0x0F empty keys), Transactions/FrameInclusion.checkFrameInclusion
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0x5, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x2222, nonce: 0, balance: 0, code: decode_hex("0x600cb05f55600db0600155600eb0600255600fb060035500").unwrap().span())
+        core::assert(world.storage_store(0x2222, slot: 0x1, value: 0xdead))
+        core::assert(world.storage_store(0x2222, slot: 0x3, value: 0xbeef))
+        let raw_tx = decode_hex("0x06f84f01c005940000000000000000000000000000000000001111eeca010380c482c350808080e20280940000000000000000000000000000000000002222c8830186a08302fd008080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 2)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 107)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 51431)
+        core::assert(rc.frame_receipts[1].state_gas == 2 * STORAGE_SET)
+        core::assert(rc.execution_gas_used == 64520)
+        core::assert(rc.state_gas_used == 2 * STORAGE_SET)
+        core::assert(rc.gas_used == 237128)
+        core::assert(evm.world().nonce(0x1111) == 0x6)
+        core::assert(evm.world().balance(0x1111) == 0x3b6f5ea0)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x5)
+        core::assert(evm.world().storage_load(0x2222, 0x1) == 0)
+        core::assert(evm.world().storage_load(0x2222, 0x2) == 0x290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563)
+        core::assert(evm.world().storage_load(0x2222, 0x3) == 0)
+        core::assert(evm.world().balance(0xc01b) == 0x73c90)
+    }
+}
+
+#[test]
+fn provisional_vectors_eip4758_and_eip8272() {
+    // Vector 42: eip4758_selfdestruct_old_account_keeps_state
+    // Lean: Evm/Instructions/SelfDestruct.finishSelfdestruct (deletes := false at provisional)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, PRIV1_ADDRESS, nonce: 0, balance: 0x3b9aca00, code: MemBuffer::empty().span())
+        set_acc(mut world, 0x2222, nonce: 0x3, balance: 0xfa, code: decode_hex("0x60995f5561ccccff").unwrap().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status == OK)
+        core::assert(rc.execution_gas_used == 44108)
+        core::assert(rc.state_gas_used == 281520)
+        core::assert(rc.gas_used == 325628)
+        core::assert(evm.world().nonce(PRIV1_ADDRESS) == 0x1)
+        core::assert(evm.world().nonce(0x2222) == 0x3)
+        core::assert(evm.world().balance(0x2222) == 0)
+        core::assert(evm.world().code_size(0x2222) == 8)
+        core::assert(evm.world().storage_load(0x2222, 0) == 0x99)
+        core::assert(evm.world().balance(0xcccc) == 0xfa)
+    }
+    // Vector 43: eip4758_selfdestruct_same_tx_created_keeps_state
+    // Lean: Evm/Instructions/SelfDestruct.finishSelfdestruct (same-tx created kept at provisional)
+    // Private key: 0x0000000000000000000000000000000000000000000000000000000000000001
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, PRIV1_ADDRESS, nonce: 0, balance: 0x3b9aca00, code: MemBuffer::empty().span())
+        set_acc(mut world, 0x2222, nonce: 0x1, balance: 0x3e8, code: decode_hex("0x716760425f5561bbbbff60c01b5f5260085ff360701b5f5260125f6064f05f5f5f5f5f855af1505000").unwrap().span())
+        set_acc(mut world, 0xbbbb, nonce: 0, balance: 0x1, code: MemBuffer::empty().span())
+        let raw_tx = fee_market_call_to_2222()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.status == OK)
+        core::assert(rc.execution_gas_used == 47282)
+        core::assert(rc.state_gas_used == 293760)
+        core::assert(rc.gas_used == 341042)
+        core::assert(evm.world().nonce(PRIV1_ADDRESS) == 0x1)
+        core::assert(evm.world().nonce(0x2222) == 0x2)
+        core::assert(evm.world().balance(0x2222) == 0x384)
+        core::assert(evm.world().nonce(0x7ca4389c3960490244a715fbe0a19e76ad7c7471) == 0x1)
+        core::assert(evm.world().balance(0x7ca4389c3960490244a715fbe0a19e76ad7c7471) == 0)
+        core::assert(evm.world().code_size(0x7ca4389c3960490244a715fbe0a19e76ad7c7471) == 8)
+        core::assert(evm.world().storage_load(0x7ca4389c3960490244a715fbe0a19e76ad7c7471, 0) == 0x42)
+        core::assert(evm.world().balance(0xbbbb) == 0x65)
+    }
+    // Vector 44: eip8272_recent_root_verify_accepted
+    // Lean: FrameTransactions/Types.RECENT_ROOT_ADDRESS, Transactions/FrameProcess.executeFrame
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x8272, nonce: 0, balance: 0, code: recent_root_contract().span())
+        core::assert(world.storage_store(0x8272, slot: 0x5f027aa1cbe2df279bf6518edd4b44ea5409fd800189ec35224e10ab05e574c3, value: 0xa0d1254c851be5a133b4c9a9e300f5602fc0f43dbe65aa6a66930d4ca0a51b8))
+        let raw_tx = decode_hex("0x06f89601c080940000000000000000000000000000000000001111f874f8670180940000000000000000000000000000000000008272c482c3508080b848b9382d35273c75a50631a3e84d3c75ec9266e2b18c35a627e16cdbf26a18ca8500000000000000010000000000000000000000000000000000000000000000000000000000000002ca010380c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0x2)
+        core::assert(rc.invalid == VALID)
+        core::assert(rc.payer == Option::Some(0x1111))
+        core::assert(rc.frame_receipts.len() == 2)
+        core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[0].execution_gas == 5515)
+        core::assert(rc.frame_receipts[0].state_gas == 0)
+        core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[1].execution_gas == 107)
+        core::assert(rc.frame_receipts[1].state_gas == 0)
+        core::assert(rc.execution_gas_used == 19552)
+        core::assert(rc.state_gas_used == 0)
+        core::assert(rc.gas_used == 19552)
+        core::assert(evm.world().nonce(0x1111) == 0x1)
+        core::assert(evm.world().balance(0x1111) == 0x3b973580)
+        core::assert(evm.world().balance(0xc01b) == 0x98c0)
+    }
+    // Vector 45: eip8272_recent_root_verify_wrong_root_rejected
+    // Lean: FrameTransactions/Types.RECENT_ROOT_ADDRESS, Transactions/FrameProcess.runFrames (verifyFailure)
+    {
+        var world = WorldState::empty()
+        set_acc(mut world, 0x1111, nonce: 0, balance: 0x3b9aca00, code: decode_hex("0x60035f5faa").unwrap().span())
+        set_acc(mut world, 0x8272, nonce: 0, balance: 0, code: recent_root_contract().span())
+        core::assert(world.storage_store(0x8272, slot: 0x5f027aa1cbe2df279bf6518edd4b44ea5409fd800189ec35224e10ab05e574c3, value: 0xa0d1254c851be5a133b4c9a9e300f5602fc0f43dbe65aa6a66930d4ca0a51b8))
+        let raw_tx = decode_hex("0x06f89601c080940000000000000000000000000000000000001111f874f8670180940000000000000000000000000000000000008272c482c3508080b848b9382d35273c75a50631a3e84d3c75ec9266e2b18c35a627e16cdbf26a18ca8500000000000000010000000000000000000000000000000000000000000000000000000000000003ca010380c482c350808080c68405f5e10002c0").unwrap()
+        let (evm, rc) = run_tx(world, raw_tx.span(), chain_id: 0x1, number: 0x1, timestamp: 0x3f4, gas_limit: 0x1c9c380, base_fee: 0xa, blob_base_fee: 0, coinbase: 0xc01b, slot_number: 0x2)
+        core::assert(rc.invalid == INVALID_VERIFY_FRAME)
+    }
+}

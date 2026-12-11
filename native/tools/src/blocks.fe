@@ -2,6 +2,7 @@
 // test's chain and blocks, what the test expects of them, and the driver's
 // verdict.
 use core::{HashMap, MemBuffer, MemSpan, MemVec, Option}
+use fevm::{Fork, fork_selection}
 use json::{Value, parse}
 use std::abi::DynString
 use std::process::{Output, Status}
@@ -29,13 +30,14 @@ use ingot::conformance::{
 // for the forks whose names begin with it, Osaka's for Osaka and its BPO
 // forks; none for a fork fevm does not implement.
 fn rules(_ name: MemSpan) -> Option<u8> {
-    if name.starts_with("Amsterdam") {
-        Option::Some(1)
-    } else if name == "Osaka" || name == "BPO1" || name == "BPO2" {
-        Option::Some(0)
-    } else {
-        Option::None
+    if let Result::Ok(fork) = fork_selection::parse(name) {
+        return Option::Some(fork.wire_byte())
     }
+    if name.starts_with("Amsterdam") && !name.starts_with("Amsterdam+") && !name.starts_with("Amsterdam-") {
+        return Option::Some(Fork::Amsterdam.wire_byte())
+    }
+    if name == "BPO1" || name == "BPO2" { return Option::Some(Fork::Osaka.wire_byte()) }
+    Option::None
 }
 
 /// The forks of the fixtures' network `network` with their activation
@@ -70,17 +72,25 @@ pub fn forks(_ network: MemSpan) -> Option<MemVec<(u64, MemBuffer)>> {
 // own, its blob schedule from the fixture's `config.blobSchedule`.
 fn put_fork(_ out: mut MemBuffer, _ test: Value, _ name: MemBuffer) -> Result<MemBuffer, ()> {
     out.push(rules(name.span()).unwrap())
-    if name == "Osaka" || name == "Amsterdam" {
+    if name == "Osaka" || name == "osaka" || name == "Amsterdam" || name == "amsterdam" {
         out.push(0)
         return Result::Ok(())
     }
-    let Option::Some(ref blobs) = test["config"]["blobSchedule"].get(name.span()) else {
+    if let Option::Some(ref config) = test.get("config") {
+        if let Option::Some(ref schedule) = config.get("blobSchedule") {
+            if let Option::Some(ref blobs) = schedule.get(name.span()) {
+                out.push(1)
+                put(mut out, number(blobs["target"])?, 8)?
+                put(mut out, number(blobs["max"])?, 8)?
+                return put(mut out, number(blobs["baseFeeUpdateFraction"])?, 8)
+            }
+        }
+    }
+    if !fork_selection::is_bogota(name.span()) {
         return Result::Err(format!("no blob schedule for ", name))
     }
-    out.push(1)
-    put(mut out, number(blobs["target"])?, 8)?
-    put(mut out, number(blobs["max"])?, 8)?
-    put(mut out, number(blobs["baseFeeUpdateFraction"])?, 8)
+    out.push(0)
+    Result::Ok(())
 }
 
 /// What `fevm_lazy` runs of a blockchain test beside its chain: nothing,

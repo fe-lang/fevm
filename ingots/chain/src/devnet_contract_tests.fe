@@ -1,0 +1,693 @@
+use fevm::testing::TEST_COINBASE as COINBASE
+use fevm::frame::{FLOOR_GAS_PER_BYTE, FRAME_TX_INTRINSIC_COST}
+use fevm::gas::STORAGE_SET
+use core::{MemBuffer, MemSpan, Option}
+use fevm::{Authorization, BlockEnv, Config, Evm, Fork, FrameTxBuilder, InputData, ProofVerifiers, Receipt, TxEnv, TxRequest, WorldState, default_block_env}
+use fevm::frame::{ENTRY_POINT, FRAME_STATUS_SUCCESS, LEANSPHINCS_VERIFIER, SECP256K1_VERIFIER}
+use fevm::frame_builder::{PRIV1_ADDRESS, lean_sphincs_test_signature, sign_secp256k1_priv1}
+use fevm::processor::{TX_FEE_MARKET, TX_SET_CODE}
+use fevm::status::{ERR_REVERT, ERR_UNAVAILABLE, INVALID_SENDER_CODE, INVALID_VERIFY_FRAME, OK, VALID}
+use fevm::trace::Trace
+use keccak::keccak256_word
+use ingot::artifacts::devnet::{LeanAccountArtifact, MigratorArtifact, PaymasterArtifact, fe_and_solcore_paymaster_builds, fe_sonatina_account, fe_sonatina_migrator, lean_account_builds, lean_account_viair_opt, lean_migrator, paymaster_builds, solcore_sonatina_account, solcore_sonatina_migrator, solcore_yul_account, solcore_yul_migrator, spamoor_lean_account, spamoor_lean_migrator}
+use ingot::transaction::decode_transaction_at
+use std::text::decode_hex
+
+const ACCOUNT: u256 = 0x1140
+const CALLER: u256 = 0x1000
+const DEPLOYER: u256 = 0x1001
+// Low 160 bits of keccak256(rlp([DEPLOYER, 0])).
+const CONSTRUCTED_ACCOUNT: u256 = 0x3817e247023b4f489352758397040b1fd33b300a
+const FUNDS: u256 = 1_000_000_000
+const BASE_FEE: u256 = 10
+const TIP: u256 = 2
+const KEY: u256 = 0x11111111111111111111111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+const OTHER_KEY: u256 = 0x22222222222222222222222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+const PQ_LIMIT: u64 = 13_300
+const SECP_LIMIT: u64 = 3_100
+const FRAME_LIMIT: u64 = 25_000
+const CALL_LIMIT: u64 = 100_000
+
+fn block() -> BlockEnv {
+    var b = default_block_env()
+    b.chainid = 1
+    b.number = 1
+    b.gaslimit = 30_000_000
+    b.basefee = BASE_FEE
+    b.coinbase = COINBASE
+    b
+}
+
+fn funded_world() -> WorldState {
+    var world = WorldState::empty()
+    core::assert(world.set_balance(CALLER, FUNDS))
+    core::assert(world.set_balance(PRIV1_ADDRESS, FUNDS))
+    world
+}
+
+fn account_world(_ code: MemSpan) -> WorldState {
+    var world = funded_world()
+    core::assert(world.set_code(address: ACCOUNT, code: code) == OK)
+    core::assert(world.storage_store(ACCOUNT, 0, KEY))
+    core::assert(world.set_balance(ACCOUNT, FUNDS))
+    world
+}
+
+fn create(_ evm: mut Evm, sender: u256, nonce: u256, value: u256, _ data: MemSpan) -> Receipt {
+    let env = TxEnv {
+        kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender, to: 0, creates: true, nonce,
+        gas_limit: 4_000_000, gas_price: BASE_FEE, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value,
+    }
+    var tracer = ()
+    evm.transact(TxRequest::new(env, data: InputData::copy_bytes(data)), block(), mut tracer)
+}
+
+fn deploy_lean_account(_ evm: mut Evm, _ artifact: ref LeanAccountArtifact, key: u256, value: u256) {
+    // The payable constructor takes one ABI word and stores it in slot 0.
+    let args = artifact.creation.len()
+    var data = MemBuffer::new(args + 32)
+    data.slice(offset: 0, len: args).copy_from(artifact.creation.span())
+    data.write_word(offset: args, value: key)
+    let receipt = create(mut evm, sender: DEPLOYER, nonce: 0, value, data.span())
+    core::assert(receipt.invalid == VALID && receipt.status == OK && receipt.created == Option::Some(CONSTRUCTED_ACCOUNT))
+    let deployed = evm.world().code(CONSTRUCTED_ACCOUNT)
+    core::assert(deployed.len() == artifact.code.len() && keccak256_word(deployed) == keccak256_word(artifact.code.span()))
+    core::assert(evm.world().storage_load(CONSTRUCTED_ACCOUNT, 0) == key)
+    core::assert(evm.world().balance(CONSTRUCTED_ACCOUNT) == value)
+}
+
+fn account_fixture(_ artifact: ref LeanAccountArtifact) -> (Evm, u256, u64) {
+    if artifact.creation.len() == 0 {
+        return (Evm::new(account_world(artifact.code.span()), Config::hegota_devnet_0()), ACCOUNT, 0)
+    }
+    var world = funded_world()
+    core::assert(world.set_balance(DEPLOYER, 2 * FUNDS))
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    deploy_lean_account(mut evm, artifact, key: KEY, value: FUNDS)
+    // EIP-161 initializes a contract account at nonce 1.
+    core::assert(evm.world().nonce(CONSTRUCTED_ACCOUNT) == 1)
+    (evm, CONSTRUCTED_ACCOUNT, 1)
+}
+
+fn ordinary(_ evm: mut Evm, sender: u256, to: u256, nonce: u256, value: u256, _ data: MemSpan) -> Receipt {
+    let env = TxEnv {
+        kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender, to, creates: false, nonce,
+        gas_limit: CALL_LIMIT, gas_price: BASE_FEE, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value,
+    }
+    var tracer = ()
+    evm.transact(TxRequest::new(env, data: InputData::copy_bytes(data)), block(), mut tracer)
+}
+
+fn builder(sender: u256, nonce: u64) -> FrameTxBuilder {
+    FrameTxBuilder::new(chain_id: 1, sender, nonce, max_fee: 100_000_000, max_priority_fee_per_gas: TIP)
+}
+
+fn pq_proof(_ b: mut FrameTxBuilder, key: u256) {
+    let signature = lean_sphincs_test_signature()
+    let i = b.proof(verifier: LEANSPHINCS_VERIFIER, key, proof_len: signature.len(), limit: PQ_LIMIT)
+    b.set_proof(index: i, proof: signature.span())
+}
+
+fn secp_proof(_ b: mut FrameTxBuilder) -> usize {
+    b.proof(verifier: SECP256K1_VERIFIER, key: PRIV1_ADDRESS, proof_len: 65, limit: SECP_LIMIT)
+}
+
+fn verify(_ b: mut FrameTxBuilder, target: Option<u256>, scope: u8, data: own MemBuffer) -> usize {
+    b.verify(target, scope, limit: FRAME_LIMIT, data)
+}
+
+fn sender_frame(_ b: mut FrameTxBuilder, target: Option<u256>) {
+    let _ = b.sender(target, limit: FRAME_LIMIT, state_limit: 0, value: 0, data: MemBuffer::empty())
+}
+
+fn send(_ evm: mut Evm, _ b: FrameTxBuilder, accepted_key: Option<u256>, _ trace: mut Trace) -> Receipt {
+    var verifiers = ProofVerifiers::reject_all()
+    if let Option::Some(key) = accepted_key {
+        let signature = lean_sphincs_test_signature()
+        verifiers.accept_leansphincs(key, message: b.sig_hash(), signature: signature.span())
+    }
+    evm.set_proof_verifiers(verifiers)
+    let encoded = b.encode()
+    let (request, _) = decode_transaction_at(fork: Fork::HegotaDevnet0, encoded.span()).unwrap()
+    evm.transact(request, block(), mut trace)
+}
+
+// EIP-8141 at 4ac9c0fd: with the proof present the frame floor dominates
+// intrinsic plus execution. Every byte of each RLP-encoded frame costs 64.
+fn frame_floor(content_bytes: u64) -> u64 {
+    (FRAME_TX_INTRINSIC_COST + FLOOR_GAS_PER_BYTE * (content_bytes as u128)).downcast_unchecked()
+}
+
+// A paid transaction has one receipt per frame. These frames approve or stop
+// without logs or state gas. The cap covers both the base fee and the full tip.
+fn check_paid(_ evm: Evm, _ receipt: Receipt, payer: u256, starting_balance: u256, frames: usize, gas: u64) {
+    core::assert(receipt.invalid == VALID && receipt.status == OK)
+    core::assert(receipt.payer == Option::Some(payer))
+    core::assert(receipt.gas_used == gas)
+    core::assert(receipt.frame_receipts.len() == frames)
+    for i in 0..frames {
+        let frame = ref receipt.frame_receipts[i]
+        core::assert(frame.status == FRAME_STATUS_SUCCESS && frame.state_gas == 0 && frame.logs.len() == 0)
+    }
+    core::assert(evm.world().balance(payer) == starting_balance - gas as u256 * (BASE_FEE + TIP))
+    core::assert(evm.world().balance(COINBASE) == gas as u256 * TIP)
+}
+
+fn check_verify_revert(_ receipt: Receipt, _ trace: Trace, call: usize, gas: u64, _ output: MemSpan) {
+    // EIP-8141 rejects the entire transaction on a failed VERIFY. Its revert
+    // bytes and consumed gas remain observable in the frame's call trace.
+    core::assert(receipt.invalid == INVALID_VERIFY_FRAME && receipt.payer.is_none())
+    core::assert(receipt.frame_receipts.len() == 0 && receipt.gas_used == 0)
+    core::assert(trace.call_count() == call + 2)
+    core::assert(trace.call(call).enter && trace.call(call).kind == 0xfa && trace.call(call).from == ENTRY_POINT)
+    core::assert(trace.call(call + 1).status == ERR_REVERT && trace.call(call + 1).gas == FRAME_LIMIT - gas)
+    let actual = trace.call_data(call + 1)
+    core::assert(actual.len() == output.len())
+    for i in 0..output.len() {
+        core::assert(actual[i] == output[i])
+    }
+}
+
+fn check_account_calls(_ artifact: ref LeanAccountArtifact) {
+    let (evm, account_address, _) = account_fixture(artifact)
+    var evm = evm
+    let empty = MemBuffer::empty()
+    let data = decode_hex("0xdeadbeef").unwrap()
+    // The caller guard returns successfully without reading or writing storage.
+    // EIP-2780 charges 12000 + 3000 for each call, and 6000 more for value to the account.
+    let plain_gas = 15_000 + artifact.ordinary_execution
+    let value_gas = 21_000 + artifact.ordinary_execution
+    // Four nonzero bytes cost 64 intrinsic gas, with a floor of 256 above the base.
+    let code_and_intrinsic = 15_064 + artifact.ordinary_with_data_execution
+    let data_gas = if code_and_intrinsic > 15_256 { code_and_intrinsic } else { 15_256 }
+    let plain = ordinary(mut evm, sender: CALLER, to: account_address, nonce: 0, value: 0, empty.span())
+    core::assert(plain.invalid == VALID && plain.status == OK && plain.output.len() == 0)
+    core::assert(plain.gas_used == plain_gas && plain.payer.is_none() && plain.logs.len() == 0)
+    core::assert(evm.world().balance(account_address) == FUNDS && evm.world().storage_load(account_address, 0) == KEY)
+    let deposit = ordinary(mut evm, sender: CALLER, to: account_address, nonce: 1, value: 1, empty.span())
+    core::assert(deposit.invalid == VALID && deposit.status == OK && deposit.output.len() == 0)
+    // The Amsterdam transfer log records the one-wei transfer. The account emits no logs.
+    core::assert(deposit.gas_used == value_gas && deposit.payer.is_none() && deposit.logs.len() == 1)
+    core::assert(deposit.logs.payload(0).read_word(0) == 1)
+    core::assert(evm.world().balance(account_address) == FUNDS + 1 && evm.world().storage_load(account_address, 0) == KEY)
+    let arbitrary = ordinary(mut evm, sender: CALLER, to: account_address, nonce: 2, value: 0, data.span())
+    core::assert(arbitrary.invalid == VALID && arbitrary.status == OK && arbitrary.output.len() == 0)
+    core::assert(arbitrary.gas_used == data_gas && arbitrary.payer.is_none() && arbitrary.logs.len() == 0)
+    core::assert(evm.world().balance(account_address) == FUNDS + 1 && evm.world().storage_load(account_address, 0) == KEY)
+    core::assert(evm.world().balance(CALLER) == FUNDS - 1 - (plain_gas + value_gas + data_gas) as u256 * BASE_FEE)
+}
+
+fn check_account_frames(_ artifact: ref LeanAccountArtifact, sponsored: bool, with_default: bool, with_data: bool) {
+    let (evm, account_address, account_nonce) = account_fixture(artifact)
+    var evm = evm
+    var b = builder(sender: account_address, nonce: account_nonce)
+    pq_proof(mut b, key: KEY)
+    let secp = if sponsored { Option::Some(secp_proof(mut b)) } else { Option::None }
+    // Place DEFAULT before VERIFY so that its success alone cannot approve anything.
+    if with_default {
+        let _ = b.default_frame(target: Option::Some(account_address), flags: 0, limit: FRAME_LIMIT, state_limit: 0, data: MemBuffer::empty())
+    }
+    let data = if with_data { MemBuffer::try_from_span(decode_hex("0xdeadbeef").unwrap().span()).unwrap() } else { MemBuffer::empty() }
+    let data_len: u64 = data.len().downcast_unchecked()
+    let scope: u8 = if sponsored { 2 } else { 3 }
+    let i = verify(mut b, target: Option::Some(account_address), scope, data)
+    if sponsored {
+        let _ = verify(mut b, target: Option::Some(PRIV1_ADDRESS), scope: 1, data: MemBuffer::empty())
+    }
+    sender_frame(mut b, target: Option::Some(account_address))
+    if let Option::Some(index) = secp {
+        // The signature hash commits to the full frame list, including SENDER.
+        b.sign_secp256k1_priv1(index)
+    }
+    var trace = Trace::new(steps: false, calls: true)
+    let receipt = send(mut evm, b, accepted_key: Option::Some(KEY), mut trace)
+
+    // HASCLAIM matches slot 0 and the signature hash. FRAMEPARAM returns the
+    // requested scope. For scope 2, the code-free sponsor approves scope 1 on
+    // its real secp256k1 claim. Payment increments only the sender's nonce.
+    let frames: usize = 3 + (if sponsored { 2 } else { 0 }) + (if with_default { 1 } else { 0 })
+    let content_bytes: u64 = 7_839 + (31 + data_len) + 31
+        + (if sponsored { 162 + 31 } else { 0 })
+        + (if with_default { 31 } else { 0 })
+    let gas = frame_floor(content_bytes)
+    let payer = if sponsored { PRIV1_ADDRESS } else { account_address }
+    check_paid(evm, receipt, payer, starting_balance: FUNDS, frames, gas)
+    core::assert(receipt.frame_receipts[0].execution_gas == PQ_LIMIT)
+    core::assert(receipt.frame_receipts[i].execution_gas == if with_data { artifact.verify_with_data } else { artifact.verify })
+    if sponsored {
+        // Warm verifier (100) plus secp256k1 (3000). The sponsor is cold (3000)
+        // and its default code has no other execution charge.
+        core::assert(receipt.frame_receipts[1].execution_gas == SECP_LIMIT)
+        core::assert(receipt.frame_receipts[i + 1].execution_gas == 3_000)
+        core::assert(evm.world().balance(account_address) == FUNDS)
+    } else {
+        core::assert(evm.world().balance(PRIV1_ADDRESS) == FUNDS)
+    }
+    if with_default {
+        core::assert(receipt.frame_receipts[1].execution_gas == artifact.default_frame)
+        core::assert(trace.call(0).enter && trace.call(0).from == ENTRY_POINT && trace.call(0).to == account_address)
+        core::assert(trace.call(1).status == OK && trace.call_data(1).len() == 0)
+    }
+    // SENDER calls the same warm account, whose caller guard takes the ordinary empty path.
+    core::assert(receipt.frame_receipts[frames - 1].execution_gas == 100 + artifact.ordinary_execution)
+    let verify_call: usize = if with_default { 2 } else { 0 }
+    core::assert(trace.call(verify_call).enter && trace.call(verify_call).from == ENTRY_POINT)
+    core::assert(trace.call(verify_call + 1).status == OK && trace.call_data(verify_call + 1).len() == 0)
+    core::assert(trace.call_count() == verify_call + 4)
+    core::assert(trace.call(verify_call + 2).enter && trace.call(verify_call + 2).from == account_address)
+    core::assert(trace.call(verify_call + 3).status == OK && trace.call_data(verify_call + 3).len() == 0)
+    core::assert(evm.world().storage_load(account_address, 0) == KEY && evm.world().nonce(account_address) == (account_nonce + 1) as u256)
+    core::assert(evm.world().nonce(PRIV1_ADDRESS) == 0 && evm.world().balance(CALLER) == FUNDS)
+}
+
+fn check_account_missing_claim(_ artifact: ref LeanAccountArtifact, other_key: bool) {
+    let (evm, account_address, account_nonce) = account_fixture(artifact)
+    var evm = evm
+    var b = builder(sender: account_address, nonce: account_nonce)
+    if other_key {
+        pq_proof(mut b, key: OTHER_KEY)
+    }
+    let _ = verify(mut b, target: Option::Some(account_address), scope: 3, data: MemBuffer::empty())
+    sender_frame(mut b, target: Option::Some(account_address))
+    var trace = Trace::new(steps: false, calls: true)
+    let accepted = if other_key { Option::Some(OTHER_KEY) } else { Option::None }
+    let receipt = send(mut evm, b, accepted_key: accepted, mut trace)
+    // The absent claim or the successful proof of OTHER_KEY leaves HASCLAIM(KEY) false.
+    // The runtime takes its empty REVERT path before approval or the SENDER frame.
+    check_verify_revert(receipt, trace, call: 0, gas: artifact.rejected_verify, MemBuffer::empty().span())
+    core::assert(evm.world().storage_load(account_address, 0) == KEY && evm.world().nonce(account_address) == account_nonce as u256)
+    core::assert(evm.world().balance(account_address) == FUNDS && evm.world().balance(COINBASE) == 0)
+}
+
+fn check_account(_ artifact: ref LeanAccountArtifact) {
+    check_account_calls(artifact)
+    check_account_frames(artifact, sponsored: false, with_default: false, with_data: false)
+    check_account_frames(artifact, sponsored: true, with_default: false, with_data: false)
+    check_account_missing_claim(artifact, other_key: false)
+    check_account_missing_claim(artifact, other_key: true)
+    check_account_frames(artifact, sponsored: false, with_default: true, with_data: false)
+    check_account_frames(artifact, sponsored: false, with_default: false, with_data: true)
+}
+
+#[test]
+fn devnet_lean_accounts_match_spamoor() {
+    let builds = lean_account_builds()
+    for i in 0..builds.len() {
+        check_account(ref builds[i])
+    }
+}
+
+#[test]
+fn devnet_fe_and_solcore_accounts_match_spamoor() {
+    let fe = fe_sonatina_account()
+    let solcore_sonatina = solcore_sonatina_account()
+    let solcore_yul = solcore_yul_account()
+    check_account(ref fe)
+    check_account(ref solcore_sonatina)
+    check_account(ref solcore_yul)
+}
+
+const PAYMASTER: u256 = 0x9410c9031b8d168b22bb86acbd32b0af2c62a4a8
+const ENDOWMENT: u256 = 100_000_000
+const DEPOSIT: u256 = 7
+
+fn deploy_paymaster(_ evm: mut Evm, _ artifact: ref PaymasterArtifact) {
+    // The constructor's two ABI words set the owner and verifier. The
+    // verifier is in the runtime for Fe and classic Solidity, and in slot 4
+    // for Core Solidity.
+    let args = artifact.creation.len()
+    var data = MemBuffer::new(args + 64)
+    data.slice(offset: 0, len: args).copy_from(artifact.creation.span())
+    data.write_word(offset: args, value: PRIV1_ADDRESS)
+    data.write_word(offset: args + 32, value: SECP256K1_VERIFIER)
+    let receipt = create(mut evm, sender: CALLER, nonce: 0, value: ENDOWMENT, data.span())
+    // CREATE addresses are the low 160 bits of keccak256(rlp([CALLER, 0])).
+    core::assert(receipt.invalid == VALID && receipt.status == OK && receipt.created == Option::Some(PAYMASTER))
+    let deployed = evm.world().code(PAYMASTER)
+    core::assert(deployed.len() == artifact.deployed_length && keccak256_word(deployed) == artifact.deployed_hash)
+    core::assert(evm.world().balance(PAYMASTER) == ENDOWMENT)
+    check_paymaster_storage(evm, verifier_in_storage: artifact.verifier_in_storage)
+}
+
+fn check_paymaster_storage(_ evm: Evm, verifier_in_storage: bool) {
+    core::assert(evm.world().storage_load(PAYMASTER, 0) == PRIV1_ADDRESS)
+    for slot in 1..4 {
+        core::assert(evm.world().storage_load(PAYMASTER, slot as u256) == 0)
+    }
+    let verifier = if verifier_in_storage { SECP256K1_VERIFIER } else { 0 }
+    core::assert(evm.world().storage_load(PAYMASTER, 4) == verifier)
+}
+
+fn sponsored_by_paymaster(owner_claim: bool) -> FrameTxBuilder {
+    var b = builder(sender: ACCOUNT, nonce: 0)
+    pq_proof(mut b, key: KEY)
+    let secp = if owner_claim { Option::Some(secp_proof(mut b)) } else { Option::None }
+    let _ = verify(mut b, target: Option::None, scope: 2, data: MemBuffer::empty())
+    let _ = verify(mut b, target: Option::Some(PAYMASTER), scope: 1, data: MemBuffer::empty())
+    sender_frame(mut b, target: Option::None)
+    if let Option::Some(index) = secp {
+        b.sign_secp256k1_priv1(index)
+    }
+    b
+}
+
+fn check_paymaster(_ artifact: ref PaymasterArtifact) {
+    let account = lean_account_viair_opt()
+    var evm = Evm::new(account_world(account.code.span()), Config::hegota_devnet_0())
+    deploy_paymaster(mut evm, artifact)
+    let empty = MemBuffer::empty()
+
+    // CALLVALUE makes receive return immediately. The call charges 21000
+    // intrinsic plus the walker's receive path, transfers 7, and emits the
+    // Amsterdam transfer log.
+    let caller_before = evm.world().balance(CALLER)
+    let deposit = ordinary(mut evm, sender: CALLER, to: PAYMASTER, nonce: 1, value: DEPOSIT, empty.span())
+    let deposit_gas = 21_000 + artifact.deposit_execution
+    core::assert(deposit.invalid == VALID && deposit.status == OK && deposit.output.len() == 0)
+    core::assert(deposit.payer.is_none() && deposit.gas_used == deposit_gas && deposit.logs.len() == 1)
+    core::assert(deposit.logs.payload(0).read_word(0) == DEPOSIT)
+    core::assert(evm.world().balance(PAYMASTER) == ENDOWMENT + DEPOSIT)
+    core::assert(evm.world().balance(CALLER) == caller_before - DEPOSIT - deposit_gas as u256 * BASE_FEE)
+    check_paymaster_storage(evm, verifier_in_storage: artifact.verifier_in_storage)
+
+    // Fe and Core Solidity take the caller guard and revert empty, charging
+    // intrinsic plus the walker's revert path. Classic Solidity reaches
+    // TXPARAM, which EIP-8141 makes an exceptional halt outside a frame.
+    let caller_before_empty = evm.world().balance(CALLER)
+    let plain = ordinary(mut evm, sender: CALLER, to: PAYMASTER, nonce: 2, value: 0, empty.span())
+    let (plain_status, plain_gas) = match artifact.ordinary_empty_execution {
+        Option::Some(execution) => (ERR_REVERT, 15_000 + execution),
+        Option::None => (ERR_UNAVAILABLE, CALL_LIMIT),
+    }
+    core::assert(plain.invalid == VALID && plain.status == plain_status && plain.output.len() == 0)
+    core::assert(plain.payer.is_none() && plain.gas_used == plain_gas && plain.logs.len() == 0)
+    core::assert(evm.world().balance(PAYMASTER) == ENDOWMENT + DEPOSIT)
+    core::assert(evm.world().balance(CALLER) == caller_before_empty - plain_gas as u256 * BASE_FEE)
+    check_paymaster_storage(evm, verifier_in_storage: artifact.verifier_in_storage)
+
+    // Without the owner's secp256k1 claim, HASCLAIM is false and the second
+    // VERIFY reverts with the selector of InvalidProof(). Payment and the
+    // earlier approval roll back and the sender frame never runs.
+    var rejected = Trace::new(steps: false, calls: true)
+    let missing = send(mut evm, sponsored_by_paymaster(owner_claim: false), accepted_key: Option::Some(KEY), mut rejected)
+    let invalid_proof = decode_hex("0x09bde339").unwrap()
+    check_verify_revert(missing, rejected, call: 2, gas: artifact.rejected_pay, invalid_proof.span())
+    core::assert(rejected.call(2).to == PAYMASTER)
+    core::assert(evm.world().balance(PAYMASTER) == ENDOWMENT + DEPOSIT)
+    core::assert(evm.world().balance(ACCOUNT) == FUNDS && evm.world().nonce(ACCOUNT) == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == KEY && evm.world().balance(COINBASE) == 0)
+    check_paymaster_storage(evm, verifier_in_storage: artifact.verifier_in_storage)
+
+    // The real owner's claim matches the configured verifier, slot 0 owner and
+    // sighash. APPROVE(1) assigns only payment to PAYMASTER. The account's
+    // APPROVE(2) lets the SENDER frame run from ACCOUNT.
+    var accepted = Trace::new(steps: false, calls: true)
+    let paid = send(mut evm, sponsored_by_paymaster(owner_claim: true), accepted_key: Option::Some(KEY), mut accepted)
+    check_paid(evm, paid, payer: PAYMASTER, starting_balance: ENDOWMENT + DEPOSIT, frames: 5,
+               gas: frame_floor(content_bytes: 7_839 + 162 + 11 + 31 + 11))
+    core::assert(paid.frame_receipts[0].execution_gas == PQ_LIMIT && paid.frame_receipts[1].execution_gas == SECP_LIMIT)
+    core::assert(paid.frame_receipts[2].execution_gas == account.verify && paid.frame_receipts[3].execution_gas == artifact.pay)
+    core::assert(paid.frame_receipts[4].execution_gas == 100 + account.ordinary_execution)
+    core::assert(accepted.call_count() == 6)
+    core::assert(accepted.call(2).enter && accepted.call(2).from == ENTRY_POINT && accepted.call(2).to == PAYMASTER)
+    core::assert(accepted.call(3).status == OK && accepted.call_data(3).len() == 0)
+    core::assert(accepted.call(4).enter && accepted.call(4).from == ACCOUNT)
+    core::assert(evm.world().balance(ACCOUNT) == FUNDS && evm.world().balance(PRIV1_ADDRESS) == FUNDS)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == KEY && evm.world().nonce(ACCOUNT) == 1)
+    check_paymaster_storage(evm, verifier_in_storage: artifact.verifier_in_storage)
+}
+
+#[test]
+fn devnet_single_paymasters_sponsor_the_lean_account() {
+    let builds = paymaster_builds()
+    for i in 0..builds.len() {
+        check_paymaster(ref builds[i])
+    }
+}
+
+#[test]
+fn devnet_fe_and_solcore_paymasters_sponsor_the_lean_account() {
+    let builds = fe_and_solcore_paymaster_builds()
+    for i in 0..builds.len() {
+        check_paymaster(ref builds[i])
+    }
+}
+
+const MIGRATOR: u256 = 0xd1
+const IMPLEMENTATION: u256 = 0xe2
+const WITNESS: u256 = 0xf3
+// Low 160 bits of keccak256(rlp([DEPLOYER, 1])).
+const CONSTRUCTED_MIGRATOR: u256 = 0x7c661d3291474375653344732fc67ea90908a9c0
+
+// EIP-7702 signs keccak256(0x05 || rlp([1, delegate, nonce])). The two
+// nonces are in [1, 127], so the RLP payload is 23 bytes and each nonce
+// is encoded as itself. The 20-byte address is prefixed by 0x94.
+fn migration_authorization(delegate: u256, nonce: u8) -> Authorization {
+    var preimage = MemBuffer::new(25)
+    preimage[0] = 0x05
+    preimage[1] = 0xd7
+    preimage[2] = 1
+    preimage[3] = 0x94
+    var encoded_address = MemBuffer::new(32)
+    encoded_address.span().write_word(offset: 0, value: delegate)
+    preimage.slice(offset: 4, len: 20).copy_from(encoded_address.slice(offset: 12, len: 20))
+    preimage[24] = nonce
+    let signed = sign_secp256k1_priv1(keccak256_word(preimage.span()))
+    Authorization { chain_id: 1, address: delegate, nonce: nonce as u256, y_parity: signed[0] as u256,
+                    r: signed.span().read_word(1), s: signed.span().read_word(33) }
+}
+
+fn authorize_migration(_ evm: mut Evm, sender: u256, nonce: u256, delegate: u256, authority_nonce: u8) -> Receipt {
+    let env = TxEnv {
+        kind: TX_SET_CODE, chain_id: Option::Some(1), sender, to: CALLER, creates: false, nonce,
+        gas_limit: 300_000, gas_price: BASE_FEE, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    var request = TxRequest::new(env, data: InputData::copy_bytes(MemBuffer::empty().span()))
+    core::assert(request.add_authorization(migration_authorization(delegate, nonce: authority_nonce)))
+    var tracer = ()
+    evm.transact(request, block(), mut tracer)
+}
+
+fn check_migration_indicator(_ evm: Evm, _ expected: MemSpan) {
+    let code = evm.world().code(PRIV1_ADDRESS)
+    core::assert(code.len() == 23 && expected.len() == 23)
+    for i in 0..23 {
+        core::assert(code[i] == expected[i])
+    }
+}
+
+// Type-2 transactions signed locally with the public test key 1 using cast mktx.
+// Chain 1, max fee 10, priority fee 0. The self-call has nonce 2, gas limit
+// 500000 and ABI words KEY and IMPLEMENTATION. The second has nonce 3, gas
+// limit 100000, and targets WITNESS with empty data.
+fn migration_self_call() -> MemBuffer {
+    MemBuffer::try_from_span(decode_hex("0x02f8a40102800a8307a120947e5f4552091a69125d5dfcb7b8c2659029395bdf80b84011111111111111111111111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000000000000000000000000000000000000000000000000000000000e2c001a077a298bb33a1dfb97b47359f1306aab9e7bf17024227cf360599175f0a6a441aa0134f0539db16d2343491320ee7e49c2fe9bedb951b004859925d33dc4814700c").unwrap().span()).unwrap()
+}
+
+fn migration_old_key_call() -> MemBuffer {
+    MemBuffer::try_from_span(decode_hex("0x02f8630103800a830186a09400000000000000000000000000000000000000f38080c080a013f6710ca9bbb8587c2d5b6e233633038b36796e85cb28c2b0014fcbb4190408a0148dd1ef88aba2d11a49132dd2d500f2971b2a9957da66030773dcee8938098f").unwrap().span()).unwrap()
+}
+
+fn migration_world() -> WorldState {
+    var world = funded_world()
+    // CALLER, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN makes SENDER's caller observable.
+    let witness = decode_hex("0x335f5260205ff3").unwrap()
+    core::assert(world.set_code(address: WITNESS, code: witness.span()) == OK)
+    world
+}
+
+#[test]
+fn devnet_lean_migrator_disables_the_ecdsa_key_and_keeps_frame_execution() {
+    let solidity = lean_migrator()
+    let solidity_account = lean_account_viair_opt()
+    let spamoor = spamoor_lean_migrator()
+    let spamoor_account = spamoor_lean_account()
+    let signed = migration_self_call()
+    check_preinstalled_migration(solidity.span(), account: ref solidity_account, signed: signed.span(), migration_execution: 9_176)
+    check_preinstalled_migration(spamoor.code.span(), account: ref spamoor_account, signed: signed.span(), migration_execution: spamoor.migration_execution)
+
+    // Omitting the last byte right-pads the delegate word with zero. The
+    // assembly takes that word, while Solidity's length guard reverts.
+    let delegate = IMPLEMENTATION << 8
+    var data = MemBuffer::new(64)
+    data.write_word(offset: 0, value: KEY)
+    data.write_word(offset: 32, value: delegate)
+    let short_data = data.slice(offset: 0, len: 63)
+    let (rejected, reverted) = short_migration(solidity.span(), short_data)
+    core::assert(rejected.invalid == VALID && rejected.status == ERR_REVERT && rejected.output.len() == 0)
+    core::assert(reverted.world().storage_load(PRIV1_ADDRESS, 0) == 0)
+    check_migration_indicator(reverted, migration_indicator(prefix: 0, delegate: MIGRATOR).span())
+    let (accepted, migrated) = short_migration(spamoor.code.span(), short_data)
+    core::assert(accepted.invalid == VALID && accepted.status == OK && accepted.output.len() == 0)
+    core::assert(migrated.world().storage_load(PRIV1_ADDRESS, 0) == KEY)
+    check_migration_indicator(migrated, migration_indicator(prefix: 1, delegate: delegate).span())
+}
+
+fn short_migration(_ code: MemSpan, _ data: MemSpan) -> (Receipt, Evm) {
+    var world = funded_world()
+    core::assert(world.set_code(address: MIGRATOR, code: code) == OK)
+    core::assert(world.set_code(address: PRIV1_ADDRESS, code: migration_indicator(prefix: 0, delegate: MIGRATOR).span()) == OK)
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    let env = TxEnv {
+        kind: TX_FEE_MARKET, chain_id: Option::Some(1), sender: PRIV1_ADDRESS, to: PRIV1_ADDRESS, creates: false,
+        nonce: 0, gas_limit: 500_000, gas_price: BASE_FEE, max_priority_fee_per_gas: 0, max_fee_per_blob_gas: 0, value: 0,
+    }
+    var tracer = ()
+    let receipt = evm.transact(TxRequest::new(env, data: InputData::copy_bytes(data)), block(), mut tracer)
+    (receipt, evm)
+}
+
+fn check_preinstalled_migration(_ code: MemSpan, account: ref LeanAccountArtifact, signed: MemSpan, migration_execution: u64) {
+    var world = migration_world()
+    core::assert(world.set_code(address: MIGRATOR, code: code) == OK)
+    core::assert(world.set_code(address: IMPLEMENTATION, code: account.code.span()) == OK)
+    core::assert(world.storage_store(IMPLEMENTATION, 0, OTHER_KEY))
+    check_migration(Evm::new(world, Config::hegota_devnet_0()), migrator: MIGRATOR, implementation: IMPLEMENTATION,
+                    signed, verify_gas: account.verify, calldata_gas: 652, migration_execution: migration_execution)
+}
+
+fn check_constructed_migration(_ artifact: ref MigratorArtifact, _ account: ref LeanAccountArtifact) {
+    var world = migration_world()
+    core::assert(world.set_balance(DEPLOYER, 2 * FUNDS))
+    var evm = Evm::new(world, Config::hegota_devnet_0())
+    deploy_lean_account(mut evm, account, key: OTHER_KEY, value: 0)
+    let deployed = create(mut evm, sender: DEPLOYER, nonce: 1, value: 0, artifact.creation.span())
+    core::assert(deployed.invalid == VALID && deployed.status == OK && deployed.created == Option::Some(CONSTRUCTED_MIGRATOR))
+    let code = evm.world().code(CONSTRUCTED_MIGRATOR)
+    core::assert(code.len() == artifact.code.len() && keccak256_word(code) == keccak256_word(artifact.code.span()))
+
+    // Same type-2 self-call as the classic fixture, with the CREATE address
+    // of the implementation. Its ABI data has 52 nonzero and 12 zero bytes.
+    let signed = decode_hex("0x02f8a40102800a8307a120947e5f4552091a69125d5dfcb7b8c2659029395bdf80b84011111111111111111111111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000000000000000000000003817e247023b4f489352758397040b1fd33b300ac080a02470bac8b6bdc216d2f1045b6afe329bbafb9467bbcbe15d8ca7a4129bc68c1ba06f7c8d37014286746a2269dc58587b6916d72decc316b5d6f9398bba0a6dd73f").unwrap()
+    check_migration(evm, migrator: CONSTRUCTED_MIGRATOR, implementation: CONSTRUCTED_ACCOUNT,
+                    signed.span(), verify_gas: account.verify, calldata_gas: 880, migration_execution: artifact.migration_execution)
+}
+
+#[test]
+fn devnet_fe_and_solcore_migrators_keep_frame_execution() {
+    let fe_migrator = fe_sonatina_migrator()
+    let fe_account = fe_sonatina_account()
+    check_constructed_migration(ref fe_migrator, ref fe_account)
+    let solcore_sonatina = solcore_sonatina_migrator()
+    let sonatina_account = solcore_sonatina_account()
+    check_constructed_migration(ref solcore_sonatina, ref sonatina_account)
+    let solcore_yul = solcore_yul_migrator()
+    let yul_account = solcore_yul_account()
+    check_constructed_migration(ref solcore_yul, ref yul_account)
+}
+
+// EIP-7702 and EIP-7851 use the same 20-byte delegate with different prefixes.
+fn migration_indicator(prefix: u8, delegate: u256) -> MemBuffer {
+    var word = MemBuffer::new(32)
+    word.write_word(offset: 0, value: delegate)
+    var code = MemBuffer::new(23)
+    code[0] = 0xef
+    code[1] = 0x01
+    code[2] = prefix
+    code.slice(offset: 3, len: 20).copy_from(word.slice(offset: 12, len: 20))
+    code
+}
+
+fn check_migration(var _ evm: own Evm, migrator: u256, implementation: u256, _ signed: MemSpan,
+                   verify_gas: u64, calldata_gas: u64, migration_execution: u64) {
+
+    // EIP-7702 first increments the sending account's nonce, then checks the
+    // signed authorization against nonce 1. It writes 0xef0100 || MIGRATOR
+    // and increments the authority nonce again.
+    let enabled = migration_indicator(prefix: 0, delegate: migrator)
+    let setup = authorize_migration(mut evm, sender: PRIV1_ADDRESS, nonce: 0, delegate: migrator, authority_nonce: 1)
+    core::assert(setup.invalid == VALID && setup.status == OK)
+    check_migration_indicator(evm, enabled.span())
+    core::assert(evm.world().nonce(PRIV1_ADDRESS) == 2 && evm.world().storage_load(PRIV1_ADDRESS, 0) == 0)
+
+    // Another caller sends the same two ABI words and one wei. The first
+    // caller/address check reverts empty before decoding, undoing the transfer.
+    // The sender still pays the calldata floor (21000 + 64 * 64), which exceeds
+    // intrinsic (21000 plus calldata gas), cold delegate resolution (3000)
+    // and the walker's caller-guard revert path.
+    var data = MemBuffer::new(64)
+    data.span().write_word(offset: 0, value: KEY)
+    data.span().write_word(offset: 32, value: implementation)
+    let balance_before = evm.world().balance(PRIV1_ADDRESS)
+    let stranger = ordinary(mut evm, sender: CALLER, to: PRIV1_ADDRESS, nonce: 0, value: 1, data.span())
+    core::assert(stranger.invalid == VALID && stranger.status == ERR_REVERT && stranger.output.len() == 0)
+    core::assert(stranger.gas_used == 25_096 && stranger.logs.len() == 0)
+    core::assert(evm.world().balance(CALLER) == FUNDS - 25_096 * BASE_FEE)
+    core::assert(evm.world().balance(PRIV1_ADDRESS) == balance_before && evm.world().nonce(PRIV1_ADDRESS) == 2)
+    core::assert(evm.world().storage_load(PRIV1_ADDRESS, 0) == 0 && evm.world().storage_load(migrator, 0) == 0)
+    check_migration_indicator(evm, enabled.span())
+
+    // The signed self-call stores KEY on the authority and SETSELFDELEGATE
+    // queues the EIP-7851 indicator. It charges 100 access + 9000 write gas
+    // and exits the frame cleanly; the write takes effect when the transaction completes.
+    let (request, _) = decode_transaction_at(fork: Fork::HegotaDevnet0, signed).unwrap()
+    core::assert(request.env.sender == PRIV1_ADDRESS && request.env.to == PRIV1_ADDRESS)
+    core::assert(request.data().len() == data.len())
+    for i in 0..data.len() {
+        core::assert(request.data().byte_at(i) == data[i])
+    }
+    var migration_trace = Trace::new(steps: true, calls: false)
+    let migrated = evm.transact(request, block(), mut migration_trace)
+    core::assert(migrated.invalid == VALID && migrated.status == OK && migrated.output.len() == 0)
+    // EIP-2780 self-call base plus calldata, cold delegate access, slot 0
+    // write execution gas (EIP-8038), new slot state gas (EIP-8037), and the
+    // walker's remaining instructions. This exceeds the calldata floor.
+    core::assert(migrated.gas_used == 12_000 + calldata_gas + 3_000 + 12_100 + 97_920 + migration_execution)
+    core::assert(migrated.state_gas_used == STORAGE_SET)
+    let disabled = migration_indicator(prefix: 1, delegate: implementation)
+    check_migration_indicator(evm, disabled.span())
+    core::assert(evm.world().storage_load(PRIV1_ADDRESS, 0) == KEY && evm.world().nonce(PRIV1_ADDRESS) == 3)
+    core::assert(evm.world().storage_load(migrator, 0) == 0 && evm.world().storage_load(implementation, 0) == OTHER_KEY)
+    // SETSELFDELEGATE ends the frame, so 0xa7 is the final step in the migration trace.
+    let last_step = migration_trace.step_count() - 1
+    core::assert(migration_trace.step(last_step).op == 0xa7)
+    var delegate_steps: usize = 0
+    for i in 0..migration_trace.step_count() {
+        if migration_trace.step(i).op == 0xa7 {
+            delegate_steps += 1
+        }
+    }
+    core::assert(delegate_steps == 1)
+
+    // EIP-7851 refuses a correctly signed old-key transaction and skips an
+    // old-key authorization at the correct nonce. Neither can change the
+    // authority's code, balance, storage or nonce.
+    let before_frame = evm.world().balance(PRIV1_ADDRESS)
+    let old = migration_old_key_call()
+    let (request, _) = decode_transaction_at(fork: Fork::HegotaDevnet0, old.span()).unwrap()
+    core::assert(request.env.sender == PRIV1_ADDRESS && request.env.nonce == 3)
+    var tracer = ()
+    let refused = evm.transact(request, block(), mut tracer)
+    core::assert(refused.invalid == INVALID_SENDER_CODE && refused.gas_used == 0)
+    let skipped = authorize_migration(mut evm, sender: CALLER, nonce: 1, delegate: migrator, authority_nonce: 3)
+    core::assert(skipped.invalid == VALID && skipped.status == OK)
+    check_migration_indicator(evm, disabled.span())
+    core::assert(evm.world().balance(PRIV1_ADDRESS) == before_frame && evm.world().nonce(PRIV1_ADDRESS) == 3)
+    core::assert(evm.world().storage_load(PRIV1_ADDRESS, 0) == KEY)
+
+    // EIP-8141 lifts the origination code restriction. EIP-7851 follows the
+    // disabled indicator into LeanAccount, whose SLOAD reads the authority's
+    // KEY. The implementation keeps OTHER_KEY in its own storage. The cold delegate
+    // adds 3000 to the ordinary account VERIFY charge. The cold SENDER target
+    // runs the 15-gas return-caller code.
+    var b = builder(sender: PRIV1_ADDRESS, nonce: 3)
+    pq_proof(mut b, key: KEY)
+    let _ = verify(mut b, target: Option::Some(PRIV1_ADDRESS), scope: 3, data: MemBuffer::empty())
+    sender_frame(mut b, target: Option::Some(WITNESS))
+    var trace = Trace::new(steps: false, calls: true)
+    let paid = send(mut evm, b, accepted_key: Option::Some(KEY), mut trace)
+    check_paid(evm, paid, payer: PRIV1_ADDRESS, starting_balance: before_frame, frames: 3,
+               gas: frame_floor(content_bytes: 7_839 + 31 + 31))
+    core::assert(paid.frame_receipts[0].execution_gas == PQ_LIMIT)
+    core::assert(paid.frame_receipts[1].execution_gas == 3_000 + verify_gas)
+    core::assert(paid.frame_receipts[2].execution_gas == 3_015)
+    core::assert(trace.call_count() == 4)
+    core::assert(trace.call(0).enter && trace.call(0).to == PRIV1_ADDRESS && trace.call(0).from == ENTRY_POINT)
+    core::assert(trace.call(1).status == OK && trace.call_data(1).len() == 0)
+    core::assert(trace.call(2).enter && trace.call(2).to == WITNESS && trace.call(2).from == PRIV1_ADDRESS)
+    core::assert(trace.call(3).status == OK && trace.call_data(3).len() == 32)
+    core::assert(trace.call_data(3).read_word(0) == PRIV1_ADDRESS)
+    core::assert(evm.world().nonce(PRIV1_ADDRESS) == 4 && evm.world().storage_load(PRIV1_ADDRESS, 0) == KEY)
+    core::assert(evm.world().storage_load(implementation, 0) == OTHER_KEY && evm.world().storage_load(migrator, 0) == 0)
+    check_migration_indicator(evm, disabled.span())
+}

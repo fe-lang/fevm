@@ -3,9 +3,9 @@
 use core::{MemSpan, Option, Result}
 use core::num::leading_zeros
 use keccak::{Keccak256, keccak256_word}
-use fevm::{Authorization, InputData, OK, TxEnv, TxRequest}
+use fevm::{Authorization, BogotaEip8298, BogotaProvisional, Fork, FrameDecodeError, FrameTx, HegotaDevnet0, InputData, OK, Rules, TxEnv, TxRequest}
 use fevm::address::{rlp_integer_len, update_rlp_integer}
-use fevm::processor::{TX_ACCESS_LIST, TX_BLOB, TX_FEE_MARKET, TX_LEGACY, TX_SET_CODE}
+use fevm::processor::{TX_ACCESS_LIST, TX_BLOB, TX_FEE_MARKET, TX_FRAME, TX_LEGACY, TX_SET_CODE}
 use curves::secp256k1::N
 use fevm_precompiles::recover_signer
 use fevm_rlp::Decoder
@@ -34,8 +34,23 @@ impl Copy for TxError {}
 /// the gas limit, a u64, and the gas prices, u256s, which it leaves
 /// unbounded. What validation rejects with a validity code, such as a blob
 /// or set-code transaction that creates, decodes as it is.
+/// Decodes a transaction as a block carries it (legacy or types 1 to 4).
 pub fn decode_transaction(_ bytes: MemSpan) -> Result<TxError, (TxRequest, u256)> {
+    decode_transaction_at(fork: Fork::Amsterdam, bytes)
+}
+
+/// Decodes a transaction at `fork`: legacy, types 1 to 4, and where the fork's pin
+/// has EIP-8141 type 6 frame transactions (whose hash is `frameTransactionHash`).
+pub fn decode_transaction_at(fork: Fork, _ bytes: MemSpan) -> Result<TxError, (TxRequest, u256)> {
     if bytes.len() == 0 { return Result::Err(TxError::Malformed) }
+    if bytes[0] == TX_FRAME {
+        if !fork.frame_tx() { return Result::Err(TxError::UnknownType) }
+        return match fork {
+            Fork::BogotaEip8298 => decode_frame_transaction<BogotaEip8298>(bytes),
+            Fork::BogotaProvisional => decode_frame_transaction<BogotaProvisional>(bytes),
+            _ => decode_frame_transaction<HegotaDevnet0>(bytes),
+        }
+    }
     let legacy = bytes[0] >= 0xc0 && bytes[0] <= 0xfe
     if !legacy && (bytes[0] < TX_ACCESS_LIST || bytes[0] > TX_SET_CODE) { return Result::Err(TxError::UnknownType) }
     let kind = if legacy { TX_LEGACY } else { bytes[0] }
@@ -145,3 +160,16 @@ pub fn decode_transaction(_ bytes: MemSpan) -> Result<TxError, (TxRequest, u256)
     }
 }
 
+
+/// Decodes an EIP-8141 type 6 frame transaction by the rules of `F`, with its
+/// transaction hash.
+fn decode_frame_transaction<F: Rules>(_ bytes: MemSpan) -> Result<TxError, (TxRequest, u256)> {
+    match FrameTx::decode<F>(bytes) {
+        Result::Ok(frame_tx) => match frame_tx.tx_hash<F>() {
+            Option::Some(hash) => Result::Ok((TxRequest::frame(frame_tx), hash)),
+            Option::None => Result::Err(TxError::Allocation),
+        },
+        Result::Err(FrameDecodeError::Allocation) => Result::Err(TxError::Allocation),
+        Result::Err(_) => Result::Err(TxError::Malformed),
+    }
+}

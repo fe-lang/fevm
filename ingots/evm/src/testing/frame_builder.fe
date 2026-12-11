@@ -1,0 +1,189 @@
+// A builder for EIP-8141 frame transactions, for tests.
+//
+// It fills a `FrameTx` frame by frame and encodes it with the rules of `HegotaDevnet0`: the seven-field
+// payload with an empty `nonce_keys`. It makes no keyed-nonce transaction (`BogotaProvisional`); a test
+// that needs one builds the `FrameTx` by hand.
+// Nothing here checks the transaction: validity is the processor's decision.
+use core::{MemBuffer, MemSpan, MemVec, Option}
+use curves::secp256k1
+use ingot::fork::HegotaDevnet0
+use ingot::frame::{
+    FRAME_MODE_ASSERT, FRAME_MODE_DEFAULT, FRAME_MODE_PROOF, FRAME_MODE_SENDER, FRAME_MODE_VERIFY, FrameTx, LEANSPHINCS_SIGNATURE_LEN,
+    PROOF_CLAIM_LEN, TxFrame,
+}
+
+/// The address of the secp256k1 private key 1 (the public key is the curve's generator point).
+pub const PRIV1_ADDRESS: u256 = 0x7e5f4552091a69125d5dfcb7b8c2659029395bdf
+
+// The x coordinate of the curve's generator point, the `r` of the signer below.
+const SECP_GX: u256 = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
+
+/// The byte that fills `lean_sphincs_test_signature`.
+pub const LEAN_SPHINCS_TEST_SIGNATURE_BYTE: u8 = 0x5a
+
+/// Test signer with a fixed key and nonce; never for real keys. Produces a valid low-s secp256k1
+/// `0x81a1` proof (`v || r || s`, 65 bytes) of `hash` for private key 1 (`PRIV1_ADDRESS`) and the
+/// deterministic nonce 1: `r` is the generator's x coordinate and `s = (hash + r) mod n`, replaced
+/// by `n - s` with `v = 1` when it is above `n / 2`.
+pub fn sign_secp256k1_priv1(_ hash: u256) -> MemBuffer {
+    let r = SECP_GX
+    let n = secp256k1::N
+    let z = hash % n
+    let rem = n - z
+    let raw_s = if r >= rem { r - rem } else { z + r }
+    let (v, s): (u8, u256) = if raw_s > n / 2 { (1, n - raw_s) } else { (0, raw_s) }
+    var proof = MemBuffer::new(65)
+    proof[0] = v
+    proof.write_word(offset: 1, value: r)
+    proof.write_word(offset: 33, value: s)
+    proof
+}
+
+/// A 7740-byte leanSPHINCS signature of the byte `0x5a`, the signature that tests record with
+/// `ProofVerifiers::accept_leansphincs`. It is not a signature of anything.
+pub fn lean_sphincs_test_signature() -> MemBuffer {
+    var signature = MemBuffer::new(LEANSPHINCS_SIGNATURE_LEN)
+    for i in 0..LEANSPHINCS_SIGNATURE_LEN {
+        signature[i] = LEAN_SPHINCS_TEST_SIGNATURE_BYTE
+    }
+    signature
+}
+
+/// A frame transaction under construction. Every frame method appends one frame and returns its index.
+pub struct FrameTxBuilder {
+    tx: FrameTx,
+}
+
+impl FrameTxBuilder {
+    /// A transaction with no frames, an empty `nonce_keys` and no blobs.
+    pub fn new(chain_id: u64, sender: u256, nonce: u64, max_fee: u256, max_priority_fee_per_gas: u256) -> FrameTxBuilder {
+        FrameTxBuilder {
+            tx: FrameTx {
+                chain_id,
+                nonce_keys: MemVec::new(),
+                nonce,
+                sender,
+                frames: MemVec::new(),
+                max_fee,
+                max_priority_fee_per_gas,
+                blob_versioned_hashes: MemVec::new(),
+            },
+        }
+    }
+
+    fn push(mut self, _ frame: own TxFrame) -> usize {
+        let index = self.tx.frames.len()
+        core::assert(self.tx.frames.try_push(frame).is_ok())
+        index
+    }
+
+    /// Appends a PROOF frame to `verifier` (for example `SECP256K1_VERIFIER`). Its data is the claim
+    /// `key || 32 zero bytes` followed by `proof_len` zero bytes, so the claim's message is the signature
+    /// hash (a zero message word stands for it). The proof bytes are filled in later with `set_proof`
+    /// or `sign_secp256k1_priv1`. The limit is the frame's execution gas limit; the state limit is 0.
+    pub fn proof(mut self, verifier: u256, key: u256, proof_len: usize, limit: u64) -> usize {
+        var data = MemBuffer::new(PROOF_CLAIM_LEN + proof_len)
+        data.write_word(offset: 0, value: key)
+        self.push(TxFrame {
+            mode: FRAME_MODE_PROOF,
+            flags: 0,
+            target: Option::Some(verifier),
+            execution_limit: limit,
+            state_limit: 0,
+            value: 0,
+            data: data,
+        })
+    }
+
+    /// Appends a VERIFY frame. `scope` is the frame's flags: the approval scope in bits 0 and 1
+    /// (1 payment, 2 execution, 3 both). A `target` of `None` is the sender. The state limit is 0.
+    pub fn verify(mut self, target: Option<u256>, scope: u8, limit: u64, data: own MemBuffer) -> usize {
+        self.push(TxFrame {
+            mode: FRAME_MODE_VERIFY,
+            flags: scope,
+            target: target,
+            execution_limit: limit,
+            state_limit: 0,
+            value: 0,
+            data: data,
+        })
+    }
+
+    /// Appends a SENDER frame (flags 0). A `target` of `None` is the sender.
+    pub fn sender(mut self, target: Option<u256>, limit: u64, state_limit: u64, value: u256, data: own MemBuffer) -> usize {
+        self.push(TxFrame {
+            mode: FRAME_MODE_SENDER,
+            flags: 0,
+            target: target,
+            execution_limit: limit,
+            state_limit: state_limit,
+            value: value,
+            data: data,
+        })
+    }
+
+    /// Appends a DEFAULT frame with the given flags (value 0). A `target` of `None` is the sender.
+    pub fn default_frame(mut self, target: Option<u256>, flags: u8, limit: u64, state_limit: u64,
+                         data: own MemBuffer) -> usize {
+        self.push(TxFrame {
+            mode: FRAME_MODE_DEFAULT,
+            flags: flags,
+            target: target,
+            execution_limit: limit,
+            state_limit: state_limit,
+            value: 0,
+            data: data,
+        })
+    }
+
+    /// Appends an ASSERT frame (EIP-7906, flags 0, state limit 0, value 0). A `target` of `None` is the
+    /// sender. Only `BogotaProvisional` has this mode: the `HegotaDevnet0` encoding and decoding refuse it, so a
+    /// transaction with an ASSERT frame is run with `TxRequest::frame(into_tx())`.
+    pub fn assert_frame(mut self, target: Option<u256>, limit: u64, data: own MemBuffer) -> usize {
+        self.push(TxFrame {
+            mode: FRAME_MODE_ASSERT,
+            flags: 0,
+            target: target,
+            execution_limit: limit,
+            state_limit: 0,
+            value: 0,
+            data: data,
+        })
+    }
+
+    /// The signature hash of `HegotaDevnet0`. Proof bytes are elided from it, so filling proofs later does not
+    /// change it.
+    pub fn sig_hash(self) -> u256 {
+        self.tx.sig_hash<HegotaDevnet0>().unwrap()
+    }
+
+    /// Replaces the proof bytes of PROOF frame `index` (the data after the 64-byte claim). The frame must
+    /// be a PROOF frame and `proof` must have the length of the bytes it replaces.
+    pub fn set_proof(mut self, index: usize, proof: MemSpan) {
+        core::assert(index < self.tx.frames.len())
+        let frame = mut self.tx.frames[index]
+        core::assert(frame.mode == FRAME_MODE_PROOF)
+        core::assert(frame.data.len() >= PROOF_CLAIM_LEN)
+        core::assert(frame.data.len() - PROOF_CLAIM_LEN == proof.len())
+        if proof.len() != 0 {
+            frame.data.slice(offset: PROOF_CLAIM_LEN, len: proof.len()).copy_from(proof)
+        }
+    }
+
+    /// Signs the transaction's signature hash with private key 1 and stores the 65-byte proof in PROOF
+    /// frame `index`, which must have been added with `proof_len` 65 and the key `PRIV1_ADDRESS`.
+    pub fn sign_secp256k1_priv1(mut self, index: usize) {
+        let proof = sign_secp256k1_priv1(self.sig_hash())
+        self.set_proof(index: index, proof: proof.span())
+    }
+
+    /// The transaction as `0x06 || RLP(payload)`, in the `HegotaDevnet0` encoding.
+    pub fn encode(self) -> MemBuffer {
+        self.tx.encode<HegotaDevnet0>().unwrap()
+    }
+
+    /// The transaction, for `TxRequest::frame`.
+    pub fn into_tx(own self) -> FrameTx {
+        self.tx
+    }
+}

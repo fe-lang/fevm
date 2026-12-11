@@ -1,10 +1,11 @@
-use core::Result
+use ingot::artifacts::wire::{frame_transaction_with_default_verification}
+use core::{MemSpan, Result}
 use core::text::Text
 use std::text::decode_hex
-use fevm::{Config, Evm, Osaka, TxRequest, WorldState, default_block_env}
-use fevm::processor::{TX_ACCESS_LIST, TX_BLOB, TX_FEE_MARKET, TX_LEGACY, TX_SET_CODE, intrinsic_gas}
+use fevm::{HegotaDevnet0, Config, Evm, Fork, Osaka, TxRequest, WorldState, default_block_env}
+use fevm::processor::{TX_ACCESS_LIST, TX_BLOB, TX_FEE_MARKET, TX_FRAME, TX_LEGACY, TX_SET_CODE, intrinsic_gas}
 use fevm::status::VALID
-use ingot::transaction::{TxError, decode_transaction}
+use ingot::transaction::{TxError, decode_transaction, decode_transaction_at}
 
 // The transaction whose bytes `hex` spells, decoded.
 fn decoded<T: Text>(_ hex: T) -> Result<TxError, (TxRequest, u256)> {
@@ -222,4 +223,48 @@ fn transaction_rejects_unknown_types() {
     core::assert(unknown_type("0x05f8c701800285012a05f200833d090094342d660241ce12d3c2544d50cf6b9388945900e8830186a000f85bf85994342d660241ce12d3c2544d50cf6b9388945900e8f842a00000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000180a0cc6244bbc70a539530a64097e5ac0a26a46e670784563d1fc253518924d01744a04b57298cbfbe9d7b4533df0c61ad1c765e985bcb5ae71ae4c36a7e1dd46f6c11"))
     core::assert(unknown_type("0x00f8c701800285012a05f200833d090094342d660241ce12d3c2544d50cf6b9388945900e8830186a000f85bf85994342d660241ce12d3c2544d50cf6b9388945900e8f842a00000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000180a0cc6244bbc70a539530a64097e5ac0a26a46e670784563d1fc253518924d01744a04b57298cbfbe9d7b4533df0c61ad1c765e985bcb5ae71ae4c36a7e1dd46f6c11"))
     core::assert(unknown_type("0x80") && unknown_type("0xff"))
+}
+
+// Check the fork-specific decoding of a frame transaction with chain ID 1, nonce 0, sender 0x1111
+// and two frames.
+fn frame_tx_decodes_by_the_rules_of(_ fork: Fork, _ raw: MemSpan) {
+    // Rejected before Bogota with TxError::UnknownType (`Transactions/Envelope.lean:292-296`).
+    for old_fork in [Fork::Osaka, Fork::Amsterdam] {
+        core::assert(match decode_transaction_at(fork: old_fork, raw) {
+            Result::Err(TxError::UnknownType) => true,
+            _ => false,
+        })
+    }
+    // Accepted at `fork` with EIP-8141 `frameTransactionHash` (NOT keccak256(raw)).
+    let (request, hash) = decode_transaction_at(fork, raw).unwrap()
+    core::assert(request.env.kind == TX_FRAME && request.is_frame() && request.env.sender == 0x1111)
+    core::assert(hash != keccak::keccak256_word(raw))
+    let expected_hash = match request.frame_tx() {
+        core::Option::Some(ref ftx) => ftx.tx_hash<HegotaDevnet0>().unwrap(),
+        core::Option::None => 0,
+    }
+    core::assert(hash == expected_hash)
+}
+
+fn is_malformed(_ fork: Fork, _ raw: MemSpan) -> bool {
+    match decode_transaction_at(fork, raw) {
+        Result::Err(TxError::Malformed) => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn bogota_decodes_frame_transactions_and_rejects_before_bogota() {
+    let raw = frame_transaction_with_default_verification()
+    frame_tx_decodes_by_the_rules_of(Fork::HegotaDevnet0, raw.span())
+    // The six-field payload of an earlier text is Malformed.
+    let six = decode_hex("0x06f84c0180940000000000000000000000000000000000001111edca010380c4822710808080e10280940000000000000000000000000000000000002222c78275308302cd306480c58398968002c0").unwrap()
+    core::assert(is_malformed(Fork::HegotaDevnet0, six.span()))
+    // The seven-field payload of an empty frame list, [1, [], 0, sender, [], [0, 0], []], decodes
+    // (frame count is for validation).
+    let empty_frames = decode_hex("0x06dd01c080940000000000000000000000000000000000001111c0c28080c0").unwrap()
+    core::assert(decode_transaction_at(fork: Fork::HegotaDevnet0, empty_frames.span()).is_ok())
+    // A non-empty `nonce_keys` ([1] after the chain id) is Malformed at HegotaDevnet0.
+    let keyed = decode_hex("0x06de01c10180940000000000000000000000000000000000001111c0c28080c0").unwrap()
+    core::assert(is_malformed(Fork::HegotaDevnet0, keyed.span()))
 }

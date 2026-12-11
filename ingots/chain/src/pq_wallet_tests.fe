@@ -1,0 +1,1089 @@
+// Run the PQ wallet builds through the same EIP-8141 transactions.
+// The profiles keep each build's derived gas and draft-account entry ABI.
+// Only the Core Solidity builds have the dispatcher cases below.
+use core::{MemBuffer, MemSpan, Option}
+use fevm::{Config, Evm, Fork, FrameTxBuilder, Receipt}
+use fevm::frame::{ENTRY_POINT, FRAME_STATUS_FAILURE, FRAME_STATUS_SUCCESS, LEANSPHINCS_VERIFIER, SECP256K1_VERIFIER}
+use fevm::frame_builder::{PRIV1_ADDRESS, lean_sphincs_test_signature}
+use fevm::status::{ERR_REVERT, ERR_UNAVAILABLE, INVALID_CLAIM, INVALID_VERIFY_FRAME, OK, VALID}
+use fevm::testing::TEST_COINBASE as COINBASE
+use fevm::trace::Trace
+use ingot::artifacts::*
+use ingot::test_support::{
+    ACCOUNT, ACCOUNT_BALANCE, BASE_FEE, CALLER, CALLER_BALANCE, CALL_GAS_LIMIT,
+    PK1, SPONSOR, bytes_of, call_account, calldata_floor, caller_world, check_paid,
+    frame_block, record_data, same_bytes, send, validate_data, world_with,
+}
+use ingot::transaction::decode_transaction_at
+use keccak::keccak256_word
+use std::text::decode_hex
+
+const PK2: u256 = 0x22222222222222222222222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+const OWNER_PROOF_LIMIT: u64 = 13_300
+const SPONSOR_PROOF_LIMIT: u64 = 3_100
+const VERIFY_LIMIT: u64 = 50_000
+const SPONSOR_LIMIT: u64 = 5_000
+const SENDER_LIMIT: u64 = 100_000
+const EXTRA_LIMIT: u64 = 20_000
+const SPONSOR_DEFAULT_CODE_GAS: u64 = 3_000
+
+struct DispatcherGas {
+    empty_call_gas_used: u64,
+    unknown_selector_gas_used: u64,
+    truncated_rotate_gas_used: u64,
+}
+
+struct PqWalletProfile {
+    wallet: MemBuffer,
+    draft: MemBuffer,
+    draft_has_selector: bool,
+    self_paid_verify_gas: u64,
+    sponsored_verify_gas: u64,
+    rotate_gas: u64,
+    not_in_frame_gas: u64,
+    wrong_mode_gas: u64,
+    not_self_call_gas: u64,
+    draft_verify_gas: u64,
+    ordinary_validate_gas_used: u64,
+    dispatch: Option<DispatcherGas>,
+}
+
+fn fe_profile() -> PqWalletProfile {
+    PqWalletProfile {
+        wallet: pq_wallet_fe(),
+        draft: frame_e2e_account_fe(),
+        draft_has_selector: true,
+        self_paid_verify_gas: 3_122,
+        sponsored_verify_gas: 3_665,
+        rotate_gas: 10_343,
+        not_in_frame_gas: 269,
+        wrong_mode_gas: 331,
+        not_self_call_gas: 281,
+        draft_verify_gas: 265,
+        ordinary_validate_gas_used: 15_256,
+        dispatch: Option::None,
+    }
+}
+
+fn solc_profile() -> PqWalletProfile {
+    PqWalletProfile {
+        wallet: pq_wallet_solc(),
+        draft: solc_frame_account_sol_opt(),
+        draft_has_selector: false,
+        self_paid_verify_gas: 3_833,
+        sponsored_verify_gas: 4_942,
+        rotate_gas: 10_347,
+        not_in_frame_gas: 420,
+        wrong_mode_gas: 470,
+        not_self_call_gas: 259,
+        draft_verify_gas: 403,
+        ordinary_validate_gas_used: 15_384,
+        dispatch: Option::None,
+    }
+}
+
+fn idiomatic_profile() -> PqWalletProfile {
+    PqWalletProfile {
+        wallet: pq_wallet_idiomatic(),
+        draft: solc_frame_account_sol_opt(),
+        draft_has_selector: false,
+        self_paid_verify_gas: 3_359,
+        sponsored_verify_gas: 4_370,
+        rotate_gas: 10_347,
+        not_in_frame_gas: 278,
+        wrong_mode_gas: 328,
+        not_self_call_gas: 259,
+        draft_verify_gas: 403,
+        ordinary_validate_gas_used: 15_256,
+        dispatch: Option::None,
+    }
+}
+
+fn sonatina_profile() -> PqWalletProfile {
+    PqWalletProfile {
+        wallet: pq_wallet_sonatina(),
+        draft: solcore_frame_account_sonatina(),
+        draft_has_selector: true,
+        self_paid_verify_gas: 3_287,
+        sponsored_verify_gas: 4_141,
+        rotate_gas: 10_520,
+        not_in_frame_gas: 280,
+        wrong_mode_gas: 322,
+        not_self_call_gas: 302,
+        draft_verify_gas: 299,
+        ordinary_validate_gas_used: 15_256,
+        dispatch: Option::Some(DispatcherGas {
+            empty_call_gas_used: 15_099,
+            unknown_selector_gas_used: 15_256,
+            truncated_rotate_gas_used: 15_256,
+        }),
+    }
+}
+
+fn yul_profile() -> PqWalletProfile {
+    PqWalletProfile {
+        wallet: pq_wallet_yul(),
+        draft: solcore_frame_account_yul(),
+        draft_has_selector: true,
+        self_paid_verify_gas: 4_360,
+        sponsored_verify_gas: 5_624,
+        rotate_gas: 11_251,
+        not_in_frame_gas: 582,
+        wrong_mode_gas: 716,
+        not_self_call_gas: 658,
+        draft_verify_gas: 2_992,
+        ordinary_validate_gas_used: 15_546,
+        dispatch: Option::Some(DispatcherGas {
+            empty_call_gas_used: 15_245,
+            unknown_selector_gas_used: 15_369,
+            truncated_rotate_gas_used: 15_534,
+        }),
+    }
+}
+
+fn rotate_data(_ key: u256) -> MemBuffer {
+    let selector = decode_hex("0x5858d7c2").unwrap()
+    var data = MemBuffer::new(36)
+    data.slice(offset: 0, len: 4).copy_from(selector.span())
+    data.write_word(offset: 4, value: key)
+    data
+}
+
+fn error_data(_ selector: MemSpan) -> MemBuffer {
+    bytes_of(selector)
+}
+
+fn error_data_words(_ selector: MemSpan, _ first: u256, _ second: u256) -> MemBuffer {
+    var data = MemBuffer::new(68)
+    data.slice(offset: 0, len: 4).copy_from(selector)
+    data.write_word(offset: 4, value: first)
+    data.write_word(offset: 36, value: second)
+    data
+}
+
+fn not_in_frame() -> MemBuffer {
+    let selector = decode_hex("0x4c826f1c").unwrap()
+    error_data(selector.span())
+}
+
+fn shape_mismatch() -> MemBuffer {
+    let selector = decode_hex("0x76481519").unwrap()
+    error_data(selector.span())
+}
+
+fn not_self_call() -> MemBuffer {
+    let selector = decode_hex("0xec7cdc0a").unwrap()
+    error_data(selector.span())
+}
+
+fn no_selector_matched() -> MemBuffer {
+    let selector = decode_hex("0x4924aef0").unwrap()
+    error_data(selector.span())
+}
+
+fn abi_input_truncated() -> MemBuffer {
+    let selector = decode_hex("0x08638556").unwrap()
+    error_data(selector.span())
+}
+
+fn wrong_mode(_ expected: u256, _ actual: u256) -> MemBuffer {
+    let selector = decode_hex("0x7b44194a").unwrap()
+    error_data_words(selector.span(), expected, actual)
+}
+
+fn rejected(_ requested: u256, _ granted: u256) -> MemBuffer {
+    let selector = decode_hex("0x5303d327").unwrap()
+    error_data_words(selector.span(), requested, granted)
+}
+
+fn new_builder(_ nonce: u64) -> FrameTxBuilder {
+    FrameTxBuilder::new(chain_id: 1, sender: ACCOUNT, nonce: nonce, max_fee: 100_000_000, max_priority_fee_per_gas: 2)
+}
+
+fn owner_proof(_ b: mut FrameTxBuilder, key: u256) -> usize {
+    let index = b.proof(verifier: LEANSPHINCS_VERIFIER, key: key, proof_len: 7740, limit: OWNER_PROOF_LIMIT)
+    let signature = lean_sphincs_test_signature()
+    b.set_proof(index: index, proof: signature.span())
+    index
+}
+
+fn sponsor_proof(_ b: mut FrameTxBuilder) -> usize {
+    b.proof(verifier: SECP256K1_VERIFIER, key: SPONSOR, proof_len: 65, limit: SPONSOR_PROOF_LIMIT)
+}
+
+fn verify_account(_ b: mut FrameTxBuilder, flags: u8) -> usize {
+    b.verify(target: Option::None, scope: flags, limit: VERIFY_LIMIT, data: validate_data())
+}
+
+fn verify_sponsor(_ b: mut FrameTxBuilder, flags: u8) -> usize {
+    b.verify(target: Option::Some(SPONSOR), scope: flags, limit: SPONSOR_LIMIT, data: MemBuffer::empty())
+}
+
+fn sender_rotate(_ b: mut FrameTxBuilder, key: u256) -> usize {
+    b.sender(target: Option::None, limit: SENDER_LIMIT, state_limit: 0, value: 0, data: rotate_data(key))
+}
+
+fn build_t1(nonce: u64, proof_key: u256, new_key: u256) -> FrameTxBuilder {
+    var b = new_builder(nonce)
+    let _ = owner_proof(mut b, key: proof_key)
+    let _ = verify_account(mut b, flags: 3)
+    let _ = sender_rotate(mut b, key: new_key)
+    b
+}
+
+fn build_t2(swapped: bool) -> FrameTxBuilder {
+    var b = new_builder(0)
+    var secp: usize = 0
+    if swapped {
+        secp = sponsor_proof(mut b)
+        let _ = owner_proof(mut b, key: PK1)
+    } else {
+        let _ = owner_proof(mut b, key: PK1)
+        secp = sponsor_proof(mut b)
+    }
+    let _ = verify_account(mut b, flags: 2)
+    let _ = verify_sponsor(mut b, flags: 1)
+    let _ = sender_rotate(mut b, key: PK2)
+    b.sign_secp256k1_priv1(index: secp)
+    b
+}
+
+fn build_t2_draft(draft_has_selector: bool) -> FrameTxBuilder {
+    var b = new_builder(0)
+    let secp = sponsor_proof(mut b)
+    let data = if draft_has_selector { validate_data() } else { MemBuffer::empty() }
+    let _ = b.verify(target: Option::None, scope: 2, limit: VERIFY_LIMIT, data)
+    let _ = verify_sponsor(mut b, flags: 1)
+    let _ = b.sender(target: Option::None, limit: SENDER_LIMIT, state_limit: 400_000, value: 0, data: record_data())
+    b.sign_secp256k1_priv1(index: secp)
+    b
+}
+
+fn check_unchanged(_ evm: Evm, _ rc: Receipt, _ key: u256) {
+    core::assert(rc.payer.is_none())
+    core::assert(rc.frame_receipts.len() == 0)
+    core::assert(evm.world().nonce(ACCOUNT) == 0)
+    core::assert(evm.world().balance(ACCOUNT) == ACCOUNT_BALANCE)
+    core::assert(evm.world().balance(SPONSOR) == ACCOUNT_BALANCE)
+    core::assert(evm.world().balance(COINBASE) == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == key)
+}
+
+fn check_reverted(_ trace: Trace, code_frame: usize, _ expected: MemSpan) {
+    let left = 2 * code_frame + 1
+    core::assert(!trace.call(left).enter)
+    core::assert(trace.call(left).status == ERR_REVERT)
+    core::assert(same_bytes(trace.call_data(left), expected))
+}
+
+fn check_invalid_with(_ profile: ref PqWalletProfile, _ b: FrameTxBuilder, accepted_key: Option<u256>, _ expected: MemSpan) {
+    var trace = Trace::new(steps: false, calls: true)
+    let wallet = ref profile.wallet
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    let rc = send(mut evm, b, accepted_key, mut trace)
+    core::assert(rc.invalid == INVALID_VERIFY_FRAME)
+    check_unchanged(evm, rc, PK1)
+    core::assert(trace.call_count() == 2)
+    core::assert(trace.call(0).enter && trace.call(0).kind == 0xfa && trace.call(0).from == ENTRY_POINT)
+    check_reverted(trace, code_frame: 0, expected)
+}
+
+fn self_paid(_ profile: ref PqWalletProfile) {
+    let wallet = ref profile.wallet
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    let rc = send(mut evm, build_t1(nonce: 0, proof_key: PK1, new_key: PK2), accepted_key: Option::Some(PK1), mut trace)
+    check_paid(evm, rc, payer: ACCOUNT, gas_used: calldata_floor(7_902))
+    core::assert(rc.gas_used == 517_728)
+    core::assert(rc.frame_receipts.len() == 3)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[0].execution_gas == OWNER_PROOF_LIMIT)
+    core::assert(rc.frame_receipts[1].execution_gas == profile.self_paid_verify_gas)
+    core::assert(rc.frame_receipts[2].execution_gas == profile.rotate_gas)
+    core::assert(rc.frame_receipts[0].state_gas == 0)
+    core::assert(rc.frame_receipts[1].state_gas == 0)
+    core::assert(rc.frame_receipts[2].state_gas == 0)
+    core::assert(evm.world().nonce(ACCOUNT) == 1)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK2)
+    core::assert(evm.world().balance(SPONSOR) == ACCOUNT_BALANCE)
+    core::assert(evm.world().nonce(SPONSOR) == 0)
+    core::assert(trace.call_count() == 4)
+    core::assert(trace.call(0).enter && trace.call(0).kind == 0xfa && trace.call(0).from == ENTRY_POINT)
+    core::assert(trace.call(0).to == ACCOUNT)
+    core::assert(trace.call(1).status == OK && trace.call_data(1).len() == 0)
+    core::assert(trace.call(1).gas == VERIFY_LIMIT - profile.self_paid_verify_gas)
+    core::assert(trace.call(2).enter && trace.call(2).kind == 0xf1 && trace.call(2).from == ACCOUNT)
+    core::assert(trace.call(3).status == OK && trace.call_data(3).len() == 0)
+    core::assert(trace.call(3).gas == SENDER_LIMIT - profile.rotate_gas)
+}
+
+fn sponsored(_ profile: ref PqWalletProfile) {
+    let wallet = ref profile.wallet
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    let rc = send(mut evm, build_t2(swapped: false), accepted_key: Option::Some(PK1), mut trace)
+    check_paid(evm, rc, payer: SPONSOR, gas_used: calldata_floor(8_095))
+    core::assert(rc.gas_used == 530_080)
+    core::assert(rc.frame_receipts.len() == 5)
+    for i in 0..5 {
+        core::assert(rc.frame_receipts[i].status == FRAME_STATUS_SUCCESS)
+        core::assert(rc.frame_receipts[i].state_gas == 0)
+    }
+    core::assert(rc.frame_receipts[0].execution_gas == OWNER_PROOF_LIMIT)
+    core::assert(rc.frame_receipts[1].execution_gas == SPONSOR_PROOF_LIMIT)
+    core::assert(rc.frame_receipts[2].execution_gas == profile.sponsored_verify_gas)
+    core::assert(rc.frame_receipts[3].execution_gas == SPONSOR_DEFAULT_CODE_GAS)
+    core::assert(rc.frame_receipts[4].execution_gas == profile.rotate_gas)
+    // The account pays nothing; the sponsor pays; the account's nonce moved when payment was approved.
+    core::assert(evm.world().balance(ACCOUNT) == ACCOUNT_BALANCE)
+    core::assert(evm.world().nonce(ACCOUNT) == 1)
+    core::assert(evm.world().nonce(SPONSOR) == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK2)
+    // Two frames run code (frames 2 and 4); the proof frames and the default code do not.
+    core::assert(trace.call_count() == 4)
+    core::assert(trace.call(0).enter && trace.call(0).kind == 0xfa && trace.call(0).from == ENTRY_POINT)
+    core::assert(trace.call(1).status == OK && trace.call_data(1).len() == 0)
+    core::assert(trace.call(1).gas == VERIFY_LIMIT - profile.sponsored_verify_gas)
+    core::assert(trace.call(2).enter && trace.call(2).kind == 0xf1 && trace.call(2).from == ACCOUNT)
+    core::assert(trace.call(3).status == OK && trace.call(3).gas == SENDER_LIMIT - profile.rotate_gas)
+}
+
+fn run_draft_sponsored(_ profile: ref PqWalletProfile) -> (Evm, Receipt, Trace) {
+    let draft = ref profile.draft
+    var evm = Evm::new(world_with(draft.span(), 0), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    let rc = send(mut evm, build_t2_draft(draft_has_selector: profile.draft_has_selector), accepted_key: Option::None, mut trace)
+    (evm, rc, trace)
+}
+
+fn draft_cannot_be_sponsored(_ profile: ref PqWalletProfile) {
+    let (evm, rc, trace) = run_draft_sponsored(profile)
+    core::assert(rc.invalid == INVALID_VERIFY_FRAME)
+    check_unchanged(evm, rc, 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 1) == 0)
+    core::assert(evm.world().balance(SPONSOR) == ACCOUNT_BALANCE)
+    core::assert(trace.call_count() == 2)
+    core::assert(trace.call(0).enter && trace.call(0).kind == 0xfa && trace.call(0).from == ENTRY_POINT)
+    // The refused APPROVE: a revert with no data that keeps the gas the frame did not use.
+    core::assert(trace.call(1).status == ERR_REVERT && trace.call_data(1).len() == 0)
+    core::assert(trace.call(1).gas == VERIFY_LIMIT - profile.draft_verify_gas)
+}
+
+fn wallet_is_sponsored_where_the_draft_fails(_ profile: ref PqWalletProfile) {
+    let wallet = ref profile.wallet
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    let rc = send(mut evm, build_t2(swapped: false), accepted_key: Option::Some(PK1), mut trace)
+    let (draft_evm, draft_rc, _draft_trace) = run_draft_sponsored(profile)
+    core::assert(rc.invalid == VALID && rc.payer == Option::Some(SPONSOR))
+    core::assert(draft_rc.invalid == INVALID_VERIFY_FRAME && draft_rc.payer.is_none())
+    core::assert(draft_evm.world().nonce(ACCOUNT) == 0)
+    core::assert(evm.world().nonce(ACCOUNT) == 1)
+}
+
+fn validate_in_a_sender_frame(_ profile: ref PqWalletProfile) {
+    let wallet = ref profile.wallet
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    var b = build_t1(nonce: 0, proof_key: PK1, new_key: PK2)
+    let _ = b.sender(target: Option::None, limit: EXTRA_LIMIT, state_limit: 0, value: 0, data: validate_data())
+    let rc = send(mut evm, b, accepted_key: Option::Some(PK1), mut trace)
+    check_paid(evm, rc, payer: ACCOUNT, gas_used: calldata_floor(7_917))
+    core::assert(rc.frame_receipts.len() == 4)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[3].status == FRAME_STATUS_FAILURE)
+    core::assert(rc.frame_receipts[3].execution_gas == profile.not_in_frame_gas)
+    core::assert(rc.frame_receipts[3].state_gas == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK2)
+    core::assert(trace.call_count() == 6)
+    core::assert(trace.call(4).enter && trace.call(4).kind == 0xf1 && trace.call(4).from == ACCOUNT)
+    check_reverted(trace, code_frame: 2, not_in_frame().span())
+}
+
+fn validate_in_a_default_frame(_ profile: ref PqWalletProfile) {
+    let wallet = ref profile.wallet
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    var b = build_t1(nonce: 0, proof_key: PK1, new_key: PK2)
+    let _ = b.default_frame(target: Option::Some(ACCOUNT), flags: 0, limit: EXTRA_LIMIT, state_limit: 0, data: validate_data())
+    let rc = send(mut evm, b, accepted_key: Option::Some(PK1), mut trace)
+    check_paid(evm, rc, payer: ACCOUNT, gas_used: calldata_floor(7_937))
+    core::assert(rc.frame_receipts.len() == 4)
+    core::assert(rc.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[1].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[3].status == FRAME_STATUS_FAILURE)
+    core::assert(rc.frame_receipts[3].execution_gas == profile.wrong_mode_gas)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK2)
+    core::assert(trace.call_count() == 6)
+    core::assert(trace.call(4).enter && trace.call(4).kind == 0xf1 && trace.call(4).from == ENTRY_POINT)
+    check_reverted(trace, code_frame: 2, wrong_mode(1, 0).span())
+}
+
+fn rotate_from_another_caller(_ profile: ref PqWalletProfile) {
+    let wallet = ref profile.wallet
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    var b = build_t1(nonce: 0, proof_key: PK1, new_key: PK2)
+    let _ = b.default_frame(target: Option::Some(ACCOUNT), flags: 0, limit: EXTRA_LIMIT, state_limit: 0, data: rotate_data(PK1))
+    let rc = send(mut evm, b, accepted_key: Option::Some(PK1), mut trace)
+    check_paid(evm, rc, payer: ACCOUNT, gas_used: calldata_floor(7_970))
+    core::assert(rc.frame_receipts.len() == 4)
+    core::assert(rc.frame_receipts[2].status == FRAME_STATUS_SUCCESS)
+    core::assert(rc.frame_receipts[3].status == FRAME_STATUS_FAILURE)
+    core::assert(rc.frame_receipts[3].execution_gas == profile.not_self_call_gas)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK2)
+    check_reverted(trace, code_frame: 2, not_self_call().span())
+}
+
+fn shapes_a(_ profile: ref PqWalletProfile) {
+    var b = new_builder(0)
+    let _ = owner_proof(mut b, key: PK1)
+    let _ = verify_account(mut b, flags: 2)
+    let _ = sender_rotate(mut b, key: PK2)
+    check_invalid_with(profile, b, accepted_key: Option::Some(PK1), shape_mismatch().span())
+}
+
+fn shapes_b(_ profile: ref PqWalletProfile) {
+    var b = new_builder(0)
+    let _ = owner_proof(mut b, key: PK1)
+    let _ = verify_account(mut b, flags: 3)
+    let _ = verify_sponsor(mut b, flags: 1)
+    let _ = sender_rotate(mut b, key: PK2)
+    check_invalid_with(profile, b, accepted_key: Option::Some(PK1), shape_mismatch().span())
+}
+
+fn shapes_c(_ profile: ref PqWalletProfile) {
+    var b = new_builder(0)
+    let _ = owner_proof(mut b, key: PK1)
+    let _ = verify_account(mut b, flags: 2)
+    let _ = verify_sponsor(mut b, flags: 0)
+    let _ = sender_rotate(mut b, key: PK2)
+    check_invalid_with(profile, b, accepted_key: Option::Some(PK1), shape_mismatch().span())
+}
+
+fn shapes_d(_ profile: ref PqWalletProfile) {
+    var b = new_builder(0)
+    let _ = owner_proof(mut b, key: PK1)
+    let _ = verify_account(mut b, flags: 0)
+    let _ = sender_rotate(mut b, key: PK2)
+    check_invalid_with(profile, b, accepted_key: Option::Some(PK1), shape_mismatch().span())
+}
+
+fn rejects_a(_ profile: ref PqWalletProfile) {
+    var b = new_builder(0)
+    let _ = verify_account(mut b, flags: 3)
+    let _ = sender_rotate(mut b, key: PK2)
+    check_invalid_with(profile, b, accepted_key: Option::None, rejected(3, 0).span())
+}
+
+fn rejects_b(_ profile: ref PqWalletProfile) {
+    var b = new_builder(0)
+    let secp = sponsor_proof(mut b)
+    let _ = verify_account(mut b, flags: 2)
+    let _ = verify_sponsor(mut b, flags: 1)
+    let _ = sender_rotate(mut b, key: PK2)
+    b.sign_secp256k1_priv1(index: secp)
+    check_invalid_with(profile, b, accepted_key: Option::None, rejected(2, 0).span())
+}
+
+fn rejects_another_key(_ profile: ref PqWalletProfile) {
+    check_invalid_with(profile, build_t1(nonce: 0, proof_key: PK2, new_key: PK2), accepted_key: Option::Some(PK2),
+                       rejected(3, 0).span())
+}
+
+fn rejects_another_verifier(_ profile: ref PqWalletProfile) {
+    var b = new_builder(0)
+    let secp = sponsor_proof(mut b)
+    let _ = verify_account(mut b, flags: 3)
+    let _ = sender_rotate(mut b, key: PK2)
+    b.sign_secp256k1_priv1(index: secp)
+    check_invalid_with(profile, b, accepted_key: Option::None, rejected(3, 0).span())
+}
+
+fn proof_the_stand_in_rejects(_ profile: ref PqWalletProfile) {
+    let wallet = ref profile.wallet
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    let rc = send(mut evm, build_t1(nonce: 0, proof_key: PK1, new_key: PK2), accepted_key: Option::None, mut trace)
+    core::assert(rc.invalid == INVALID_CLAIM)
+    check_unchanged(evm, rc, PK1)
+    core::assert(trace.call_count() == 0)
+}
+
+fn ordinary_call(_ profile: ref PqWalletProfile) {
+    let wallet = ref profile.wallet
+    var evm = Evm::new(caller_world(wallet.span()), Config::hegota_devnet_0())
+    let validate_call = validate_data()
+    let first = call_account(mut evm, nonce: 0, validate_call.span())
+    core::assert(first.invalid == VALID && first.status == ERR_REVERT)
+    core::assert(same_bytes(first.output.span(), not_in_frame().span()))
+    core::assert(first.gas_used == profile.ordinary_validate_gas_used)
+    let rotate_call = rotate_data(PK2)
+    let second = call_account(mut evm, nonce: 1, rotate_call.span())
+    core::assert(second.invalid == VALID && second.status == ERR_REVERT)
+    core::assert(same_bytes(second.output.span(), not_self_call().span()))
+    core::assert(second.gas_used == 17_304)
+    core::assert(evm.world().nonce(CALLER) == 2)
+    core::assert(evm.world().balance(CALLER) == CALLER_BALANCE - (profile.ordinary_validate_gas_used + 17_304) as u256 * BASE_FEE)
+    core::assert(evm.world().nonce(ACCOUNT) == 0)
+    core::assert(evm.world().balance(ACCOUNT) == ACCOUNT_BALANCE)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK1)
+}
+
+fn other_calls(_ profile: ref PqWalletProfile) {
+    let Option::Some(ref gas) = profile.dispatch else { core::panic() }
+    let wallet = ref profile.wallet
+    var evm = Evm::new(caller_world(wallet.span()), Config::hegota_devnet_0())
+    let nothing = MemBuffer::empty()
+    let first = call_account(mut evm, nonce: 0, nothing.span())
+    core::assert(first.invalid == VALID && first.status == ERR_REVERT)
+    core::assert(same_bytes(first.output.span(), no_selector_matched().span()))
+    core::assert(first.gas_used == gas.empty_call_gas_used)
+    let unknown = decode_hex("0xdeadbeef").unwrap()
+    let second = call_account(mut evm, nonce: 1, unknown.span())
+    core::assert(second.invalid == VALID && second.status == ERR_REVERT)
+    core::assert(same_bytes(second.output.span(), no_selector_matched().span()))
+    core::assert(second.gas_used == gas.unknown_selector_gas_used)
+    let bare = decode_hex("0x5858d7c2").unwrap()
+    let third = call_account(mut evm, nonce: 2, bare.span())
+    core::assert(third.invalid == VALID && third.status == ERR_REVERT)
+    core::assert(same_bytes(third.output.span(), abi_input_truncated().span()))
+    core::assert(third.gas_used == gas.truncated_rotate_gas_used)
+    core::assert(evm.world().nonce(CALLER) == 3)
+    core::assert(evm.world().balance(CALLER) == CALLER_BALANCE - (gas.empty_call_gas_used + gas.unknown_selector_gas_used + gas.truncated_rotate_gas_used) as u256 * BASE_FEE)
+    core::assert(evm.world().nonce(ACCOUNT) == 0)
+    core::assert(evm.world().balance(ACCOUNT) == ACCOUNT_BALANCE)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK1)
+}
+
+fn draft_burns_the_gas_limit(_ profile: ref PqWalletProfile) {
+    let draft = ref profile.draft
+    var evm = Evm::new(caller_world(draft.span()), Config::hegota_devnet_0())
+    let validate_call = validate_data()
+    let first = call_account(mut evm, nonce: 0, validate_call.span())
+    core::assert(first.invalid == VALID && first.status == ERR_UNAVAILABLE)
+    core::assert(first.gas_used == CALL_GAS_LIMIT)
+    core::assert(evm.world().balance(CALLER) == CALLER_BALANCE - CALL_GAS_LIMIT as u256 * BASE_FEE)
+}
+
+fn proof_frame_order(_ profile: ref PqWalletProfile) {
+    let wallet = ref profile.wallet
+    var evm1 = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace1 = Trace::new(steps: false, calls: true)
+    let rc1 = send(mut evm1, build_t2(swapped: false), accepted_key: Option::Some(PK1), mut trace1)
+    var evm2 = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace2 = Trace::new(steps: false, calls: true)
+    let rc2 = send(mut evm2, build_t2(swapped: true), accepted_key: Option::Some(PK1), mut trace2)
+    core::assert(rc1.invalid == VALID && rc2.invalid == VALID)
+    core::assert(rc1.payer == rc2.payer && rc2.payer == Option::Some(SPONSOR))
+    core::assert(rc1.frame_receipts.len() == 5 && rc2.frame_receipts.len() == 5)
+    for i in 2..5 {
+        core::assert(rc1.frame_receipts[i].status == rc2.frame_receipts[i].status)
+        core::assert(rc1.frame_receipts[i].execution_gas == rc2.frame_receipts[i].execution_gas)
+    }
+    // The proof frames exchange their places and their (full-limit) gas.
+    core::assert(rc2.frame_receipts[0].execution_gas == SPONSOR_PROOF_LIMIT)
+    core::assert(rc2.frame_receipts[1].execution_gas == OWNER_PROOF_LIMIT)
+    core::assert(rc1.gas_used == rc2.gas_used)
+    core::assert(evm1.world().nonce(ACCOUNT) == evm2.world().nonce(ACCOUNT))
+    core::assert(evm1.world().storage_load(ACCOUNT, 0) == evm2.world().storage_load(ACCOUNT, 0))
+    core::assert(evm1.world().balance(ACCOUNT) == evm2.world().balance(ACCOUNT))
+    core::assert(evm1.world().balance(SPONSOR) == evm2.world().balance(SPONSOR))
+    core::assert(evm1.world().balance(COINBASE) == evm2.world().balance(COINBASE))
+}
+
+fn rotation_for_the_next_transaction(_ profile: ref PqWalletProfile) {
+    let wallet = ref profile.wallet
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    let first = send(mut evm, build_t1(nonce: 0, proof_key: PK1, new_key: PK2), accepted_key: Option::Some(PK1), mut trace)
+    core::assert(first.invalid == VALID)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK2)
+    core::assert(evm.world().nonce(ACCOUNT) == 1)
+
+    var trace_old = Trace::new(steps: false, calls: true)
+    let stale = send(mut evm, build_t1(nonce: 1, proof_key: PK1, new_key: PK1), accepted_key: Option::Some(PK1), mut trace_old)
+    core::assert(stale.invalid == INVALID_VERIFY_FRAME)
+    core::assert(stale.payer.is_none() && stale.frame_receipts.len() == 0)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK2)
+    core::assert(evm.world().nonce(ACCOUNT) == 1)
+    core::assert(trace_old.call_count() == 2)
+    check_reverted(trace_old, code_frame: 0, rejected(3, 0).span())
+
+    var trace_new = Trace::new(steps: false, calls: true)
+    let current = send(mut evm, build_t1(nonce: 1, proof_key: PK2, new_key: PK1), accepted_key: Option::Some(PK2), mut trace_new)
+    core::assert(current.invalid == VALID && current.payer == Option::Some(ACCOUNT))
+    core::assert(current.frame_receipts[1].execution_gas == profile.self_paid_verify_gas)
+    core::assert(current.frame_receipts[2].execution_gas == profile.rotate_gas)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK1)
+    core::assert(evm.world().nonce(ACCOUNT) == 2)
+}
+
+#[test]
+fn fe_wallet_self_paid_transaction_is_approved_by_the_account() { self_paid(fe_profile()) }
+
+#[test]
+fn fe_wallet_sponsored_transaction_is_paid_by_the_sponsor() { sponsored(fe_profile()) }
+
+#[test]
+fn fe_draft_account_cannot_be_sponsored() { draft_cannot_be_sponsored(fe_profile()) }
+
+#[test]
+fn fe_wallet_is_sponsored_where_the_draft_account_fails() { wallet_is_sponsored_where_the_draft_fails(fe_profile()) }
+
+#[test]
+fn fe_wallet_validate_in_a_sender_frame_reverts_not_in_frame() { validate_in_a_sender_frame(fe_profile()) }
+
+#[test]
+fn fe_wallet_validate_in_a_default_frame_reverts_wrong_mode() { validate_in_a_default_frame(fe_profile()) }
+
+#[test]
+fn fe_wallet_rotate_from_another_caller_reverts_not_self_call() { rotate_from_another_caller(fe_profile()) }
+
+#[test]
+fn fe_wallet_refuses_a_frame_list_outside_its_shapes_a() { shapes_a(fe_profile()) }
+
+#[test]
+fn fe_wallet_refuses_a_frame_list_outside_its_shapes_b() { shapes_b(fe_profile()) }
+
+#[test]
+fn fe_wallet_refuses_a_frame_list_outside_its_shapes_c() { shapes_c(fe_profile()) }
+
+#[test]
+fn fe_wallet_refuses_a_frame_list_outside_its_shapes_d() { shapes_d(fe_profile()) }
+
+#[test]
+fn fe_wallet_rejects_a_missing_owner_proof_a_self_paid() { rejects_a(fe_profile()) }
+
+#[test]
+fn fe_wallet_rejects_a_missing_owner_proof_b_sponsored() { rejects_b(fe_profile()) }
+
+#[test]
+fn fe_wallet_rejects_a_proof_of_another_key() { rejects_another_key(fe_profile()) }
+
+#[test]
+fn fe_wallet_rejects_a_claim_by_another_verifier() { rejects_another_verifier(fe_profile()) }
+
+#[test]
+fn fe_wallet_transaction_with_a_proof_the_stand_in_rejects_is_invalid() { proof_the_stand_in_rejects(fe_profile()) }
+
+#[test]
+fn fe_wallet_ordinary_call_reverts_cheaply() { ordinary_call(fe_profile()) }
+
+#[test]
+fn fe_draft_account_burns_the_whole_gas_limit_in_an_ordinary_call() { draft_burns_the_gas_limit(fe_profile()) }
+
+#[test]
+fn fe_wallet_proof_frame_order_does_not_matter() { proof_frame_order(fe_profile()) }
+
+#[test]
+fn fe_wallet_rotation_replaces_the_key_for_the_next_transaction() { rotation_for_the_next_transaction(fe_profile()) }
+
+#[test]
+fn solc_wallet_self_paid_transaction_is_approved_by_the_account() { self_paid(solc_profile()) }
+
+#[test]
+fn solc_wallet_sponsored_transaction_is_paid_by_the_sponsor() { sponsored(solc_profile()) }
+
+#[test]
+fn solc_draft_account_cannot_be_sponsored() { draft_cannot_be_sponsored(solc_profile()) }
+
+#[test]
+fn solc_wallet_is_sponsored_where_the_draft_account_fails() { wallet_is_sponsored_where_the_draft_fails(solc_profile()) }
+
+#[test]
+fn solc_wallet_validate_in_a_sender_frame_reverts_not_in_frame() { validate_in_a_sender_frame(solc_profile()) }
+
+#[test]
+fn solc_wallet_validate_in_a_default_frame_reverts_wrong_mode() { validate_in_a_default_frame(solc_profile()) }
+
+#[test]
+fn solc_wallet_rotate_from_another_caller_reverts_not_self_call() { rotate_from_another_caller(solc_profile()) }
+
+#[test]
+fn solc_wallet_refuses_a_frame_list_outside_its_shapes_a() { shapes_a(solc_profile()) }
+
+#[test]
+fn solc_wallet_refuses_a_frame_list_outside_its_shapes_b() { shapes_b(solc_profile()) }
+
+#[test]
+fn solc_wallet_refuses_a_frame_list_outside_its_shapes_c() { shapes_c(solc_profile()) }
+
+#[test]
+fn solc_wallet_refuses_a_frame_list_outside_its_shapes_d() { shapes_d(solc_profile()) }
+
+#[test]
+fn solc_wallet_rejects_a_missing_owner_proof_a_self_paid() { rejects_a(solc_profile()) }
+
+#[test]
+fn solc_wallet_rejects_a_missing_owner_proof_b_sponsored() { rejects_b(solc_profile()) }
+
+#[test]
+fn solc_wallet_rejects_a_proof_of_another_key() { rejects_another_key(solc_profile()) }
+
+#[test]
+fn solc_wallet_rejects_a_claim_by_another_verifier() { rejects_another_verifier(solc_profile()) }
+
+#[test]
+fn solc_wallet_transaction_with_a_proof_the_stand_in_rejects_is_invalid() { proof_the_stand_in_rejects(solc_profile()) }
+
+#[test]
+fn solc_wallet_ordinary_call_reverts_cheaply() { ordinary_call(solc_profile()) }
+
+#[test]
+fn solc_draft_account_burns_the_whole_gas_limit_in_an_ordinary_call() { draft_burns_the_gas_limit(solc_profile()) }
+
+#[test]
+fn solc_wallet_proof_frame_order_does_not_matter() { proof_frame_order(solc_profile()) }
+
+#[test]
+fn solc_wallet_rotation_replaces_the_key_for_the_next_transaction() { rotation_for_the_next_transaction(solc_profile()) }
+
+#[test]
+fn idiomatic_wallet_self_paid_transaction_is_approved_by_the_account() { self_paid(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_sponsored_transaction_is_paid_by_the_sponsor() { sponsored(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_draft_account_cannot_be_sponsored() { draft_cannot_be_sponsored(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_is_sponsored_where_the_draft_account_fails() { wallet_is_sponsored_where_the_draft_fails(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_validate_in_a_sender_frame_reverts_not_in_frame() { validate_in_a_sender_frame(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_validate_in_a_default_frame_reverts_wrong_mode() { validate_in_a_default_frame(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_rotate_from_another_caller_reverts_not_self_call() { rotate_from_another_caller(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_refuses_a_frame_list_outside_its_shapes_a() { shapes_a(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_refuses_a_frame_list_outside_its_shapes_b() { shapes_b(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_refuses_a_frame_list_outside_its_shapes_c() { shapes_c(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_refuses_a_frame_list_outside_its_shapes_d() { shapes_d(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_rejects_a_missing_owner_proof_a_self_paid() { rejects_a(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_rejects_a_missing_owner_proof_b_sponsored() { rejects_b(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_rejects_a_proof_of_another_key() { rejects_another_key(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_rejects_a_claim_by_another_verifier() { rejects_another_verifier(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_transaction_with_a_proof_the_stand_in_rejects_is_invalid() { proof_the_stand_in_rejects(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_ordinary_call_reverts_cheaply() { ordinary_call(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_draft_account_burns_the_whole_gas_limit_in_an_ordinary_call() { draft_burns_the_gas_limit(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_proof_frame_order_does_not_matter() { proof_frame_order(idiomatic_profile()) }
+
+#[test]
+fn idiomatic_wallet_rotation_replaces_the_key_for_the_next_transaction() { rotation_for_the_next_transaction(idiomatic_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_self_paid_transaction_is_approved_by_the_account() { self_paid(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_sponsored_transaction_is_paid_by_the_sponsor() { sponsored(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_draft_account_cannot_be_sponsored() { draft_cannot_be_sponsored(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_is_sponsored_where_the_draft_account_fails() { wallet_is_sponsored_where_the_draft_fails(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_validate_in_a_sender_frame_reverts_not_in_frame() { validate_in_a_sender_frame(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_validate_in_a_default_frame_reverts_wrong_mode() { validate_in_a_default_frame(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_rotate_from_another_caller_reverts_not_self_call() { rotate_from_another_caller(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_refuses_a_frame_list_outside_its_shapes_a() { shapes_a(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_refuses_a_frame_list_outside_its_shapes_b() { shapes_b(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_refuses_a_frame_list_outside_its_shapes_c() { shapes_c(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_refuses_a_frame_list_outside_its_shapes_d() { shapes_d(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_rejects_a_missing_owner_proof_a_self_paid() { rejects_a(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_rejects_a_missing_owner_proof_b_sponsored() { rejects_b(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_rejects_a_proof_of_another_key() { rejects_another_key(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_rejects_a_claim_by_another_verifier() { rejects_another_verifier(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_transaction_with_a_proof_the_stand_in_rejects_is_invalid() { proof_the_stand_in_rejects(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_ordinary_call_reverts_cheaply() { ordinary_call(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_other_calls_revert_with_the_dispatcher_errors() { other_calls(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_draft_account_burns_the_whole_gas_limit_in_an_ordinary_call() { draft_burns_the_gas_limit(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_proof_frame_order_does_not_matter() { proof_frame_order(sonatina_profile()) }
+
+#[test]
+fn solcore_sonatina_wallet_rotation_replaces_the_key_for_the_next_transaction() { rotation_for_the_next_transaction(sonatina_profile()) }
+
+#[test]
+fn solcore_yul_wallet_self_paid_transaction_is_approved_by_the_account() { self_paid(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_sponsored_transaction_is_paid_by_the_sponsor() { sponsored(yul_profile()) }
+
+#[test]
+fn solcore_yul_draft_account_cannot_be_sponsored() { draft_cannot_be_sponsored(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_is_sponsored_where_the_draft_account_fails() { wallet_is_sponsored_where_the_draft_fails(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_validate_in_a_sender_frame_reverts_not_in_frame() { validate_in_a_sender_frame(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_validate_in_a_default_frame_reverts_wrong_mode() { validate_in_a_default_frame(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_rotate_from_another_caller_reverts_not_self_call() { rotate_from_another_caller(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_refuses_a_frame_list_outside_its_shapes_a() { shapes_a(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_refuses_a_frame_list_outside_its_shapes_b() { shapes_b(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_refuses_a_frame_list_outside_its_shapes_c() { shapes_c(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_refuses_a_frame_list_outside_its_shapes_d() { shapes_d(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_rejects_a_missing_owner_proof_a_self_paid() { rejects_a(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_rejects_a_missing_owner_proof_b_sponsored() { rejects_b(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_rejects_a_proof_of_another_key() { rejects_another_key(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_rejects_a_claim_by_another_verifier() { rejects_another_verifier(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_transaction_with_a_proof_the_stand_in_rejects_is_invalid() { proof_the_stand_in_rejects(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_ordinary_call_reverts_cheaply() { ordinary_call(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_other_calls_revert_with_the_dispatcher_errors() { other_calls(yul_profile()) }
+
+#[test]
+fn solcore_yul_draft_account_burns_the_whole_gas_limit_in_an_ordinary_call() { draft_burns_the_gas_limit(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_proof_frame_order_does_not_matter() { proof_frame_order(yul_profile()) }
+
+#[test]
+fn solcore_yul_wallet_rotation_replaces_the_key_for_the_next_transaction() { rotation_for_the_next_transaction(yul_profile()) }
+
+#[test]
+fn fe_wallet_artifact_matches_its_recorded_hash() {
+    let code = pq_wallet_fe()
+    core::assert(code.len() == PQ_WALLET_FE_LEN)
+    core::assert(keccak256_word(code.span()) == PQ_WALLET_FE_KECCAK256)
+}
+
+#[test]
+fn solc_wallet_artifact_matches_its_recorded_hash() {
+    let code = pq_wallet_solc()
+    core::assert(code.len() == PQ_WALLET_SOLC_LEN)
+    core::assert(keccak256_word(code.span()) == PQ_WALLET_SOLC_KECCAK256)
+    let legacy = pq_wallet_solc_legacy()
+    core::assert(legacy.len() == PQ_WALLET_SOLC_LEGACY_LEN)
+    core::assert(keccak256_word(legacy.span()) == PQ_WALLET_SOLC_LEGACY_KECCAK256)
+}
+
+#[test]
+fn solc_legacy_wallet_self_paid_and_sponsored_transactions() {
+    let wallet = pq_wallet_solc_legacy()
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    let rc = send(mut evm, build_t1(nonce: 0, proof_key: PK1, new_key: PK2), accepted_key: Option::Some(PK1), mut trace)
+    check_paid(evm, rc, payer: ACCOUNT, gas_used: calldata_floor(7_902))
+    core::assert(rc.frame_receipts.len() == 3)
+    for i in 0..3 {
+        core::assert(rc.frame_receipts[i].status == FRAME_STATUS_SUCCESS)
+    }
+    core::assert(rc.frame_receipts[1].execution_gas == 4_574)
+    core::assert(rc.frame_receipts[2].execution_gas == 10_444)
+    core::assert(evm.world().nonce(ACCOUNT) == 1)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK2)
+
+    var evm2 = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace2 = Trace::new(steps: false, calls: true)
+    let rc2 = send(mut evm2, build_t2(swapped: false), accepted_key: Option::Some(PK1), mut trace2)
+    check_paid(evm2, rc2, payer: SPONSOR, gas_used: calldata_floor(8_095))
+    core::assert(rc2.frame_receipts.len() == 5)
+    for i in 0..5 {
+        core::assert(rc2.frame_receipts[i].status == FRAME_STATUS_SUCCESS)
+    }
+    core::assert(rc2.frame_receipts[2].execution_gas == 6_110)
+    core::assert(rc2.frame_receipts[3].execution_gas == SPONSOR_DEFAULT_CODE_GAS)
+    core::assert(rc2.frame_receipts[4].execution_gas == 10_444)
+    core::assert(evm2.world().balance(ACCOUNT) == ACCOUNT_BALANCE)
+    core::assert(evm2.world().nonce(ACCOUNT) == 1)
+    core::assert(evm2.world().storage_load(ACCOUNT, 0) == PK2)
+}
+
+#[test]
+fn solc_legacy_wallet_entry_checks_and_ordinary_call() {
+    let wallet = pq_wallet_solc_legacy()
+    // Check 1 in a SENDER frame: NotInFrame, charged 382.
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    var b = build_t1(nonce: 0, proof_key: PK1, new_key: PK2)
+    let _ = b.sender(target: Option::None, limit: EXTRA_LIMIT, state_limit: 0, value: 0, data: validate_data())
+    let rc = send(mut evm, b, accepted_key: Option::Some(PK1), mut trace)
+    core::assert(rc.invalid == VALID && rc.frame_receipts.len() == 4)
+    core::assert(rc.frame_receipts[3].status == FRAME_STATUS_FAILURE)
+    core::assert(rc.frame_receipts[3].execution_gas == 382)
+    check_reverted(trace, code_frame: 2, not_in_frame().span())
+    // Ordinary calls.
+    var evm2 = Evm::new(caller_world(wallet.span()), Config::hegota_devnet_0())
+    let validate_call = validate_data()
+    let first = call_account(mut evm2, nonce: 0, validate_call.span())
+    core::assert(first.status == ERR_REVERT && same_bytes(first.output.span(), not_in_frame().span()))
+    core::assert(first.gas_used == 15_346)
+    let rotate_call = rotate_data(PK2)
+    let second = call_account(mut evm2, nonce: 1, rotate_call.span())
+    core::assert(second.status == ERR_REVERT && same_bytes(second.output.span(), not_self_call().span()))
+    core::assert(second.gas_used == 17_304)
+    core::assert(evm2.world().storage_load(ACCOUNT, 0) == PK1)
+}
+
+#[test]
+fn idiomatic_wallet_artifact_matches_its_recorded_hash() {
+    let code = pq_wallet_idiomatic()
+    core::assert(code.len() == PQ_WALLET_IDIOMATIC_LEN)
+    core::assert(keccak256_word(code.span()) == PQ_WALLET_IDIOMATIC_KECCAK256)
+    let legacy = pq_wallet_idiomatic_legacy()
+    core::assert(legacy.len() == PQ_WALLET_IDIOMATIC_LEGACY_LEN)
+    core::assert(keccak256_word(legacy.span()) == PQ_WALLET_IDIOMATIC_LEGACY_KECCAK256)
+}
+
+#[test]
+fn idiomatic_legacy_wallet_self_paid_and_sponsored_transactions() {
+    let wallet = pq_wallet_idiomatic_legacy()
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    let rc = send(mut evm, build_t1(nonce: 0, proof_key: PK1, new_key: PK2), accepted_key: Option::Some(PK1), mut trace)
+    check_paid(evm, rc, payer: ACCOUNT, gas_used: calldata_floor(7_902))
+    core::assert(rc.frame_receipts.len() == 3)
+    for i in 0..3 {
+        core::assert(rc.frame_receipts[i].status == FRAME_STATUS_SUCCESS)
+    }
+    core::assert(rc.frame_receipts[1].execution_gas == 3_466)
+    core::assert(rc.frame_receipts[2].execution_gas == 10_420)
+    core::assert(evm.world().nonce(ACCOUNT) == 1)
+    core::assert(evm.world().storage_load(ACCOUNT, 0) == PK2)
+
+    var evm2 = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace2 = Trace::new(steps: false, calls: true)
+    let rc2 = send(mut evm2, build_t2(swapped: false), accepted_key: Option::Some(PK1), mut trace2)
+    check_paid(evm2, rc2, payer: SPONSOR, gas_used: calldata_floor(8_095))
+    core::assert(rc2.frame_receipts.len() == 5)
+    for i in 0..5 {
+        core::assert(rc2.frame_receipts[i].status == FRAME_STATUS_SUCCESS)
+    }
+    core::assert(rc2.frame_receipts[2].execution_gas == 4_572)
+    core::assert(rc2.frame_receipts[3].execution_gas == SPONSOR_DEFAULT_CODE_GAS)
+    core::assert(rc2.frame_receipts[4].execution_gas == 10_420)
+    core::assert(evm2.world().balance(ACCOUNT) == ACCOUNT_BALANCE)
+    core::assert(evm2.world().nonce(ACCOUNT) == 1)
+    core::assert(evm2.world().storage_load(ACCOUNT, 0) == PK2)
+}
+
+#[test]
+fn idiomatic_legacy_wallet_entry_checks_and_ordinary_call() {
+    let wallet = pq_wallet_idiomatic_legacy()
+    // Check 1 in a SENDER frame: NotInFrame, charged 306.
+    var evm = Evm::new(world_with(wallet.span(), PK1), Config::hegota_devnet_0())
+    var trace = Trace::new(steps: false, calls: true)
+    var b = build_t1(nonce: 0, proof_key: PK1, new_key: PK2)
+    let _ = b.sender(target: Option::None, limit: EXTRA_LIMIT, state_limit: 0, value: 0, data: validate_data())
+    let rc = send(mut evm, b, accepted_key: Option::Some(PK1), mut trace)
+    core::assert(rc.invalid == VALID && rc.frame_receipts.len() == 4)
+    core::assert(rc.frame_receipts[3].status == FRAME_STATUS_FAILURE)
+    core::assert(rc.frame_receipts[3].execution_gas == 306)
+    check_reverted(trace, code_frame: 2, not_in_frame().span())
+    // Ordinary calls.
+    var evm2 = Evm::new(caller_world(wallet.span()), Config::hegota_devnet_0())
+    let validate_call = validate_data()
+    let first = call_account(mut evm2, nonce: 0, validate_call.span())
+    core::assert(first.status == ERR_REVERT && same_bytes(first.output.span(), not_in_frame().span()))
+    core::assert(first.gas_used == 15_270)
+    let rotate_call = rotate_data(PK2)
+    let second = call_account(mut evm2, nonce: 1, rotate_call.span())
+    core::assert(second.status == ERR_REVERT && same_bytes(second.output.span(), not_self_call().span()))
+    core::assert(second.gas_used == 17_304)
+    core::assert(evm2.world().storage_load(ACCOUNT, 0) == PK1)
+}
+
+#[test]
+fn solcore_wallet_artifacts_match_their_recorded_hashes() {
+    let sonatina = pq_wallet_sonatina()
+    core::assert(sonatina.len() == PQ_WALLET_SONATINA_LEN)
+    core::assert(keccak256_word(sonatina.span()) == PQ_WALLET_SONATINA_KECCAK256)
+    let yul = pq_wallet_yul()
+    core::assert(yul.len() == PQ_WALLET_YUL_LEN)
+    core::assert(keccak256_word(yul.span()) == PQ_WALLET_YUL_KECCAK256)
+    let draft_sonatina = solcore_frame_account_sonatina()
+    core::assert(draft_sonatina.len() == SOLCORE_FRAME_ACCOUNT_SONATINA_LEN)
+    core::assert(keccak256_word(draft_sonatina.span()) == SOLCORE_FRAME_ACCOUNT_SONATINA_KECCAK256)
+    let draft_yul = solcore_frame_account_yul()
+    core::assert(draft_yul.len() == SOLCORE_FRAME_ACCOUNT_YUL_LEN)
+    core::assert(keccak256_word(draft_yul.span()) == SOLCORE_FRAME_ACCOUNT_YUL_KECCAK256)
+}
