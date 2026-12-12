@@ -4,7 +4,7 @@
 use core::Option
 use ingot::constants::MAX_U256
 use ingot::frame::{
-    EXPIRY_VERIFIER, FRAME_TX_TYPE, LEANSPHINCS_VERIFIER, NONCE_MANAGER, P256_VERIFIER,
+    EXPIRY_VERIFIER, FRAME_TX_TYPE, LEANSPHINCS_VERIFIER, NONCE_MANAGER,
     RECENT_ROOT_ADDRESS, SECP256K1_VERIFIER,
 }
 
@@ -177,9 +177,9 @@ pub trait Rules {
     // is empty unless KEYED_NONCES), opcodes 0xaa and 0xb0..0xb4, pure context, PROOF frames
     // and protocol verifiers.
     const FRAME_TX: bool = false
-    // EIP-8141: the length in bytes of a leanSPHINCS signature, which the verifier at 0x81a3
-    // checks. The parameters of the scheme are not final.
-    const LEANSPHINCS_SIGNATURE_LENGTH: usize = 0
+    // EIP-8141: the length in bytes of a leanSPHINCS proof (`pk || signature`), which the
+    // verifier at 0x81a3 checks.
+    const LEANSPHINCS_PROOF_LENGTH: usize = 0
     // EIP-8141: the gas the verifier at 0x81a3 needs, and its proof frame must give.
     const LEANSPHINCS_VERIFICATION_GAS: u64 = 0
     // EIP-8298: deferred SETCODEFROM at opcode 0xa7, pending code map and BAL adopted code hashes.
@@ -225,7 +225,7 @@ pub trait Rules {
 pub trait Proposal {
     const EIP: u16
     const FRAME_TX: bool = false
-    const LEANSPHINCS_SIGNATURE_LENGTH: usize = 0
+    const LEANSPHINCS_PROOF_LENGTH: usize = 0
     const LEANSPHINCS_VERIFICATION_GAS: u64 = 0
     const SETCODEFROM: bool = false
     const SETSELFDELEGATE: bool = false
@@ -308,8 +308,8 @@ impl<P: Proposal, R: Rules> Rules for With<P, R> {
 
     const FRAME_TX: bool = P::FRAME_TX || R::FRAME_TX
     // The merged value is zero or equal to one of the inputs, so it fits their type.
-    const LEANSPHINCS_SIGNATURE_LENGTH: usize =
-        merge_value(P::LEANSPHINCS_SIGNATURE_LENGTH as u256, R::LEANSPHINCS_SIGNATURE_LENGTH as u256).downcast_truncate()
+    const LEANSPHINCS_PROOF_LENGTH: usize =
+        merge_value(P::LEANSPHINCS_PROOF_LENGTH as u256, R::LEANSPHINCS_PROOF_LENGTH as u256).downcast_truncate()
     const LEANSPHINCS_VERIFICATION_GAS: u64 =
         merge_value(P::LEANSPHINCS_VERIFICATION_GAS as u256, R::LEANSPHINCS_VERIFICATION_GAS as u256).downcast_truncate()
     const SETCODEFROM: bool = P::SETCODEFROM || R::SETCODEFROM
@@ -347,7 +347,7 @@ pub(ingot) fn validate_proposals<R: Rules>() {
     let _ = R::REQUEST_TYPES
     let _ = R::ADDRESSES
     let _ = R::EIP_IDS
-    let _ = R::LEANSPHINCS_SIGNATURE_LENGTH
+    let _ = R::LEANSPHINCS_PROOF_LENGTH
     let _ = R::LEANSPHINCS_VERIFICATION_GAS
     let _ = R::SETSELFDELEGATE_ACCESS_GAS
     let _ = R::SETSELFDELEGATE_WRITE_GAS
@@ -355,17 +355,17 @@ pub(ingot) fn validate_proposals<R: Rules>() {
     let _ = R::PQ_BUILDER_REGISTRATION_ADDRESS
 }
 
-/// EIP-8141 at 4ac9c0fd, Constants, Protocol Verifiers, Default Code, APPROVE and Introspection.
-pub struct Eip8141At4ac9c0fd {}
-impl Proposal for Eip8141At4ac9c0fd {
+/// EIP-8141 at 2a8d5a46, Constants, Protocol Verifiers, Default Code, APPROVE and Introspection.
+pub struct Eip8141At2a8d5a46 {}
+impl Proposal for Eip8141At2a8d5a46 {
     const EIP: u16 = 8141
     const FRAME_TX: bool = true
-    const LEANSPHINCS_SIGNATURE_LENGTH: usize = 7740
-    const LEANSPHINCS_VERIFICATION_GAS: u64 = 13200
+    const LEANSPHINCS_PROOF_LENGTH: usize = 5682
+    const LEANSPHINCS_VERIFICATION_GAS: u64 = 21200
     const OPCODES: u256 = (1 << 0xaa) | (0x1f << 0xb0)
     const TRANSACTION_TYPES: u256 = 1 << (FRAME_TX_TYPE as u256)
     const ADDRESSES: ClaimSet =
-        address_claims([SECP256K1_VERIFIER, P256_VERIFIER, LEANSPHINCS_VERIFIER, EXPIRY_VERIFIER])
+        address_claims([SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER, EXPIRY_VERIFIER])
 }
 
 /// EIP-7851 at 3e077bf4, Parameters and SETSELFDELEGATE.
@@ -451,21 +451,21 @@ impl Proposal for Eip8272At5e32ce9a {
 
 /// The execution scope of hegota-devnet-0, in devnet table order.
 pub type HegotaDevnet0 =
-    With<Eip8141At4ac9c0fd,
+    With<Eip8141At2a8d5a46,
     With<Eip7851At3e077bf4,
     With<Eip8151At78597b80,
     With<Eip8483At05c188b0, AmsterdamAt<{Fork::HegotaDevnet0}>>>>>
 
 /// The draft execution scope using EIP-8298 in place of EIP-7851.
 pub type BogotaEip8298 =
-    With<Eip8141At4ac9c0fd,
+    With<Eip8141At2a8d5a46,
     With<Eip8298At43032fdb,
     With<Eip8151At78597b80,
     With<Eip8483At05c188b0, AmsterdamAt<{Fork::BogotaEip8298}>>>>>
 
 /// The hegota-devnet-0 proposals with the additions pinned by EthLib at 18c82718a.
 pub type BogotaProvisional =
-    With<Eip8141At4ac9c0fd,
+    With<Eip8141At2a8d5a46,
     With<Eip7851At3e077bf4,
     With<Eip8151At78597b80,
     With<Eip8483At05c188b0,

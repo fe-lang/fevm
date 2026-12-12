@@ -9,8 +9,8 @@ use ingot::testing::helpers::run_with_pool
 use ingot::frame::{TXPARAM_SIG_HASH, TXPARAM_TYPE}
 use ingot::frame::{FRAMEPARAM_ATOMIC_BATCH, FRAMEPARAM_RESOLVED_TARGET, FRAMEPARAM_VALUE}
 use ingot::frame::LEANSPHINCS_VERIFIER_GAS
-use ingot::frame::LEANSPHINCS_SIGNATURE_LEN
-use ingot::frame::{MAX_NONCE_SEQ, P256_N}
+use ingot::frame::LEANSPHINCS_PROOF_LEN
+use ingot::frame::MAX_NONCE_SEQ
 use core::{MemBuffer, MemVec, Option}
 use fevm_rlp::Decoder
 use keccak::Keccak256
@@ -31,14 +31,12 @@ use ingot::frame::{
     FrameReceiptHeader,
     FrameTx,
     LEANSPHINCS_VERIFIER,
-    P256_VERIFIER,
     PQ_BUILDER_REGISTRATION_ADDR,
     PQ_VALIDATOR_REGISTRATION_ADDR,
     SECP256K1_VERIFIER,
     TxFrame,
     prove_with_protocol_verifier,
     verify_leansphincs,
-    verify_p256,
     verify_secp256k1,
 }
 use ingot::gas::{ACCOUNT_WRITE, NEW_ACCOUNT, StateGas}
@@ -84,9 +82,9 @@ fn sample_frame_context(current_index: usize) -> FrameContext {
     core::assert(frames.try_push(make_proof_frame(
         target: SECP256K1_VERIFIER, key: 0x1234, message: 0, proof: [0xaa, 0xbb, 0xcc, 0xdd],
     )).is_ok())
-    // Frame 1: PROOF frame to 0x81a2 with explicit nonzero message.
+    // Frame 1: PROOF frame to ordinary address 0x81a2 with explicit nonzero message.
     core::assert(frames.try_push(make_proof_frame(
-        target: P256_VERIFIER, key: 0x5678, message: 0x9999, proof: [1, 2, 3, 4],
+        target: 0x81a2, key: 0x5678, message: 0x9999, proof: [1, 2, 3, 4],
     )).is_ok())
     // Frame 2: VERIFY frame targeting sender (None -> sender 0x1111), flags = 3 (both approvals).
     core::assert(frames.try_push(TxFrame {
@@ -733,9 +731,9 @@ fn bogota_eip8151_ecrecover_checks_signer_code_and_gas() {
 
 #[test]
 fn bogota_protocol_verifier_calls_delegations_and_native_checks() {
-    // Direct CALL to 0x81a1/0x81a2/0x81a3 halts callee (caller gets 0), even if delegated;
+    // Direct CALL to 0x81a1/0x81a3 halts callee (caller gets 0), even if delegated;
     // delegation TO a protocol verifier succeeds with empty code (caller gets 1).
-    for verifier in [SECP256K1_VERIFIER, P256_VERIFIER, LEANSPHINCS_VERIFIER] {
+    for verifier in [SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER] {
         var world = WorldState::empty()
         // Put a delegation on the verifier address itself (must be ignored by direct call).
         core::assert(world.set_code(address: verifier, code: designator(0xde1e)) == OK)
@@ -759,7 +757,26 @@ fn bogota_protocol_verifier_calls_delegations_and_native_checks() {
         tx.finish(commit: true, gas_spent: 0)
     }
 
-    // Native protocol verifier unit checks: 0x81a1, 0x81a2, 0x81a3.
+    // EIP-8141 at 2a8d5a46: 0x81a2 is no longer a protocol verifier. Direct CALL runs its code.
+    {
+        var world = WorldState::empty()
+        // Code at 0x81a2: SSTORE(0, 0x77); STOP.
+        core::assert(world.set_code(address: 0x81a2, code: [0x60 as u8, 0x77, 0x5f, 0x55, 0x00]) == OK)
+        // CALL(100000, 0x81a2, 0, 0, 0, 0, 0).
+        let code = buf_from([0x5f as u8, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x81, 0xa2, 0x62, 0x01, 0x86, 0xa0, 0xf1])
+        var tx = Transaction::new(world, sender: 0x1000, destination: 0xaa, coinbase: 0,
+                                  config: Config::hegota_devnet_0(), buffers: Buffers::new())
+        var vm = Vm::new()
+        var tracer = ()
+        vm.reset(gas: 500_000, state_gas: StateGas::new(500_000))
+        vm.run_root<HegotaDevnet0>(Program::copy_from(code.span(), len: code.len()), empty_bytes(),
+                                   default_call_env(), default_block_env(), mut tx, mut tracer, creates: false)
+        core::assert(vm.status == OK && vm.stack.len() == 1 && vm.stack[0] == 1)
+        core::assert(tx.storage_load(address: 0x81a2, slot: 0) == 0x77)
+        tx.finish(commit: true, gas_spent: 0)
+    }
+
+    // Native protocol verifier unit checks: 0x81a1 and 0x81a3 (0x81a2 is not a protocol verifier).
     var secp_proof = MemBuffer::empty()
     push_byte(mut secp_proof, 1) // v = 28 - 27 = 1
     push_word_be(mut secp_proof, 0x9242685bf161793cc25603c231bc2f568eb630ea16aa137d2664ac8038825608)
@@ -772,7 +789,7 @@ fn bogota_protocol_verifier_calls_delegations_and_native_checks() {
                                                proof: secp_proof.span(), gas: 2999))
     core::assert(!verify_secp256k1(key: secp_key + 1, message: secp_msg, proof: secp_proof.span()))
 
-    // P-256 verifier (0x81a2): valid low-s passes; high-s (n - s) is rejected.
+    // Removed P-256 verifier (0x81a2) is never accepted as a protocol verifier.
     let p256_msg: u256 = 0xecee5c5ea2fc5190cc080e82f5bf1e49cd7aaa8a3590d255f0163ff9e5756afc
     let p256_r: u256 = 0xbcb24510422611d27b32d883cc1e49c7c699f3291c93aba133e70e70473a7bd7
     let p256_s: u256 = 0x7c7f9023f0bd6745e4b9baeb0c4a80473996dba928440be18659951d75d58c64
@@ -787,20 +804,11 @@ fn bogota_protocol_verifier_calls_delegations_and_native_checks() {
     push_word_be(mut p256_proof, p256_s)
     push_word_be(mut p256_proof, p256_x)
     push_word_be(mut p256_proof, p256_y)
-    core::assert(prove_with_protocol_verifier<HegotaDevnet0>(address: P256_VERIFIER, key: p256_key, message: p256_msg,
-                                              proof: p256_proof.span(), gas: 6900))
-    core::assert(!prove_with_protocol_verifier<HegotaDevnet0>(address: P256_VERIFIER, key: p256_key, message: p256_msg,
-                                               proof: p256_proof.span(), gas: 6899))
-    // High-s rejected.
-    var p256_high_s = MemBuffer::empty()
-    push_word_be(mut p256_high_s, p256_r)
-    push_word_be(mut p256_high_s, P256_N - p256_s)
-    push_word_be(mut p256_high_s, p256_x)
-    push_word_be(mut p256_high_s, p256_y)
-    core::assert(!verify_p256(key: p256_key, message: p256_msg, proof: p256_high_s.span()))
+    core::assert(!prove_with_protocol_verifier<HegotaDevnet0>(address: 0x81a2, key: p256_key, message: p256_msg,
+                                               proof: p256_proof.span(), gas: 6900))
 
-    // leanSPHINCS verifier (0x81a3): rejects invalid 7740-byte proof even with 13200 gas.
-    let sphincs_proof = MemBuffer::new(LEANSPHINCS_SIGNATURE_LEN)
+    // leanSPHINCS verifier (0x81a3): rejects invalid 5682-byte proof even with 21200 gas.
+    let sphincs_proof = MemBuffer::new(LEANSPHINCS_PROOF_LEN)
     core::assert(!verify_leansphincs(key: 1, message: 2, proof: sphincs_proof.span()))
     core::assert(!prove_with_protocol_verifier<HegotaDevnet0>(address: LEANSPHINCS_VERIFIER, key: 1, message: 2,
                                                proof: sphincs_proof.span(), gas: LEANSPHINCS_VERIFIER_GAS))

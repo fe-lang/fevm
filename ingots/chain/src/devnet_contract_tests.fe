@@ -23,7 +23,7 @@ const BASE_FEE: u256 = 10
 const TIP: u256 = 2
 const KEY: u256 = 0x11111111111111111111111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const OTHER_KEY: u256 = 0x22222222222222222222222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-const PQ_LIMIT: u64 = 13_300
+const PQ_LIMIT: u64 = 21_300
 const SECP_LIMIT: u64 = 3_100
 const FRAME_LIMIT: u64 = 25_000
 const CALL_LIMIT: u64 = 100_000
@@ -132,7 +132,7 @@ fn send(_ evm: mut Evm, _ b: FrameTxBuilder, accepted_key: Option<u256>, _ trace
     evm.transact(request, block(), mut trace)
 }
 
-// EIP-8141 at 4ac9c0fd: with the proof present the frame floor dominates
+// EIP-8141 at 2a8d5a46: with the proof present the frame floor dominates
 // intrinsic plus execution. Every byte of each RLP-encoded frame costs 64.
 fn frame_floor(content_bytes: u64) -> u64 {
     (FRAME_TX_INTRINSIC_COST + FLOOR_GAS_PER_BYTE * (content_bytes as u128)).downcast_unchecked()
@@ -226,7 +226,7 @@ fn check_account_frames(_ artifact: ref LeanAccountArtifact, sponsored: bool, wi
     // requested scope. For scope 2, the code-free sponsor approves scope 1 on
     // its real secp256k1 claim. Payment increments only the sender's nonce.
     let frames: usize = 3 + (if sponsored { 2 } else { 0 }) + (if with_default { 1 } else { 0 })
-    let content_bytes: u64 = 7_839 + (31 + data_len) + 31
+    let content_bytes: u64 = 5_781 + (31 + data_len) + 31
         + (if sponsored { 162 + 31 } else { 0 })
         + (if with_default { 31 } else { 0 })
     let gas = frame_floor(content_bytes)
@@ -404,7 +404,7 @@ fn check_paymaster(_ artifact: ref PaymasterArtifact) {
     var accepted = Trace::new(steps: false, calls: true)
     let paid = send(mut evm, sponsored_by_paymaster(owner_claim: true), accepted_key: Option::Some(KEY), mut accepted)
     check_paid(evm, paid, payer: PAYMASTER, starting_balance: ENDOWMENT + DEPOSIT, frames: 5,
-               gas: frame_floor(content_bytes: 7_839 + 162 + 11 + 31 + 11))
+               gas: frame_floor(content_bytes: 5_781 + 162 + 11 + 31 + 11))
     core::assert(paid.frame_receipts[0].execution_gas == PQ_LIMIT && paid.frame_receipts[1].execution_gas == SECP_LIMIT)
     core::assert(paid.frame_receipts[2].execution_gas == account.verify && paid.frame_receipts[3].execution_gas == artifact.pay)
     core::assert(paid.frame_receipts[4].execution_gas == 100 + account.ordinary_execution)
@@ -677,7 +677,7 @@ fn check_migration(var _ evm: own Evm, migrator: u256, implementation: u256, _ s
     var trace = Trace::new(steps: false, calls: true)
     let paid = send(mut evm, b, accepted_key: Option::Some(KEY), mut trace)
     check_paid(evm, paid, payer: PRIV1_ADDRESS, starting_balance: before_frame, frames: 3,
-               gas: frame_floor(content_bytes: 7_839 + 31 + 31))
+               gas: frame_floor(content_bytes: 5_781 + 31 + 31))
     core::assert(paid.frame_receipts[0].execution_gas == PQ_LIMIT)
     core::assert(paid.frame_receipts[1].execution_gas == 3_000 + verify_gas)
     core::assert(paid.frame_receipts[2].execution_gas == 3_015)
