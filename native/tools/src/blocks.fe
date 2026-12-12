@@ -27,8 +27,9 @@ use ingot::conformance::{
 }
 
 // The rules of the fork `name`, as the driver's byte for them: Amsterdam's
-// for the forks whose names begin with it, Osaka's for Osaka and its BPO
-// forks; none for a fork fevm does not implement.
+// for the forks whose names begin with it, Bogota's for Bogota and its BPO
+// forks, Osaka's for Osaka and its BPO forks; none for a fork fevm does not
+// implement.
 fn rules(_ name: MemSpan) -> Option<u8> {
     if let Result::Ok(fork) = fork_selection::parse(name) {
         return Option::Some(fork.wire_byte())
@@ -36,15 +37,18 @@ fn rules(_ name: MemSpan) -> Option<u8> {
     if name.starts_with("Amsterdam") && !name.starts_with("Amsterdam+") && !name.starts_with("Amsterdam-") {
         return Option::Some(Fork::Amsterdam.wire_byte())
     }
+    if name.starts_with("Bogota") && !name.starts_with("Bogota+") && !name.starts_with("Bogota-") {
+        return Option::Some(Fork::HegotaDevnet0.wire_byte())
+    }
     if name == "BPO1" || name == "BPO2" { return Option::Some(Fork::Osaka.wire_byte()) }
     Option::None
 }
 
 /// The forks of the fixtures' network `network` with their activation
 /// timestamps, if fevm runs them all: a fork from genesis, or for
-/// `XToYAtTime15k`, X and then Y from 15,000. After an Amsterdam fork a BPO
-/// fork is Amsterdam's, so `AmsterdamToBPOIncreaseAtTime15k`'s second fork is
-/// `AmsterdamBPOIncrease`.
+/// `XToYAtTime15k`, X and then Y from 15,000. After an Amsterdam or Bogota
+/// fork a BPO fork keeps that prefix, so `AmsterdamToBPOIncreaseAtTime15k`'s
+/// second fork is `AmsterdamBPOIncrease`.
 pub fn forks(_ network: MemSpan) -> Option<MemVec<(u64, MemBuffer)>> {
     var forks: MemVec<(u64, MemBuffer)> = MemVec::new()
     let suffix: DynString = "AtTime15k"
@@ -56,6 +60,8 @@ pub fn forks(_ network: MemSpan) -> Option<MemVec<(u64, MemBuffer)>> {
             forks.push((0, MemBuffer::from_span(first)))
             if first.starts_with("Amsterdam") && second.starts_with("BPO") {
                 forks.push((15000, format!("Amsterdam", second)))
+            } else if first.starts_with("Bogota") && second.starts_with("BPO") {
+                forks.push((15000, format!("Bogota", second)))
             } else {
                 forks.push((15000, MemBuffer::from_span(second)))
             }
@@ -196,7 +202,7 @@ fn exceptions(_ reason: MemSpan) -> Option<DynString> {
     } else if reason == "undecodable.unknown_type" {
         "TransactionException.TYPE_NOT_SUPPORTED"
     } else if reason == "undecodable.malformed" {
-        "BlockException.RLP_STRUCTURES_ENCODING"
+        "BlockException.RLP_STRUCTURES_ENCODING|TransactionException.TYPE_6_INVALID_FRAME_FORMAT|TransactionException.GASPRICE_OVERFLOW|TransactionException.PRIORITY_OVERFLOW"
     } else if reason == "undecodable.invalid_signature" {
         "TransactionException.INVALID_SIGNATURE_VRS"
     } else if reason == "transaction.intrinsic_gas" {
@@ -240,6 +246,12 @@ fn exceptions(_ reason: MemSpan) -> Option<DynString> {
         "TransactionException.TYPE_4_EMPTY_AUTHORIZATION_LIST"
     } else if reason == "transaction.blob_gas" {
         "TransactionException.TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED"
+    } else if reason == "transaction.frame_count" || reason == "transaction.frame" || reason == "transaction.nonce_keys" {
+        "TransactionException.TYPE_6_INVALID_FRAME_FORMAT"
+    } else if reason == "transaction.claim" || reason == "transaction.verify_frame"
+        || reason == "transaction.sender_not_approved" || reason == "transaction.no_payer"
+    {
+        "TransactionException.TYPE_6_INVALID_FRAME_EXECUTION"
     } else if reason == "execution.request_contract_missing" {
         "BlockException.SYSTEM_CONTRACT_EMPTY"
     } else if reason == "execution.request_call_failed" {
@@ -485,6 +497,15 @@ fn forks_follow_the_network_names() {
     assert!(amsterdam[0].1 == "BPO2" && amsterdam[1].1 == "Amsterdam")
     let increase = blocks_forks("AmsterdamToBPOIncreaseAtTime15k")
     assert!(increase[0].1 == "Amsterdam" && increase[1].1 == "AmsterdamBPOIncrease")
+    let bogota = blocks_forks("Bogota")
+    assert!(bogota.len() == 1 && bogota[0].0 == 0 && bogota[0].1 == "Bogota")
+    let into_bogota = blocks_forks("AmsterdamToBogotaAtTime15k")
+    assert!(into_bogota.len() == 2 && into_bogota[0].1 == "Amsterdam")
+    assert!(into_bogota[1].0 == 15000 && into_bogota[1].1 == "Bogota")
+    let bogota_bpo = blocks_forks("BogotaToBPOIncreaseAtTime15k")
+    assert!(bogota_bpo[0].1 == "Bogota" && bogota_bpo[1].1 == "BogotaBPOIncrease")
+    let bogota_dec = blocks_forks("BogotaToBPODecreaseAtTime15k")
+    assert!(bogota_dec[0].1 == "Bogota" && bogota_dec[1].1 == "BogotaBPODecrease")
     // Forks before Osaka, and a transition without its time.
     let prague: DynString = "Prague"
     let cancun: DynString = "CancunToPragueAtTime15k"
@@ -505,6 +526,15 @@ fn exceptions_name_each_reason() {
     let funds: DynString = "TransactionException.INSUFFICIENT_ACCOUNT_FUNDS"
     assert!(shares_a_name(either.span(), names.span()) && shares_a_name(floor.span(), names.span()))
     assert!(!shares_a_name(funds.span(), names.span()))
+    let frame_reason: DynString = "transaction.frame"
+    let frame_exc: DynString = "TransactionException.TYPE_6_INVALID_FRAME_FORMAT"
+    assert!(shares_a_name(frame_exc.span(), exceptions(frame_reason.span()).unwrap().span()))
+    let claim_reason: DynString = "transaction.claim"
+    let claim_exc: DynString = "TransactionException.TYPE_6_INVALID_FRAME_EXECUTION"
+    assert!(shares_a_name(claim_exc.span(), exceptions(claim_reason.span()).unwrap().span()))
+    let malformed_reason: DynString = "undecodable.malformed"
+    let gasprice_exc: DynString = "TransactionException.GASPRICE_OVERFLOW"
+    assert!(shares_a_name(gasprice_exc.span(), exceptions(malformed_reason.span()).unwrap().span()))
     let unknown: DynString = "transaction.unknown"
     assert!(exceptions(unknown.span()).is_none())
 }
