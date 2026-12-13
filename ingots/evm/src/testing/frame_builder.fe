@@ -8,7 +8,7 @@ use core::{MemBuffer, MemSpan, MemVec, Option}
 use curves::secp256k1
 use ingot::fork::HegotaDevnet0
 use ingot::frame::{
-    FRAME_MODE_ASSERT, FRAME_MODE_DEFAULT, FRAME_MODE_PROOF, FRAME_MODE_SENDER, FRAME_MODE_VERIFY, FrameTx, LEANSPHINCS_SIGNATURE_LEN,
+    FRAME_MODE_ASSERT, FRAME_MODE_DEFAULT, FRAME_MODE_PROOF, FRAME_MODE_SENDER, FRAME_MODE_VERIFY, FrameTx, LEANSPHINCS_PROOF_LEN,
     PROOF_CLAIM_LEN, TxFrame,
 }
 
@@ -39,11 +39,11 @@ pub fn sign_secp256k1_priv1(_ hash: u256) -> MemBuffer {
     proof
 }
 
-/// A 7740-byte leanSPHINCS signature of the byte `0x5a`, the signature that tests record with
-/// `ProofVerifiers::accept_leansphincs`. It is not a signature of anything.
+/// A 5682-byte leanSPHINCS test proof of the byte `0x5a`, the proof that tests record with
+/// `ProofVerifiers::accept_leansphincs`. It is not a valid public key or signature.
 pub fn lean_sphincs_test_signature() -> MemBuffer {
-    var signature = MemBuffer::new(LEANSPHINCS_SIGNATURE_LEN)
-    for i in 0..LEANSPHINCS_SIGNATURE_LEN {
+    var signature = MemBuffer::new(LEANSPHINCS_PROOF_LEN)
+    for i in 0..LEANSPHINCS_PROOF_LEN {
         signature[i] = LEAN_SPHINCS_TEST_SIGNATURE_BYTE
     }
     signature

@@ -13,7 +13,7 @@ use ingot::testing::asm::{
 use ingot::testing::helpers::{buf_from, push_byte, push_word_be}
 use ingot::frame::{TXPARAM_CURRENT_FRAME_INDEX, TXPARAM_FRAME_COUNT, TXPARAM_SIG_HASH}
 use ingot::frame::{FRAMEPARAM_MODE, FRAMEPARAM_STATE_GAS_USED, FRAMEPARAM_STATUS}
-use ingot::frame::LEANSPHINCS_SIGNATURE_LEN
+use ingot::frame::LEANSPHINCS_PROOF_LEN
 use ingot::frame::MAX_NONCE_SEQ
 use ingot::state::EMPTY_CODE_HASH
 use ingot::frame_builder::PRIV1_ADDRESS
@@ -40,7 +40,6 @@ use ingot::frame::{
     FrameDecodeError,
     FrameTx,
     LEANSPHINCS_VERIFIER,
-    P256_VERIFIER,
     SECP256K1_VERIFIER,
     SET_DELEGATE_DATA_LENGTH,
     SET_DELEGATE_SELECTOR,
@@ -461,7 +460,7 @@ fn frame_inclusion_gas_fees_and_disbursement() {
     // Frame 2: SENDER with value 1 to explicit sender 0x1111 (does NOT pay 6000) and empty data.
     // base = 12000 + 475*3 + 6000*1 = 19425.
     // intrinsic.execution = 19425 + 4*(107 + 5) = 19425 + 448 = 19873.
-    // EIP-8141 at 4ac9c0fd: floor prices all RLP-encoded frame bytes (107 + 36 + 31 = 174)
+    // EIP-8141 at 2a8d5a46: floor prices all RLP-encoded frame bytes (107 + 36 + 31 = 174)
     // at FLOOR_GAS_PER_BYTE (64), excluding per-frame cost, value cost and blob hashes:
     // calldata_floor = 12000 + 64 * 174 = 23136.
     var frames: MemVec<TxFrame> = MemVec::new()
@@ -687,7 +686,8 @@ fn frame_tx_default_verify_code_and_protocol_verifiers() {
     core::assert(r_e.invalid == VALID && r_e.frame_receipts[1].state_gas == NEW_ACCOUNT)
     core::assert(evm_empty.world().nonce(PRIV1_ADDRESS) == 1)
 
-    // 3. P-256 protocol verifier (0x81a2) in a PROOF frame with explicit nonzero message.
+    // 3. Removed P-256 verifier address (0x81a2) behaves as an ordinary contract verifier:
+    //    codeless 0x81a2 rejects a valid P-256 signature; code deployed at 0x81a2 runs in pure context.
     let p256_msg: u256 = 0xecee5c5ea2fc5190cc080e82f5bf1e49cd7aaa8a3590d255f0163ff9e5756afc
     let p256_r: u256 = 0xbcb24510422611d27b32d883cc1e49c7c699f3291c93aba133e70e70473a7bd7
     let p256_s: u256 = 0x7c7f9023f0bd6745e4b9baeb0c4a80473996dba928440be18659951d75d58c64
@@ -703,15 +703,14 @@ fn frame_tx_default_verify_code_and_protocol_verifiers() {
     push_word_be(mut p256_proof, p256_x)
     push_word_be(mut p256_proof, p256_y)
 
-    var world_p = WorldState::empty()
-    // The contract at 0x1111 approves execution and payment.
     let approve_both: [u8; 5] = [0x60, 3, 0x5f, 0x5f, 0xaa]
+    var world_p = WorldState::empty()
     core::assert(world_p.set_code(address: 0x1111, code: approve_both) == OK)
     var evm_p = Evm::new(world_p, Config::hegota_devnet_0())
     var f_p: MemVec<TxFrame> = MemVec::new()
     core::assert(f_p.try_push(make_frame(
-        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(P256_VERIFIER),
-        execution_limit: 7_000, state_limit: 0, value: 0, // 100 + 6900
+        mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(0x81a2),
+        execution_limit: 7_000, state_limit: 0, value: 0,
         data: proof_frame_data(key: p256_key, message: p256_msg, proof: p256_proof),
     )).is_ok())
     core::assert(f_p.try_push(make_frame(
@@ -719,15 +718,23 @@ fn frame_tx_default_verify_code_and_protocol_verifiers() {
         execution_limit: 10_000, state_limit: 0, value: 0, data: MemBuffer::empty(),
     )).is_ok())
     let tx_p = make_tx(sender: 0x1111, nonce: 0, frames: f_p, max_fee: 0, max_priority: 0)
-    let r_p = run_frame_tx(mut evm_p, tx_p, base_fee: 0)
-    core::assert(r_p.invalid == VALID && r_p.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+    let r_p = run_frame_tx(mut evm_p, tx_p.try_clone().unwrap(), base_fee: 0)
+    core::assert(r_p.invalid == INVALID_CLAIM)
 
-    // 4. leanSPHINCS (0x81a3) rejects invalid all-zero proof -> INVALID_CLAIM.
+    // Deploying STOP at 0x81a2 lets the PROOF frame run it as a contract verifier (needs >= 3000 cold gas).
+    var world_p_code = WorldState::empty()
+    core::assert(world_p_code.set_code(address: 0x81a2, code: [0x00 as u8]) == OK)
+    core::assert(world_p_code.set_code(address: 0x1111, code: approve_both) == OK)
+    var evm_p_code = Evm::new(world_p_code, Config::hegota_devnet_0())
+    let r_p_code = run_frame_tx(mut evm_p_code, tx_p, base_fee: 0)
+    core::assert(r_p_code.invalid == VALID && r_p_code.frame_receipts[0].status == FRAME_STATUS_SUCCESS)
+
+    // 4. leanSPHINCS (0x81a3) rejects invalid all-zero 5682-byte proof even with 21,300 gas -> INVALID_CLAIM.
     var f_ls: MemVec<TxFrame> = MemVec::new()
     core::assert(f_ls.try_push(make_frame(
         mode: FRAME_MODE_PROOF, flags: 0, target: Option::Some(LEANSPHINCS_VERIFIER),
-        execution_limit: 20_000, state_limit: 0, value: 0,
-        data: proof_frame_data(key: 1, message: 2, proof: MemBuffer::new(LEANSPHINCS_SIGNATURE_LEN)),
+        execution_limit: 21_300, state_limit: 0, value: 0,
+        data: proof_frame_data(key: 1, message: 2, proof: MemBuffer::new(LEANSPHINCS_PROOF_LEN)),
     )).is_ok())
     core::assert(f_ls.try_push(make_frame(
         mode: FRAME_MODE_VERIFY, flags: 3, target: Option::None,
@@ -2224,7 +2231,7 @@ fn frame_tx_default_code_set_delegate_reverts_halts_and_fallthrough() {
 
 #[test]
 fn frame_tx_floor_prices_all_encoded_frame_bytes_not_blobs() {
-    // EIP-8141 at 4ac9c0fd: a SENDER frame with empty data, explicit sender target, zero limits
+    // EIP-8141 at 2a8d5a46: a SENDER frame with empty data, explicit sender target, zero limits
     // and a 32-byte value encodes to 62 bytes. The floor is 12000 + 64 * 62 = 15968, and adding
     // blob versioned hashes does not change the floor.
     let big_value: u256 = (1 as u256) << 255

@@ -2,7 +2,7 @@
 // verifiers, plus EIP-8298/EIP-8483 system contract constants.
 use core::{MemBuffer, MemSpan, MemVec, Option, Result}
 use core::ops::Ord
-use curves::{p256, secp256k1}
+use curves::secp256k1
 use fevm_precompiles::{is_precompile, leansphincs, recover_signer}
 use fevm_rlp::{Decoder, Encoder}
 use keccak::{Keccak256, keccak256_word}
@@ -36,9 +36,8 @@ pub const MAX_FRAMES: usize = 64
 pub const EXPIRY_VERIFIER: u256 = 0x81413f0cf12e9b6a49b1d0439e081c577d57ffff
 pub const EXPIRY_DATA_LEN: usize = 8
 pub const PROOF_CLAIM_LEN: usize = 64
-// EIP-8141, Protocol Verifiers: secp256k1 and secp256r1 proof sizes.
+// EIP-8141, Protocol Verifiers: secp256k1 proof size.
 pub const SECP256K1_PROOF_LEN: usize = 65
-pub const P256_PROOF_LEN: usize = 128
 // EIP-8141 at 3e077bf4, Default code set-delegate operation: keccak256("setDelegate(address)")[0..4] || delegate.
 pub const SET_DELEGATE_SELECTOR: [u8; 4] = [0xca, 0x5e, 0xb5, 0xe1]
 pub const SET_DELEGATE_DATA_LENGTH: usize = 24
@@ -97,13 +96,11 @@ pub fn nonce_keys_hash(_ keys: MemVec<u256>) -> u256 {
 
 // EIP-8141 protocol verifier addresses and gas costs.
 pub const SECP256K1_VERIFIER: u256 = 0x81a1
-pub const P256_VERIFIER: u256 = 0x81a2
 pub const LEANSPHINCS_VERIFIER: u256 = 0x81a3
 pub const SECP256K1_VERIFIER_GAS: u64 = 3000
-pub const P256_VERIFIER_GAS: u64 = 6900
 // What `HegotaDevnet0` sets, for hosts and tests; the interpreter reads the rules of its pin.
 pub const LEANSPHINCS_VERIFIER_GAS: u64 = HegotaDevnet0::LEANSPHINCS_VERIFICATION_GAS
-pub const LEANSPHINCS_SIGNATURE_LEN: usize = HegotaDevnet0::LEANSPHINCS_SIGNATURE_LENGTH
+pub const LEANSPHINCS_PROOF_LEN: usize = HegotaDevnet0::LEANSPHINCS_PROOF_LENGTH
 // EIP-8151, Modified ecRecover Behavior.
 pub(ingot) const ECRECOVER_ADDRESS: u256 = 1
 
@@ -199,13 +196,10 @@ pub const BUILDER_EXIT_REQUESTS_ADDR: u256 = BUILDER_EXIT_REQUESTS
 pub const PQ_VALIDATOR_REGISTRATION_ADDR: u256 = HegotaDevnet0::PQ_VALIDATOR_REGISTRATION_ADDRESS
 pub const PQ_BUILDER_REGISTRATION_ADDR: u256 = HegotaDevnet0::PQ_BUILDER_REGISTRATION_ADDRESS
 
-// EIP-8141, Constants: secp256r1 group order for low-s verification.
-pub(ingot) const P256_N: u256 = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
-
-/// Whether `address` is one of the three EIP-8141 protocol verifiers.
+/// Whether `address` is one of the two EIP-8141 protocol verifiers.
 pub fn is_protocol_verifier(_ address: u256) -> bool {
     let addr = address_word(address)
-    addr == SECP256K1_VERIFIER || addr == P256_VERIFIER || addr == LEANSPHINCS_VERIFIER
+    addr == SECP256K1_VERIFIER || addr == LEANSPHINCS_VERIFIER
 }
 
 /// Whether `address` is a system contract called by blocks at `F` (EIP-8298).
@@ -630,26 +624,8 @@ pub fn verify_secp256k1(key: u256, message: u256, proof: MemSpan) -> bool {
     }
 }
 
-/// Protocol verifier 0x81a2 (P-256): proof is `r || s || qx || qy` (128 bytes),
-/// `0 < r < n`, `0 < s <= n / 2`, `key == low 20 bytes of keccak256(qx || qy)`,
-/// and `p256::verify(message, r, s, qx, qy)`.
-pub fn verify_p256(key: u256, message: u256, proof: MemSpan) -> bool {
-    if proof.len() != P256_PROOF_LEN { return false }
-    let r = claim_word(proof, 0)
-    let s = claim_word(proof, 32)
-    if r == 0 || r >= P256_N || s == 0 || s > P256_N / 2 { return false }
-    let qx = claim_word(proof, 64)
-    let qy = claim_word(proof, 96)
-    var digest = Keccak256::new()
-    digest.update_word(qx, len: 32)
-    digest.update_word(qy, len: 32)
-    let owner = address_word(digest.finish_word())
-    if key != owner { return false }
-    p256::verify(hash: message, r, s, x: qx, y: qy)
-}
-
 /// One leanSPHINCS claim that a `ProofVerifiers` accepts: the key, the resolved message (the signature
-/// hash when the frame's message word is zero) and the keccak256 of the 7740-byte signature.
+/// hash when the frame's message word is zero) and the keccak256 of the 5682-byte proof.
 pub struct AcceptedClaim {
     pub key: u256,
     pub message: u256,
@@ -657,10 +633,10 @@ pub struct AcceptedClaim {
 }
 
 /// The verifier checks of protocol verifier 0x81a3 (leanSPHINCS): by default (`verify`), runs the
-/// real leanSPHINCS protocol verifier (`fevm_precompiles::leansphincs::verify`).
+/// real leanSPHINCS protocol verifier (`fevm_precompiles::leansphincs::verify_padded_word`).
 ///
-/// For scenario tests using synthetic dummy signatures, `reject_all` / `accept_leansphincs` opt into
-/// an explicit test-oracle mode that accepts only recorded `(key, message, keccak256(signature))`
+/// For scenario tests using synthetic dummy proofs, `reject_all` / `accept_leansphincs` opt into
+/// an explicit test-oracle mode that accepts only recorded `(key, message, keccak256(proof))`
 /// triples without running cryptographic verification.
 pub struct ProofVerifiers {
     oracle: bool,
@@ -687,11 +663,11 @@ impl ProofVerifiers {
         core::assert(self.accepted.try_push(entry).is_ok())
     }
 
-    /// Whether the leanSPHINCS claim `(key, message, signature)` holds: the signature has the length
+    /// Whether the leanSPHINCS claim `(key, message, signature)` holds: the proof has the length
     /// of `F`'s pin and either passes real leanSPHINCS verification (default) or matches a recorded
     /// test-oracle entry (`reject_all` / `accept_leansphincs`).
     pub fn leansphincs<F: Rules>(self, key: u256, message: u256, signature: MemSpan) -> bool {
-        if signature.len() != F::LEANSPHINCS_SIGNATURE_LENGTH { return false }
+        if signature.len() != F::LEANSPHINCS_PROOF_LENGTH { return false }
         if !self.oracle {
             return verify_leansphincs(key, message, proof: signature)
         }
@@ -704,10 +680,15 @@ impl ProofVerifiers {
     }
 }
 
-/// Protocol verifier 0x81a3 (leanSPHINCS): verifies a 7,740-byte leanSPHINCS signature of `message`
-/// under 32-byte `key` (`PK.seed[16] || PK.root[16]`).
+/// Protocol verifier 0x81a3 (leanSPHINCS): proof is `pk (36 bytes) || signature (5646 bytes)`,
+/// `key == keccak256(pk)`, and `signature` is a valid leanSPHINCS signature of `message || 0x00000000`
+/// under `pk`.
 pub fn verify_leansphincs(key: u256, message: u256, proof: MemSpan) -> bool {
-    leansphincs::verify(key, message, signature: proof)
+    if proof.len() != leansphincs::PROOF_LEN { return false }
+    let public_key = proof.slice(offset: 0, len: leansphincs::PK_LEN)
+    if key != keccak256_word(public_key) { return false }
+    let signature = proof.slice(offset: leansphincs::PK_LEN, len: leansphincs::SIGNATURE_LEN)
+    leansphincs::verify_padded_word(public_key, message, signature)
 }
 
 /// Evaluates a protocol verifier claim for `(address, key, message, proof)` given `gas`
@@ -718,17 +699,15 @@ pub fn prove_with_protocol_verifier<F: Rules>(address: u256, key: u256, message:
 }
 
 /// As `prove_with_protocol_verifier`, except that the leanSPHINCS verifier (0x81a3) holds when gas
-/// is at least the pin's `LEANSPHINCS_VERIFICATION_GAS`, the proof has its `LEANSPHINCS_SIGNATURE_LENGTH` and
+/// is at least the pin's `LEANSPHINCS_VERIFICATION_GAS`, the proof has its `LEANSPHINCS_PROOF_LENGTH` and
 /// `verifiers.leansphincs` accepts the claim.
 pub fn prove_with_protocol_verifiers<F: Rules>(verifiers: ref ProofVerifiers, address: u256, key: u256, message: u256,
                                      proof: MemSpan, gas: u64) -> bool {
     let addr = address_word(address)
     if addr == SECP256K1_VERIFIER {
         gas >= SECP256K1_VERIFIER_GAS && verify_secp256k1(key, message, proof)
-    } else if addr == P256_VERIFIER {
-        gas >= P256_VERIFIER_GAS && verify_p256(key, message, proof)
     } else if addr == LEANSPHINCS_VERIFIER {
-        gas >= F::LEANSPHINCS_VERIFICATION_GAS && proof.len() == F::LEANSPHINCS_SIGNATURE_LENGTH
+        gas >= F::LEANSPHINCS_VERIFICATION_GAS && proof.len() == F::LEANSPHINCS_PROOF_LENGTH
             && verifiers.leansphincs<F>(key, message, signature: proof)
     } else {
         false
@@ -747,7 +726,7 @@ pub fn prove_with_protocol_verifiers<F: Rules>(verifiers: ref ProofVerifiers, ad
 pub const FRAME_TX_INTRINSIC_COST: u128 = 12000
 pub const FRAME_TX_PER_FRAME_COST: u128 = 475
 pub const FRAME_TRANSFER_COST: u128 = 6000
-// EIP-8141 at 4ac9c0fd, Gas Accounting: calldata tokens, frame floor and settlement refund.
+// EIP-8141 at 2a8d5a46, Gas Accounting: calldata tokens, frame floor and settlement refund.
 const STANDARD_TOKEN_COST: u128 = 4
 pub const FLOOR_GAS_PER_BYTE: u128 = 64
 pub const FRAME_CALLDATA_FLOOR_PER_BYTE: u128 = FLOOR_GAS_PER_BYTE
@@ -1073,7 +1052,7 @@ pub fn frame_encoded_len(_ frame: TxFrame) -> usize {
     rlp_list_len(payload)
 }
 
-/// EIP-8141 at 4ac9c0fd / EIP-8250 intrinsic gas and frame floor for fork `F`.
+/// EIP-8141 at 2a8d5a46 / EIP-8250 intrinsic gas and frame floor for fork `F`.
 pub fn frame_intrinsic_gas_for<F: Rules>(_ tx: FrameTx) -> Option<FrameIntrinsicGas> {
     var transfers: u128 = 0
     var standard_tokens: u128 = 0

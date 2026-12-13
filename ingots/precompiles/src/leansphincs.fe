@@ -1,33 +1,47 @@
-// leanSPHINCS over Keccak-256 (EIP-8141@d44d2fd4 / EthLib@f0e41b61 / leanVM@f26be5b1).
+// leanSPHINCS over Keccak-256 (EIP-8141@2a8d5a46 / ethereum/lean-sphincs@e03316d).
 //
 // Zero-allocation verifier for the stateless SLH-DSA variant with WOTS+C and a
-// 3-layer hypertree (heights 8, 8, 10) over 24 FORS trees of height 10.
-// Public key: 32 bytes (PK.seed[16] || PK.root[16]).
-// Message: 32 bytes.
-// Signature: 7,740 bytes.
+// 3-layer hypertree (heights 5, 5, 18) over 16 FORS trees of height 10.
+// Public key: 36 bytes (PK.seed[18] || PK.root[18]).
+// Message: 36 bytes.
+// Signature: 5,646 bytes.
 use core::{MemSpan, Option}
 use core::num::swap_bytes
 use keccak::Keccak256
 
-pub const SIGNATURE_LEN: usize = 7740
+pub const PK_LEN: usize = 36
+pub const MSG_LEN: usize = 36
+pub const SIGNATURE_LEN: usize = 5646
+pub const PROOF_LEN: usize = PK_LEN + SIGNATURE_LEN
 
-const HASH_LEN: usize = 16
+const HASH_LEN: usize = 18
+const ADRS_LEN: usize = 22
 const COUNTER_LEN: usize = 4
-const FORS_TREES: usize = 24
+const FORS_TREES: usize = 16
 const FORS_HEIGHT: usize = 10
-const FORS_OPENING_LEN: usize = HASH_LEN + FORS_HEIGHT * HASH_LEN // 176
-const CHAINS: usize = 64
-const TARGET_SUM: u32 = 128
+const FORS_OPENING_LEN: usize = HASH_LEN + FORS_HEIGHT * HASH_LEN // 198
+const CHAINS: usize = 36
+const TARGET_SUM: u32 = 340
 
-const BOTTOM_HEIGHT: usize = 8
-const MIDDLE_HEIGHT: usize = 8
-const TOP_HEIGHT: usize = 10
+const BOTTOM_HEIGHT: usize = 5
+const MIDDLE_HEIGHT: usize = 5
+const TOP_HEIGHT: usize = 18
 
-const BOTTOM_OFFSET: usize = HASH_LEN + FORS_TREES * FORS_OPENING_LEN // 4240
-const MIDDLE_OFFSET: usize = BOTTOM_OFFSET + COUNTER_LEN + CHAINS * HASH_LEN + BOTTOM_HEIGHT * HASH_LEN // 5396
-const TOP_OFFSET: usize = MIDDLE_OFFSET + COUNTER_LEN + CHAINS * HASH_LEN + MIDDLE_HEIGHT * HASH_LEN // 6552
+const BOTTOM_OFFSET: usize = HASH_LEN + FORS_TREES * FORS_OPENING_LEN // 3186
+const MIDDLE_OFFSET: usize = BOTTOM_OFFSET + COUNTER_LEN + CHAINS * HASH_LEN + BOTTOM_HEIGHT * HASH_LEN // 3928
+const TOP_OFFSET: usize = MIDDLE_OFFSET + COUNTER_LEN + CHAINS * HASH_LEN + MIDDLE_HEIGHT * HASH_LEN // 4670
 
-// Address types (FIPS 205 §4.2 + WOTS+C encoding).
+// FIPS 205 framing of a message under the parameter-set context:
+// 0x00 || 0x28 || "leanSPHINCS:n18:h5.5.18:k16a10w16v36T340".
+const FRAME: [u8; 42] = [
+    0x00, 0x28,
+    b'l', b'e', b'a', b'n', b'S', b'P', b'H', b'I', b'N', b'C', b'S', b':',
+    b'n', b'1', b'8', b':',
+    b'h', b'5', b'.', b'5', b'.', b'1', b'8', b':',
+    b'k', b'1', b'6', b'a', b'1', b'0', b'w', b'1', b'6', b'v', b'3', b'6', b'T', b'3', b'4', b'0',
+]
+
+// Address types (FIPS 205 Section 4.2 + WOTS+C encoding).
 const WOTS_HASH: u256 = 0
 const WOTS_PK: u256 = 1
 const TREE: u256 = 2
@@ -35,15 +49,18 @@ const FORS_TREE: u256 = 3
 const FORS_ROOTS: u256 = 4
 const WOTS_ENC: u256 = 7
 
-type Hash = u128
+// 18-byte hash packed big-endian in the low 144 bits of u256.
+type Hash = u256
 
+// 22-byte compressed address (FIPS 205 ADRSc) packed big-endian in the low 176 bits of u256:
+// layer (1) || tree (8) || kind (1) || key_pair (4) || word2 (4) || word3 (4).
 struct Adrs { word: u256 }
 
 impl Copy for Adrs {}
 
 impl Adrs {
     fn new(layer: u256, tree: u256, kind: u256, key_pair: u256) -> Self {
-        Adrs { word: (layer << 224) | (tree << 128) | (kind << 96) | (key_pair << 64) }
+        Adrs { word: (layer << 168) | (tree << 104) | (kind << 96) | (key_pair << 64) }
     }
 
     fn at(self, _ word2: u256, _ word3: u256) -> Self {
@@ -51,10 +68,11 @@ impl Adrs {
     }
 }
 
-fn read_hash(_ sig: MemSpan, _ offset: usize) -> Hash {
-    let hi = swap_bytes(sig.read_le<u64>(offset)) as u128
-    let lo = swap_bytes(sig.read_le<u64>(offset + 8)) as u128
-    (hi << 64) | lo
+fn read_hash(_ bytes: MemSpan, _ offset: usize) -> Hash {
+    let hi = swap_bytes(bytes.read_le<u64>(offset)) as u256
+    let mid = swap_bytes(bytes.read_le<u64>(offset + 8)) as u256
+    let lo = ((bytes[offset + 16] as u256) << 8) | (bytes[offset + 17] as u256)
+    (hi << 80) | (mid << 16) | lo
 }
 
 fn read_u32_be(_ sig: MemSpan, _ offset: usize) -> u32 {
@@ -66,35 +84,36 @@ fn read_u32_be(_ sig: MemSpan, _ offset: usize) -> u32 {
 
 fn hash_begin(_ seed: Hash, _ adrs: Adrs) -> Keccak256 {
     var h = Keccak256::new()
-    h.update_word(seed as u256, len: HASH_LEN)
-    h.update_word(adrs.word, len: 32)
+    h.update_word(seed, len: HASH_LEN)
+    h.update_word(adrs.word, len: ADRS_LEN)
     h
 }
 
 fn finish_hash(_ h: own Keccak256) -> Hash {
-    (h.finish_word() >> 128).downcast_truncate()
+    h.finish_word() >> 112
 }
 
 fn hash1(_ seed: Hash, _ adrs: Adrs, _ value: Hash) -> Hash {
     var h = hash_begin(seed, adrs)
-    h.update_word(value as u256, len: HASH_LEN)
+    h.update_word(value, len: HASH_LEN)
     finish_hash(h)
 }
 
 fn hash2(_ seed: Hash, _ adrs: Adrs, _ left: Hash, _ right: Hash) -> Hash {
     var h = hash_begin(seed, adrs)
-    h.update_word(left as u256, len: HASH_LEN)
-    h.update_word(right as u256, len: HASH_LEN)
+    h.update_word(left, len: HASH_LEN)
+    h.update_word(right, len: HASH_LEN)
     finish_hash(h)
 }
 
-fn h_msg_word(randomizer: Hash, key: u256, message: u256, counter: u32) -> u256 {
+fn digest_begin(randomizer: Hash, seed: Hash, root: Hash) -> Keccak256 {
     var h = Keccak256::new()
-    h.update_word(randomizer as u256, len: HASH_LEN)
-    h.update_word(key, len: 32)
-    h.update_word(message, len: 32)
-    h.update_word(counter as u256, len: COUNTER_LEN)
-    h.finish_word()
+    h.update_word(randomizer, len: HASH_LEN)
+    h.update_word(seed, len: HASH_LEN)
+    h.update_word(root, len: HASH_LEN)
+    let frame = FRAME
+    h.update(frame, offset: 0, len: 42)
+    h
 }
 
 fn climb(_ seed: Hash, _ adrs: Adrs, leaf: Hash, index: u256, sig: MemSpan, path_offset: usize, height: usize) -> Hash {
@@ -121,21 +140,22 @@ fn fors_public_key(_ seed: Hash, _ sig: MemSpan, digest: u256, tree: u256, leaf:
             seed, nodes, leaf: leaf_node, index, sig,
             path_offset: opening_offset + HASH_LEN, height: FORS_HEIGHT,
         )
-        roots.update_word(root as u256, len: HASH_LEN)
+        roots.update_word(root, len: HASH_LEN)
     }
     finish_hash(roots)
 }
 
+// Sum of the 36 4-bit nibbles in the low 144 bits of `digits` (upper 112 bits are zero).
 fn digit_sum(_ digits: Hash) -> u32 {
-    let even_digits: u128 = 0x33333333333333333333333333333333
-    let even_nibbles: u128 = 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
-    let pairs = (digits & even_digits) + ((digits >> 2) & even_digits)
-    let bytes = (pairs + (pairs >> 4)) & even_nibbles
-    // 16 bytes each <= 12, so horizontal additions never carry across byte lanes (max sum = 192 < 256).
-    let b64: u64 = ((bytes >> 64) + (bytes & 0xffffffffffffffff)).downcast_truncate()
-    let b32 = (b64 >> 32) + (b64 & 0xffffffff)
-    let b16 = (b32 >> 16) + (b32 & 0xffff)
-    ((b16 >> 8) + (b16 & 0xff)).downcast_truncate()
+    let nibble_mask: u256 = 0x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
+    let byte_mask: u256 = 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff
+    let bytes = (digits & nibble_mask) + ((digits >> 4) & nibble_mask)
+    // Nine 16-bit lanes each <= 60; total <= 540 < 65,536, so additions never carry across lanes.
+    let s1 = (bytes & byte_mask) + ((bytes >> 8) & byte_mask)
+    let s2 = (s1 >> 128) + (s1 & 0xffffffffffffffffffffffffffffffff)
+    let s3: u64 = ((s2 >> 64) + (s2 & 0xffffffffffffffff)).downcast_truncate()
+    let s4 = (s3 >> 32) + (s3 & 0xffffffff)
+    ((s4 >> 16) + (s4 & 0xffff)).downcast_truncate()
 }
 
 fn layer_root(
@@ -150,7 +170,7 @@ fn layer_root(
 ) -> Option<Hash> {
     let counter = read_u32_be(sig, layer_offset)
     var enc = hash_begin(seed, Adrs::new(layer, tree, kind: WOTS_ENC, key_pair: leaf))
-    enc.update_word(signed as u256, len: HASH_LEN)
+    enc.update_word(signed, len: HASH_LEN)
     enc.update_word(counter as u256, len: COUNTER_LEN)
     let digits = finish_hash(enc)
     if digit_sum(digits) != TARGET_SUM {
@@ -161,14 +181,14 @@ fn layer_root(
     let chains_offset = layer_offset + COUNTER_LEN
     for i in 0..CHAINS {
         var value = read_hash(sig, chains_offset + i * HASH_LEN)
-        let shift: u128 = (126 - 2 * i).downcast_unchecked()
-        let digit: usize = ((digits >> shift) & 3).downcast_truncate()
+        let shift: u256 = (140 - 4 * i).downcast_unchecked()
+        let digit: usize = ((digits >> shift) & 0xf).downcast_truncate()
         var step = digit
-        while step < 3 {
+        while step < 15 {
             value = hash1(seed, chains_adrs.at(i as u256, step as u256), value)
             step += 1
         }
-        ends.update_word(value as u256, len: HASH_LEN)
+        ends.update_word(value, len: HASH_LEN)
     }
     let wots_pk = finish_hash(ends)
     let path_offset = chains_offset + CHAINS * HASH_LEN
@@ -183,28 +203,50 @@ fn layer_root(
     ))
 }
 
-/// Verifies a 7,740-byte leanSPHINCS signature of `message` under `key` (`PK.seed[16] || PK.root[16]`).
-pub fn verify(key: u256, message: u256, signature: MemSpan) -> bool {
-    if signature.len() != SIGNATURE_LEN { return false }
-    let seed: Hash = (key >> 128).downcast_truncate()
-    let root: Hash = key.downcast_truncate()
-    let randomizer = read_hash(signature, 0)
-    let low = h_msg_word(randomizer, key, message, counter: 0)
-    let high = h_msg_word(randomizer, key, message, counter: 1)
-    let tree = (((low & 0xffff) << 8) | (high >> 248)) & 0x3ffff
-    let leaf = (high >> 240) & 0xff
-    let fors_pk = fors_public_key(seed, signature, digest: low, tree, leaf)
+fn verify_with_digest(seed: Hash, root: Hash, digest: u256, signature: MemSpan) -> bool {
+    let tree = (digest >> 72) & 0x7fffff
+    let leaf = (digest >> 64) & 0x1f
+    let fors_pk = fors_public_key(seed, signature, digest, tree, leaf)
     let Option::Some(bottom_root) = layer_root(
         seed, signature, layer_offset: BOTTOM_OFFSET, height: BOTTOM_HEIGHT,
         layer: 0, tree, leaf, signed: fors_pk,
     ) else { return false }
     let Option::Some(middle_root) = layer_root(
         seed, signature, layer_offset: MIDDLE_OFFSET, height: MIDDLE_HEIGHT,
-        layer: 1, tree: tree >> 8, leaf: tree & 0xff, signed: bottom_root,
+        layer: 1, tree: tree >> 5, leaf: tree & 0x1f, signed: bottom_root,
     ) else { return false }
     let Option::Some(top_root) = layer_root(
         seed, signature, layer_offset: TOP_OFFSET, height: TOP_HEIGHT,
-        layer: 2, tree: 0, leaf: tree >> 8, signed: middle_root,
+        layer: 2, tree: 0, leaf: tree >> 5, signed: middle_root,
     ) else { return false }
     top_root == root
+}
+
+/// Verifies a 5,646-byte leanSPHINCS signature of a 36-byte `message` under 36-byte `public_key`
+/// (`PK.seed[18] || PK.root[18]`).
+pub fn verify(public_key: MemSpan, message: MemSpan, signature: MemSpan) -> bool {
+    if public_key.len() != PK_LEN || message.len() != MSG_LEN || signature.len() != SIGNATURE_LEN {
+        return false
+    }
+    let seed = read_hash(public_key, 0)
+    let root = read_hash(public_key, HASH_LEN)
+    let randomizer = read_hash(signature, 0)
+    var h = digest_begin(randomizer, seed, root)
+    h.update(message, offset: 0, len: MSG_LEN)
+    verify_with_digest(seed, root, digest: h.finish_word(), signature)
+}
+
+/// Verifies a 5,646-byte leanSPHINCS signature of `message || 0x00000000` (32-byte word followed by
+/// four zero bytes) under 36-byte `public_key` (`PK.seed[18] || PK.root[18]`).
+pub fn verify_padded_word(public_key: MemSpan, message: u256, signature: MemSpan) -> bool {
+    if public_key.len() != PK_LEN || signature.len() != SIGNATURE_LEN {
+        return false
+    }
+    let seed = read_hash(public_key, 0)
+    let root = read_hash(public_key, HASH_LEN)
+    let randomizer = read_hash(signature, 0)
+    var h = digest_begin(randomizer, seed, root)
+    h.update_word(message, len: 32)
+    h.update_word(0, len: 4)
+    verify_with_digest(seed, root, digest: h.finish_word(), signature)
 }
